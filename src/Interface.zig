@@ -331,14 +331,20 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
             ui.selected = @min(ui.selected, ui.listLen() -| 1);
             ui.scrollToSelected();
 
-            var replayed: usize = 0;
-            while (replayed < ui.deferred_len and !ui.searching) : (replayed += 1) {
-                if (try ui.actOnList(ui.deferred[replayed])) |outcome| return outcome;
+            // The keys that waited for this search now act, in order. One
+            // that asks for more hits starts a search, and defers itself
+            // when it cannot act without them. The keys after it wait
+            // behind it.
+            const waiting = ui.deferred;
+            const waiting_len = ui.deferred_len;
+            ui.deferred_len = 0;
+            for (waiting[0..waiting_len], 0..) |key, i| {
+                if (ui.searching) {
+                    for (waiting[i..waiting_len]) |later| ui.deferKey(later);
+                    break;
+                }
+                if (try ui.actOnList(key)) |outcome| return outcome;
             }
-            // A key that asked for more hits deferred itself again.
-            const kept = ui.deferred[replayed..ui.deferred_len];
-            @memmove(ui.deferred[0..kept.len], kept);
-            ui.deferred_len = kept.len;
             if (again and !ui.searching) ui.startSearch();
         },
         .lines_arrived, .input_done => {
