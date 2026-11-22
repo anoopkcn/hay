@@ -1,0 +1,37 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 publishes a release with the archives that
+# install.sh downloads.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Check that the tag matches the version in build.zig.zon
+        run: grep -qF ".version = \"${GITHUB_REF_NAME#v}\"" build.zig.zon
+
+      - name: Run the tests
+        run: zig build test
+
+      - name: Build the release archives
+        run: zig build release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" zig-out/releases/*.tar.gz --generate-notes
