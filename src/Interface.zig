@@ -514,9 +514,11 @@ fn draw(ui: *Interface) !void {
     const cursor_col = columns(ui.prompt.beforeCursor());
     const room = cols -| 3;
     const skipped = cursor_col -| room;
-    try w.writeAll(style.prompt ++ "> " ++ style.reset);
+    // Each row is cleared before it is written. After a row that reaches the
+    // right edge the cursor is still on the last column, and clearing from
+    // there would erase the character just written.
+    try w.writeAll(style.clear_to_end ++ style.prompt ++ "> " ++ style.reset);
     _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
-    try w.writeAll(style.clear_to_end);
 
     // The counter: marked lines in parentheses if there are any, then
     // matches and total lines, then dots while input is still arriving.
@@ -539,7 +541,7 @@ fn draw(ui: *Interface) !void {
     const query: match.Query = .parse(ui.prompt.text());
     var positions: [match.max_terms * match.max_term_len]u32 = undefined;
     for (0..ui.listRows()) |row| {
-        try w.writeAll("\r\n");
+        try w.writeAll("\r\n" ++ style.clear_to_end);
         const item = ui.top + row;
         if (ui.lineAt(item)) |index| {
             const line = ui.store.line(index);
@@ -555,7 +557,6 @@ fn draw(ui: *Interface) !void {
             _ = try writeClipped(w, line, positions[0..found], 0, cols -| 2);
             try w.writeAll(style.reset);
         }
-        try w.writeAll(style.clear_to_end);
     }
 
     if (ui.listRows() > 0) try w.print("\x1b[{d}A", .{ui.listRows()});
