@@ -49,7 +49,7 @@ const Options = struct {
     filter: ?[]const u8 = null,
     height: Terminal.Height = .default,
 
-    const Command = enum { find, version };
+    const Command = enum { find, version, help };
 
     const Flag = enum { query, filter, height, help };
 
@@ -64,7 +64,7 @@ const Options = struct {
     });
 
     /// Parses the command line, where a value follows its option or is
-    /// joined to it with "=". Exits on `--help` and on an error.
+    /// joined to it with "=". Exits on an error.
     fn parse(args: []const []const u8) Options {
         if (args.len > 1 and std.mem.eql(u8, args[1], "version")) {
             if (args.len > 2) fail("version takes no arguments", .{});
@@ -77,10 +77,7 @@ const Options = struct {
             const eq = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
             const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
-            if (flag == .help) {
-                std.debug.print("{s}", .{usage});
-                std.process.exit(0);
-            }
+            if (flag == .help) return .{ .command = .help };
             const value = if (eq) |at| arg[at + 1 ..] else value: {
                 i += 1;
                 if (i == args.len) fail("{s} needs a value", .{name});
@@ -131,8 +128,13 @@ fn run(init: std.process.Init) !void {
     // earlier command put in the same file.
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
-    if (options.command == .version) {
-        out.print("hay {s}\n", .{version}) catch writeFailed(&stdout);
+    if (options.command != .find) {
+        const printed = switch (options.command) {
+            .version => out.print("hay {s}\n", .{version}),
+            .help => out.writeAll(usage),
+            .find => unreachable,
+        };
+        printed catch writeFailed(&stdout);
         out.flush() catch writeFailed(&stdout);
         return;
     }
@@ -207,6 +209,7 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
     try std.testing.expectEqual(.find, Options.parse(&.{"hay"}).command);
     try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "version" }).command);
+    try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-q", "x", "--help" }).command);
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
     const tall: Options = .parse(&.{ "hay", "--height=100%" });
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
