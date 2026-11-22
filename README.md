@@ -1,9 +1,11 @@
 # hay
 
-hay is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout.
+`hay` is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout.
+
+Example:
 
 ```sh
-fd | hay
+find * -type f | hay
 ```
 
 hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone. It trades features for a small code base and fast searches, and it does not aim to be compatible with fzf's flags or ranking. It uses only Zig's standard library and runs on macOS and Linux.
