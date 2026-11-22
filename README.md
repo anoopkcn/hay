@@ -109,6 +109,49 @@ fd | hay --filter 'zig std mem' | head
 | 2 | An error occurred. |
 | 130 | The user cancelled with Esc or Ctrl-C. |
 
+### Search the shell history with Ctrl-R
+
+hay has no shell integration of its own, but a short function in your shell's startup file binds it to Ctrl-R. With either function below, the list shows the newest command first and each command once. What you typed before pressing Ctrl-R becomes the query. Enter puts the selected command on the command line without running it, and Esc leaves the command line as it was.
+
+For zsh, add this to `~/.zshrc`:
+
+```zsh
+hay-history-widget() {
+  local selected num ret
+  selected=$(fc -rl 1 |
+    awk '{ cmd = $0; sub(/^ *[0-9]+[*]? +/, "", cmd); if (!seen[cmd]++) print }' |
+    hay --query "$LBUFFER")
+  ret=$?
+  if [[ -n $selected ]]; then
+    num=${selected[(w)1]}
+    zle vi-fetch-history -n ${num%'*'}
+  fi
+  zle reset-prompt
+  return $ret
+}
+zle -N hay-history-widget
+bindkey '^R' hay-history-widget
+```
+
+Each line in the list starts with its history number. The function fetches the command by that number, so a command of several lines comes back intact. A digit in the query can match the number as well as the command.
+
+For bash 4 or later, add this to `~/.bashrc`:
+
+```bash
+__hay_history() {
+    local selected
+    selected=$(HISTTIMEFORMAT='' history |
+        awk '{ sub(/^ *[0-9]+[* ] /, ""); line[NR] = $0 }
+             END { for (i = NR; i > 0; i--) if (!seen[line[i]]++) print line[i] }' |
+        hay --query "$READLINE_LINE") || return
+    READLINE_LINE=$selected
+    READLINE_POINT=${#READLINE_LINE}
+}
+bind -x '"\C-r": __hay_history'
+```
+
+If another tool binds Ctrl-R in the same file, as fzf's shell integration does, put the function after it, because the later binding wins.
+
 ## What hay leaves out
 
 These features are left out on purpose, to keep hay small:
@@ -118,7 +161,7 @@ These features are left out on purpose, to keep hay small:
 - a history file or any other stored state
 - configurable key bindings and colors
 - ANSI color codes in the input, which hay shows escaped instead of interpreting
-- shell integration scripts
+- shell integration scripts, although a short function binds hay to Ctrl-R, as shown above
 
 The width of a character on screen comes from a short list of hand-written ranges, not from the full Unicode tables. East Asian scripts and the common emoji blocks are measured as two columns, and a wide symbol outside those blocks can be measured as one.
 
