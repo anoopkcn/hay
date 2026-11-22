@@ -178,7 +178,7 @@ fn filter(gpa: Allocator, io: Io, store: *const Store, text: []const u8, out: *I
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
-    const hits = (try searcher.search(&query, null, &set, everything, &canceled)).?;
+    const hits = (try searcher.search(&query, null, &set, everything, false, &canceled)).?;
     for (hits) |hit| {
         try out.writeAll(store.line(hit.line()));
         try out.writeByte('\n');

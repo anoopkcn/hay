@@ -260,6 +260,7 @@ fn searchLoop(ui: *Interface) !void {
     var done: ?u1 = null;
     var done_text: [Prompt.max_len]u8 = undefined;
     var done_len: usize = 0;
+    var done_limit: usize = 0;
     var text_buffer: [Prompt.max_len]u8 = undefined;
 
     while (true) {
@@ -282,9 +283,13 @@ fn searchLoop(ui: *Interface) !void {
         const extends = done != null and std.mem.startsWith(u8, text, done_text[0..done_len]);
         const base: ?*const Searcher.MatchSet = if (extends) &sets[done.?] else null;
         const out: u1 = if (done) |d| ~d else 0;
-        const found = try searcher.search(&query, base, &sets[out], limit, &s.canceled) orelse
+        // The same query again, for the lines that arrived since: only they
+        // are searched.
+        const same = extends and text.len == done_len and limit == done_limit;
+        const found = try searcher.search(&query, base, &sets[out], limit, same, &s.canceled) orelse
             continue;
         done = out;
+        done_limit = limit;
         done_len = text.len;
         @memcpy(done_text[0..text.len], text);
 

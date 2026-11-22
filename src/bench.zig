@@ -38,7 +38,7 @@ fn fastest(
     var best: i96 = std.math.maxInt(i96);
     for (0..runs) |_| {
         const start = now(io);
-        _ = try searcher.search(query, base, out, limit, &canceled);
+        _ = try searcher.search(query, base, out, limit, false, &canceled);
         best = @min(best, now(io) - start);
     }
     return best;

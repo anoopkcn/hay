@@ -20,8 +20,10 @@ gpa: Allocator,
 io: Io,
 store: *const Store,
 workers: []Worker,
-/// The best hits of the search in progress, or of the last one, best first.
+/// The best hits of the search in progress, and those of the last search
+/// that finished, best first.
 best: std.ArrayList(Hit) = .empty,
+result: std.ArrayList(Hit) = .empty,
 /// Whether a search rejects lines by their masks before it scans them.
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
@@ -106,6 +108,7 @@ const Job = struct {
     base: ?*const MatchSet,
     out: *MatchSet,
     limit: usize,
+    same_query: bool,
     use_masks: bool,
     io: Io,
     canceled: *const std.atomic.Value(bool),
@@ -132,6 +135,7 @@ pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocat
 pub fn deinit(s: *Searcher) void {
     s.gpa.free(s.workers);
     s.best.deinit(s.gpa);
+    s.result.deinit(s.gpa);
     s.* = undefined;
 }
 
@@ -141,6 +145,10 @@ pub fn deinit(s: *Searcher) void {
 ///
 /// `base` may be the set of an earlier query that the new query extends. Then
 /// only its lines, and lines that arrived after it, are searched.
+///
+/// `same_query` says that `base` is the set of the last search this searcher
+/// finished, and that it had this same query and limit. Then only the lines
+/// that arrived after it are searched, and its hits are kept.
 ///
 /// Returns null when `canceled` was set during the search. `out` is then
 /// incomplete and must not be used as a base.
@@ -154,11 +162,13 @@ pub fn search(
     base: ?*const MatchSet,
     out: *MatchSet,
     limit: usize,
+    same_query: bool,
     canceled: *const std.atomic.Value(bool),
 ) (Allocator.Error || Io.Cancelable)!?[]const Hit {
     assert(!query.isEmpty());
     assert(base != out);
     assert(limit > 0);
+    assert(!same_query or base != null);
     const chunks = s.store.chunkSlice();
     try out.reserve(s.gpa, chunks.len);
     out.chunk_count = @intCast(chunks.len);
@@ -173,11 +183,17 @@ pub fn search(
         .base = base,
         .out = out,
         .limit = limit,
+        .same_query = same_query,
         .use_masks = s.use_masks,
         .io = s.io,
         .canceled = canceled,
         .best = &s.best,
     };
+    if (same_query) {
+        // The hits of the last search are still the best among its lines.
+        s.best.appendSliceAssumeCapacity(s.result.items);
+        if (s.best.items.len == limit) heapify(&job);
+    }
     const workers = s.workers[0..@max(1, @min(s.workers.len, chunks.len))];
     for (workers) |*w| {
         w.batch_len = 0;
@@ -196,7 +212,10 @@ pub fn search(
 
     for (workers) |*w| out.count += w.count;
     std.mem.sortUnstable(Hit, s.best.items, {}, Hit.better);
-    return s.best.items;
+    // The hits of the last search that finished stay in `result` until the
+    // next one finishes, canceled searches or not.
+    std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
+    return s.result.items;
 }
 
 fn work(job: *Job, w: *Worker) void {
@@ -232,9 +251,15 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         const first = word * 64;
         const n = @min(64, count -| first);
         // Lines the base set covers are candidates only if they are in it.
+        // When it is the set of this same query, they are matches already,
+        // and their hits are in.
         const n_known = @min(n, known_count -| first);
         var candidates = firstBits(n) & ~firstBits(n_known);
-        if (known_words) |known| candidates |= known[word] & firstBits(n_known);
+        var found: u64 = 0;
+        if (known_words) |known| {
+            const known_bits = known[word] & firstBits(n_known);
+            if (job.same_query) found = known_bits else candidates |= known_bits;
+        }
         if (job.use_masks and candidates != 0) {
             // One comparison per line rejects those that lack a query
             // character.
@@ -243,7 +268,6 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         }
 
         const floor = job.floor.load(.monotonic);
-        var found: u64 = 0;
         while (candidates != 0) : (candidates &= candidates - 1) {
             const bit: u6 = @intCast(@ctz(candidates));
             const pos = first + bit;
@@ -353,7 +377,7 @@ const TestBed = struct {
         limit: usize,
     ) ![]const Hit {
         const query: match.Query = .parse(text);
-        return (try bed.searcher.search(&query, base, out, limit, &bed.canceled)).?;
+        return (try bed.searcher.search(&query, base, out, limit, false, &bed.canceled)).?;
     }
 
     fn lineOf(bed: *const TestBed, hit: Hit) []const u8 {
@@ -406,7 +430,53 @@ test "a canceled search returns null" {
     defer set.deinit(testing.allocator);
     bed.canceled.store(true, .monotonic);
     const query: match.Query = .parse("o");
-    try testing.expectEqual(null, try bed.searcher.search(&query, null, &set, 10, &bed.canceled));
+    const found = try bed.searcher.search(&query, null, &set, 10, false, &bed.canceled);
+    try testing.expectEqual(null, found);
+}
+
+test "the same query again searches only the lines that arrived" {
+    var bed: TestBed = undefined;
+    try bed.init(4);
+    defer bed.deinit();
+    // The reference searches every line each time, and without line masks.
+    var reference: Searcher = try .init(testing.allocator, testing.io, &bed.store, 2);
+    defer reference.deinit();
+    reference.use_masks = false;
+    var full: MatchSet = .{};
+    defer full.deinit(testing.allocator);
+    var sets: [2]MatchSet = .{ .{}, .{} };
+    defer for (&sets) |*set| set.deinit(testing.allocator);
+
+    var prng: std.Random.DefaultPrng = .init(7);
+    const rand = prng.random();
+    var buffer: [64]u8 = undefined;
+    const query: match.Query = .parse("a1");
+    // A limit that the hits exceed at once, and one that they never reach.
+    for ([_]usize{ 5, 1_000_000 }) |limit| {
+        var done: ?usize = null;
+        for (0..6) |_| {
+            for (0..rand.intRangeAtMost(usize, 1, 3000)) |_| {
+                const dir = if (rand.boolean()) "ab" else "xy";
+                const number = rand.uintLessThan(u32, 500);
+                try bed.store.append(try std.fmt.bufPrint(&buffer, "{s}/a{d}\n", .{ dir, number }));
+            }
+            const out = if (done) |d| 1 - d else 0;
+            const base: ?*const MatchSet = if (done) |d| &sets[d] else null;
+            const same = done != null;
+            const canceled = &bed.canceled;
+            const found = try bed.searcher.search(&query, base, &sets[out], limit, same, canceled);
+            const expected = try reference.search(&query, null, &full, limit, false, canceled);
+            try testing.expect(expected.?.len > 0);
+            try testing.expectEqualSlices(Hit, expected.?, found.?);
+            try testing.expectEqual(full.count, sets[out].count);
+            try testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(full.bits[0..full.chunk_count]),
+                std.mem.sliceAsBytes(sets[out].bits[0..sets[out].chunk_count]),
+            );
+            done = out;
+        }
+    }
 }
 
 test "narrowing and the top hits agree with a full search" {
