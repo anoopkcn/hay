@@ -7,6 +7,16 @@ const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
+const Interface = @import("Interface.zig");
+const Terminal = @import("Terminal.zig");
+
+/// A panic must not leave the terminal in raw mode on the alternate screen.
+pub const panic = std.debug.FullPanic(struct {
+    fn panic(message: []const u8, first_trace_address: ?usize) noreturn {
+        Terminal.restore();
+        std.debug.defaultPanic(message, first_trace_address);
+    }
+}.panic);
 
 const usage =
     \\Usage: hay [options] < lines
@@ -23,6 +33,7 @@ const usage =
 
 const exit_no_match = 1;
 const exit_error = 2;
+const exit_canceled = 130;
 
 const Options = struct {
     query: []const u8 = "",
@@ -79,16 +90,30 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options: Options = .parse(@ptrCast(args));
 
-    const text = options.filter orelse
-        fail("the interface is not built yet. Use --filter <text> for now.", .{});
-
     // The process exits right after printing, so nothing is freed.
     var store: Store = try .init(gpa);
-    try store.readAll(io, .stdin());
-
     var buffer: [64 * 1024]u8 = undefined;
     var stdout: Io.File.Writer = .init(.stdout(), io, &buffer);
     const out = &stdout.interface;
+
+    const text = options.filter orelse {
+        if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
+        const outcome = Interface.run(gpa, io, &store, options.query) catch |err| switch (err) {
+            error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
+            else => |e| return e,
+        };
+        switch (outcome) {
+            .accepted => |line| {
+                out.writeAll(store.line(line)) catch {};
+                out.writeByte('\n') catch {};
+                out.flush() catch {};
+                std.process.exit(0);
+            },
+            .nothing => std.process.exit(exit_no_match),
+            .canceled => std.process.exit(exit_canceled),
+        }
+    };
+    try store.readAll(io, .stdin());
 
     const printed = filter(gpa, io, &store, text, out) catch |err| switch (err) {
         // The reader of the output went away, as in "hay -f x | head".
@@ -138,4 +163,8 @@ test {
     _ = match;
     _ = Store;
     _ = Searcher;
+    _ = Interface;
+    _ = Terminal;
+    _ = @import("input.zig");
+    _ = @import("Prompt.zig");
 }

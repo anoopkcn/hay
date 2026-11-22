@@ -109,6 +109,18 @@ pub fn line(s: *const Store, index: LineIndex) []const u8 {
     return s.chunks[index.chunk].line(index.pos);
 }
 
+/// The line at position `n` of the input, counting from 0, or null when the
+/// input does not have that many lines yet.
+pub fn nth(s: *const Store, n: u64) ?LineIndex {
+    var before: u64 = 0;
+    for (s.chunkSlice(), 0..) |c, chunk| {
+        const count = c.count.load(.acquire);
+        if (n < before + count) return .{ .chunk = @intCast(chunk), .pos = @intCast(n - before) };
+        before += count;
+    }
+    return null;
+}
+
 /// Reads `file` to its end.
 pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
     while (true) {
@@ -265,6 +277,9 @@ test "lines continue across chunks and long lines grow a chunk" {
     try testing.expectEqualStrings("line 4095", s.line(lineAt(0, 4095)));
     try testing.expectEqualStrings("line 4096", s.line(lineAt(1, 0)));
     try testing.expectEqualStrings("line 8201", s.line(lineAt(2, 9)));
+    try testing.expectEqual(lineAt(0, 7), s.nth(7).?);
+    try testing.expectEqual(lineAt(2, 9), s.nth(8201).?);
+    try testing.expectEqual(null, s.nth(n + 2));
     try testing.expect(@as(u32, @bitCast(lineAt(0, 4095))) < @as(u32, @bitCast(lineAt(1, 0))));
     var total: u64 = 0;
     var found_long = false;

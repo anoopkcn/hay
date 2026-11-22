@@ -1,0 +1,583 @@
+//! The full-screen interface: a prompt on the top line and the matching lines
+//! below it, best first.
+//!
+//! Four threads take part. The one that calls `run` owns the screen and all
+//! the state in this struct that is not marked as shared. The others read
+//! stdin, read the keyboard, and run the searches, and they report to the
+//! first through a queue of events.
+
+const Interface = @This();
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const posix = std.posix;
+const input = @import("input.zig");
+const match = @import("match.zig");
+const Prompt = @import("Prompt.zig");
+const Searcher = @import("Searcher.zig");
+const Store = @import("Store.zig");
+const Terminal = @import("Terminal.zig");
+const Hit = Searcher.Hit;
+
+gpa: Allocator,
+io: Io,
+store: *Store,
+terminal: Terminal,
+size: Terminal.Size,
+out: Io.File.Writer,
+out_buffer: [32 * 1024]u8 = undefined,
+event_buffer: [64]Event = undefined,
+
+/// Shared: the other threads put events, this one takes them.
+events: Io.Queue(Event),
+/// Shared: set while a `lines_arrived` event is queued, so that the reader
+/// queues one at a time.
+lines_announced: std.atomic.Value(bool) = .init(false),
+search: Search = .{},
+
+prompt: Prompt,
+/// The hits on display, best first. They are those of the last search that
+/// finished, which may be for an older query than the one in the prompt.
+hits: std.ArrayList(Hit) = .empty,
+match_count: u64 = 0,
+/// Counts the searches asked for. Results of an older one are dropped.
+generation: u64 = 0,
+/// How many hits the next search keeps. It grows when the user moves down
+/// to the end of the hits on display.
+limit: usize = min_limit,
+/// The search for the current query has not reported yet.
+searching: bool = false,
+/// Lines arrived during a search, so the query must be searched again.
+search_again: bool = false,
+/// Keys that act on the list, pressed during a search. They take effect when
+/// it reports, so that they never act on the hits of an older query.
+deferred: [32]input.Key = undefined,
+deferred_len: usize = 0,
+input_done: bool = false,
+
+/// The row of the list the cursor is on, and the first row on screen.
+selected: usize = 0,
+top: usize = 0,
+/// Finds the characters to highlight in the lines on screen.
+matcher: *match.Matcher,
+
+pub const Outcome = union(enum) {
+    accepted: Store.LineIndex,
+    /// Enter was pressed with no line to select.
+    nothing,
+    canceled,
+};
+
+const Event = union(enum) {
+    key: input.Key,
+    resized,
+    /// A signal asked hay to end, or the terminal went away.
+    terminated,
+    search_done,
+    lines_arrived,
+    input_done,
+    failed: anyerror,
+};
+
+/// What the interface and the search thread share, guarded by `mutex`.
+const Search = struct {
+    mutex: Io.Mutex = .init,
+    wanted: Io.Condition = .init,
+    /// Stops the search in progress. Set with a new request, and cleared
+    /// when the search thread takes it.
+    canceled: std.atomic.Value(bool) = .init(false),
+
+    /// The request: the newest query, which replaces any not yet started.
+    pending: bool = false,
+    text: [Prompt.max_len]u8 = undefined,
+    text_len: usize = 0,
+    generation: u64 = 0,
+    limit: usize = 0,
+
+    /// The result of the last search that finished. The interface takes it
+    /// by swapping `hits` with its own list, and clears `fresh` so that it
+    /// takes it once.
+    fresh: bool = false,
+    hits: std.ArrayList(Hit) = .empty,
+    match_count: u64 = 0,
+    hits_generation: u64 = 0,
+};
+
+const min_limit = 128;
+/// How long a lone escape byte may wait for the rest of a sequence before it
+/// counts as the Escape key.
+const escape_timeout_ms = 25;
+
+const style = struct {
+    const reset = "\x1b[0m";
+    const bold = "\x1b[1m";
+    const dim = "\x1b[2m";
+    const prompt = "\x1b[36m";
+    const matched = "\x1b[32m";
+    const unmatched = "\x1b[39m";
+    const clear_to_end = "\x1b[K";
+    const begin_frame = "\x1b[?2026h\x1b[?25l\x1b[H";
+    const end_frame = "\x1b[?25h\x1b[?2026l";
+};
+
+/// Opens the interface and returns when the user accepts a line or cancels.
+/// The terminal is restored before it returns. `store` must be empty: the
+/// interface reads stdin into it.
+pub fn run(gpa: Allocator, io: Io, store: *Store, query: []const u8) !Outcome {
+    const terminal: Terminal = try .open(io);
+    defer Terminal.restore();
+
+    // Never freed: the other threads use it until the process exits, which
+    // is after this function returns.
+    const ui = try gpa.create(Interface);
+    ui.* = .{
+        .gpa = gpa,
+        .io = io,
+        .store = store,
+        .terminal = terminal,
+        .size = terminal.size(),
+        .out = undefined,
+        .events = undefined,
+        .prompt = .init(query),
+        .matcher = try gpa.create(match.Matcher),
+    };
+    ui.out = terminal.tty.writerStreaming(io, &ui.out_buffer);
+    ui.events = .init(&ui.event_buffer);
+    ui.matcher.* = .{};
+
+    _ = try io.concurrent(readLines, .{ui});
+    _ = try io.concurrent(readKeys, .{ui});
+    _ = try io.concurrent(runSearches, .{ui});
+
+    ui.queryChanged();
+    try ui.draw();
+    var batch: [16]Event = undefined;
+    while (true) {
+        const n = try ui.events.get(io, &batch, 1);
+        for (batch[0..n]) |event| {
+            if (try ui.handle(event)) |outcome| return outcome;
+        }
+        try ui.draw();
+    }
+}
+
+fn post(ui: *Interface, event: Event) void {
+    ui.events.putOneUncancelable(ui.io, event) catch {};
+}
+
+// The reader thread.
+
+fn readLines(ui: *Interface) void {
+    const stdin: Io.File = .stdin();
+    while (true) {
+        const buffer = ui.store.writable() catch |err| return ui.post(.{ .failed = err });
+        const n = stdin.readStreaming(ui.io, &.{buffer}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return ui.post(.{ .failed = err }),
+        };
+        ui.store.commit(n) catch |err| return ui.post(.{ .failed = err });
+        if (!ui.lines_announced.swap(true, .acq_rel)) ui.post(.lines_arrived);
+    }
+    ui.store.finish();
+    ui.post(.input_done);
+}
+
+// The keyboard thread.
+
+fn readKeys(ui: *Interface) void {
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var taken: usize = 0;
+        while (taken < len) switch (input.parse(buffer[taken..len])) {
+            .key => |key| {
+                ui.post(.{ .key = key[0] });
+                taken += key[1];
+            },
+            .ignored => |n| taken += n,
+            .incomplete => break,
+        };
+        @memmove(buffer[0 .. len - taken], buffer[taken..len]);
+        len -= taken;
+
+        // With part of a sequence in hand, the rest must follow at once.
+        const ready = ui.terminal.wait(if (len > 0) escape_timeout_ms else null);
+        if (ready.wake) {
+            var signals: [16]u8 = undefined;
+            const n = posix.read(ui.terminal.wake, &signals) catch 0;
+            for (signals[0..n]) |byte| {
+                ui.post(if (byte == Terminal.resized) .resized else .terminated);
+            }
+        }
+        if (ready.keys) {
+            const n = posix.read(ui.terminal.tty.handle, buffer[len..]) catch 0;
+            if (n == 0) return ui.post(.terminated);
+            len += n;
+        } else if (!ready.wake) {
+            // Time ran out: nothing follows the bytes in hand.
+            if (len == 1 and buffer[0] == 0x1b) ui.post(.{ .key = .escape });
+            len = 0;
+        }
+    }
+}
+
+// The search thread.
+
+fn runSearches(ui: *Interface) void {
+    ui.searchLoop() catch |err| ui.post(.{ .failed = err });
+}
+
+fn searchLoop(ui: *Interface) !void {
+    const io = ui.io;
+    const s = &ui.search;
+    var searcher: Searcher = try .init(ui.gpa, io, ui.store, 0);
+    // The set of the last search that finished, and where the next one goes.
+    var sets: [2]Searcher.MatchSet = .{ .{}, .{} };
+    var done: ?u1 = null;
+    var done_text: [Prompt.max_len]u8 = undefined;
+    var done_len: usize = 0;
+    var text_buffer: [Prompt.max_len]u8 = undefined;
+
+    while (true) {
+        s.mutex.lockUncancelable(io);
+        while (!s.pending) s.wanted.waitUncancelable(io, &s.mutex);
+        s.pending = false;
+        s.canceled.store(false, .monotonic);
+        const text = text_buffer[0..s.text_len];
+        @memcpy(text, s.text[0..s.text_len]);
+        const generation = s.generation;
+        const limit = s.limit;
+        s.mutex.unlock(io);
+
+        const query: match.Query = .parse(text);
+        if (query.isEmpty()) {
+            done = null;
+            continue;
+        }
+        // A query that extends the last one can only match what that one did.
+        const extends = done != null and std.mem.startsWith(u8, text, done_text[0..done_len]);
+        const base: ?*const Searcher.MatchSet = if (extends) &sets[done.?] else null;
+        const out: u1 = if (done) |d| ~d else 0;
+        const found = try searcher.search(&query, base, &sets[out], limit, &s.canceled) orelse
+            continue;
+        done = out;
+        done_len = text.len;
+        @memcpy(done_text[0..text.len], text);
+
+        s.mutex.lockUncancelable(io);
+        s.hits.clearRetainingCapacity();
+        const copied = s.hits.appendSlice(ui.gpa, found);
+        s.match_count = sets[out].count;
+        s.hits_generation = generation;
+        s.fresh = true;
+        s.mutex.unlock(io);
+        try copied;
+        ui.post(.search_done);
+    }
+}
+
+// The interface thread.
+
+fn handle(ui: *Interface, event: Event) !?Outcome {
+    switch (event) {
+        .key => |key| return ui.handleKey(key),
+        .resized => {
+            ui.size = ui.terminal.size();
+            ui.scrollToSelected();
+        },
+        .terminated => return .canceled,
+        .failed => |err| return err,
+        .search_done => {
+            const s = &ui.search;
+            s.mutex.lockUncancelable(ui.io);
+            const current = s.fresh and s.hits_generation == ui.generation;
+            if (current) {
+                std.mem.swap(std.ArrayList(Hit), &ui.hits, &s.hits);
+                ui.match_count = s.match_count;
+                s.fresh = false;
+            }
+            s.mutex.unlock(ui.io);
+            if (!current) return null;
+
+            const again = ui.search_again;
+            ui.searching = false;
+            ui.selected = @min(ui.selected, ui.listLen() -| 1);
+            ui.scrollToSelected();
+
+            var replayed: usize = 0;
+            while (replayed < ui.deferred_len and !ui.searching) : (replayed += 1) {
+                if (ui.actOnList(ui.deferred[replayed])) |outcome| return outcome;
+            }
+            // A key that asked for more hits deferred itself again.
+            const kept = ui.deferred[replayed..ui.deferred_len];
+            @memmove(ui.deferred[0..kept.len], kept);
+            ui.deferred_len = kept.len;
+            if (again and !ui.searching) ui.startSearch();
+        },
+        .lines_arrived, .input_done => {
+            if (event == .input_done) ui.input_done = true;
+            ui.lines_announced.store(false, .release);
+            if (ui.queryIsEmpty()) return null;
+            if (ui.searching) ui.search_again = true else ui.startSearch();
+        },
+    }
+    return null;
+}
+
+fn handleKey(ui: *Interface, key: input.Key) ?Outcome {
+    // Once Enter waits for a search, only cancelling can change the outcome.
+    const closing = ui.deferred_len > 0 and ui.deferred[ui.deferred_len - 1] == .enter;
+    if (closing and key != .escape and key != .cancel) return null;
+    switch (key) {
+        .text => |text| if (ui.prompt.insert(text.slice())) ui.queryChanged(),
+        .backspace => if (ui.prompt.backspace()) ui.queryChanged(),
+        .delete => if (ui.prompt.delete()) ui.queryChanged(),
+        .kill_line => if (ui.prompt.killLine()) ui.queryChanged(),
+        .kill_word => if (ui.prompt.killWord()) ui.queryChanged(),
+        .left => ui.prompt.left(),
+        .right => ui.prompt.right(),
+        .home => ui.prompt.home(),
+        .end => ui.prompt.end(),
+        .up, .down, .page_up, .page_down, .enter => {
+            if (!ui.searching) return ui.actOnList(key);
+            ui.deferKey(key);
+        },
+        .tab, .back_tab => {},
+        .escape, .cancel => return .canceled,
+    }
+    return null;
+}
+
+fn deferKey(ui: *Interface, key: input.Key) void {
+    if (ui.deferred_len == ui.deferred.len) return;
+    ui.deferred[ui.deferred_len] = key;
+    ui.deferred_len += 1;
+}
+
+/// Applies a key that moves the cursor in the list or accepts the line under
+/// it. Asserts that no search is in progress. A move past the hits on display,
+/// when there are more, asks for them and defers the key until they are in.
+fn actOnList(ui: *Interface, key: input.Key) ?Outcome {
+    std.debug.assert(!ui.searching);
+    const page = ui.listRows();
+    const target = switch (key) {
+        .enter => return if (ui.lineAt(ui.selected)) |line| .{ .accepted = line } else .nothing,
+        .up => ui.selected -| 1,
+        .down => ui.selected + 1,
+        .page_up => ui.selected -| page,
+        .page_down => ui.selected + page,
+        else => unreachable,
+    };
+    const more_exist = !ui.queryIsEmpty() and ui.hits.items.len < ui.match_count;
+    if (more_exist and target >= ui.hits.items.len) {
+        ui.fetchMore();
+        ui.deferKey(key);
+        return null;
+    }
+    ui.selected = @min(target, ui.listLen() -| 1);
+    ui.scrollToSelected();
+    // Fetch the next hits a page early, so that moving down rarely waits.
+    if (more_exist and ui.selected + page >= ui.hits.items.len) ui.fetchMore();
+    return null;
+}
+
+fn fetchMore(ui: *Interface) void {
+    ui.limit *|= 4;
+    ui.startSearch();
+}
+
+fn queryIsEmpty(ui: *const Interface) bool {
+    return std.mem.findNone(u8, ui.prompt.text(), " ") == null;
+}
+
+fn queryChanged(ui: *Interface) void {
+    ui.deferred_len = 0;
+    ui.selected = 0;
+    ui.top = 0;
+    ui.limit = @max(min_limit, 2 * ui.listRows());
+    ui.startSearch();
+}
+
+/// Asks the search thread for the query in the prompt, in place of whatever
+/// it is doing. An empty query only stops it.
+fn startSearch(ui: *Interface) void {
+    const s = &ui.search;
+    const text = ui.prompt.text();
+    ui.generation += 1;
+    ui.searching = !ui.queryIsEmpty();
+    ui.search_again = false;
+
+    s.mutex.lockUncancelable(ui.io);
+    s.canceled.store(true, .monotonic);
+    @memcpy(s.text[0..text.len], text);
+    s.text_len = text.len;
+    s.generation = ui.generation;
+    s.limit = ui.limit;
+    s.pending = true;
+    s.mutex.unlock(ui.io);
+    s.wanted.signal(ui.io);
+}
+
+/// The rows of the screen below the prompt.
+fn listRows(ui: *const Interface) usize {
+    return ui.size.rows -| 1;
+}
+
+/// How many lines the list holds: every line for an empty query, and the
+/// hits on display otherwise.
+fn listLen(ui: *const Interface) usize {
+    if (!ui.queryIsEmpty()) return ui.hits.items.len;
+    return std.math.cast(usize, ui.store.lineCount()) orelse std.math.maxInt(usize);
+}
+
+fn lineAt(ui: *const Interface, row: usize) ?Store.LineIndex {
+    if (ui.queryIsEmpty()) return ui.store.nth(row);
+    return if (row < ui.hits.items.len) ui.hits.items[row].line() else null;
+}
+
+fn scrollToSelected(ui: *Interface) void {
+    const rows = @max(1, ui.listRows());
+    if (ui.selected < ui.top) ui.top = ui.selected;
+    if (ui.selected >= ui.top + rows) ui.top = ui.selected + 1 - rows;
+}
+
+fn draw(ui: *Interface) !void {
+    const w = &ui.out.interface;
+    const cols: usize = ui.size.cols;
+    const empty = ui.queryIsEmpty();
+    try w.writeAll(style.begin_frame);
+
+    // The prompt, cut on the left when it is too long to keep the cursor in view.
+    const cursor_col = columns(ui.prompt.beforeCursor());
+    const room = cols -| 3;
+    const skipped = cursor_col -| room;
+    try w.writeAll(style.prompt ++ "> " ++ style.reset);
+    _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
+    try w.writeAll(style.clear_to_end);
+
+    var counter_buffer: [64]u8 = undefined;
+    const total = ui.store.lineCount();
+    const counter = std.fmt.bufPrint(&counter_buffer, "{d}/{d}{s}", .{
+        if (empty) total else ui.match_count,
+        total,
+        if (ui.input_done) "" else " ...",
+    }) catch unreachable;
+    if (2 + columns(ui.prompt.text()) + 2 + counter.len <= cols) {
+        const format = "\x1b[{d}G" ++ style.dim ++ "{s}" ++ style.reset;
+        try w.print(format, .{ cols - counter.len + 1, counter });
+    }
+
+    const query: match.Query = .parse(ui.prompt.text());
+    var positions: [match.max_terms * match.max_term_len]u32 = undefined;
+    for (0..ui.listRows()) |row| {
+        try w.writeAll("\r\n");
+        const item = ui.top + row;
+        if (ui.lineAt(item)) |index| {
+            const line = ui.store.line(index);
+            const found = if (empty) 0 else ui.matcher.positions(&query, line, &positions);
+            std.mem.sortUnstable(u32, positions[0..found], {}, std.sort.asc(u32));
+            const is_selected = item == ui.selected;
+            const pointer = style.bold ++ style.prompt ++ "> " ++ style.unmatched;
+            try w.writeAll(if (is_selected) pointer else "  ");
+            _ = try writeClipped(w, line, positions[0..found], 0, cols -| 2);
+            try w.writeAll(style.reset);
+        }
+        try w.writeAll(style.clear_to_end);
+    }
+
+    try w.print("\x1b[1;{d}H" ++ style.end_frame, .{3 + cursor_col - skipped});
+    try w.flush();
+}
+
+/// How many columns `text` takes on screen.
+fn columns(text: []const u8) usize {
+    var null_writer: Io.Writer.Discarding = .init(&.{});
+    const no_limit = std.math.maxInt(usize);
+    return writeClipped(&null_writer.writer, text, &.{}, 0, no_limit) catch unreachable;
+}
+
+/// Writes `text` without its first `skip` columns, and stops before column
+/// `skip + max_cols`. The bytes at `positions`, which are sorted, are shown as
+/// matched. Control characters are shown as a caret and a letter, so that no
+/// input can send commands to the terminal. Returns the columns written.
+fn writeClipped(
+    w: *Io.Writer,
+    text: []const u8,
+    positions: []const u32,
+    skip: usize,
+    max_cols: usize,
+) Io.Writer.Error!usize {
+    var col: usize = 0;
+    var next_position: usize = 0;
+    var matched = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        const sequence_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const end = @min(text.len, i + sequence_len);
+        const control = std.ascii.isControl(c);
+        const width: usize = if (control) 2 else 1;
+        if (col + width > skip +| max_cols) break;
+
+        while (next_position < positions.len and positions[next_position] < i) next_position += 1;
+        const is_match = next_position < positions.len and positions[next_position] < end;
+        if (col >= skip) {
+            if (is_match != matched) {
+                try w.writeAll(if (is_match) style.matched else style.unmatched);
+                matched = is_match;
+            }
+            if (control) {
+                try w.writeAll(&.{ '^', c ^ 0x40 });
+            } else {
+                try w.writeAll(text[i..end]);
+            }
+        }
+        col += width;
+        i = end;
+    }
+    if (matched) try w.writeAll(style.unmatched);
+    return col -| skip;
+}
+
+const testing = std.testing;
+
+fn expectClipped(
+    expected: []const u8,
+    text: []const u8,
+    positions: []const u32,
+    skip: usize,
+    max_cols: usize,
+) !void {
+    var buffer: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    _ = try writeClipped(&w, text, positions, skip, max_cols);
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "lines are cut at the right edge" {
+    try expectClipped("src/main.zig", "src/main.zig", &.{}, 0, 80);
+    try expectClipped("src/", "src/main.zig", &.{}, 0, 4);
+    try expectClipped("main", "src/main.zig", &.{}, 4, 4);
+    try expectClipped("", "src/main.zig", &.{}, 0, 0);
+    // A character is never cut in half.
+    try expectClipped("a\xc3\xa9", "a\xc3\xa9\xe2\x82\xacb", &.{}, 0, 2);
+    try testing.expectEqual(4, columns("a\xc3\xa9\xe2\x82\xacb"));
+}
+
+test "control characters are shown, not sent" {
+    try expectClipped("a^[[2J^Ib^?", "a\x1b[2J\tb\x7f", &.{}, 0, 80);
+    // One that does not fit whole is left out.
+    try expectClipped("a", "a\x1b", &.{}, 0, 2);
+    try testing.expectEqual(3, columns("a\x1b"));
+}
+
+test "matched characters are marked" {
+    const on = style.matched;
+    const off = style.unmatched;
+    const marked = "s" ++ on ++ "rc" ++ off ++ "/" ++ on ++ "m" ++ off;
+    try expectClipped(marked, "src/m", &.{ 1, 2, 4 }, 0, 80);
+    // Every byte of a matched character is marked together.
+    try expectClipped(on ++ "\xc3\xa9" ++ off ++ "x", "\xc3\xa9x", &.{ 0, 1 }, 0, 80);
+    try expectClipped("ab" ++ on ++ "c" ++ off, "abcd", &.{2}, 0, 3);
+}
