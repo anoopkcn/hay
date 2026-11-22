@@ -1,6 +1,6 @@
 //! The terminal hay draws on. It is the controlling terminal, /dev/tty,
-//! because stdin and stdout are pipes. While open it is in raw mode and on
-//! the alternate screen.
+//! because stdin and stdout are pipes. While open it is in raw mode, and hay
+//! has either the alternate screen or a few rows below where the cursor was.
 
 const Terminal = @This();
 
@@ -13,10 +13,47 @@ tty: Io.File,
 /// Signal handlers write a byte to a pipe, and this is its read end. Polling
 /// it together with the keyboard turns signals into ordinary events.
 wake: posix.fd_t,
+/// Whether hay draws on the alternate screen, or else on rows of the normal
+/// screen that it reserved below the cursor.
+full_screen: bool,
 
 pub const Size = struct {
     rows: u16,
     cols: u16,
+};
+
+/// How many rows of the window hay draws on, the prompt's row included.
+pub const Height = union(enum) {
+    rows: u16,
+    /// A share of the window's rows, from 1 to 100.
+    percent: u8,
+
+    pub const default: Height = .{ .percent = 40 };
+    /// A share of the window is at least this many rows, if it has them.
+    const min_share = 10;
+
+    /// Reads "15" as rows and "40%" as a share of the window. Returns null
+    /// for anything else, and for fewer than 2 rows.
+    pub fn parse(text: []const u8) ?Height {
+        if (std.mem.endsWith(u8, text, "%")) {
+            const percent = std.fmt.parseInt(u8, text[0 .. text.len - 1], 10) catch return null;
+            return if (percent >= 1 and percent <= 100) .{ .percent = percent } else null;
+        }
+        const rows = std.fmt.parseInt(u16, text, 10) catch return null;
+        return if (rows >= 2) .{ .rows = rows } else null;
+    }
+
+    /// The rows to draw on in a window of `window_rows`.
+    pub fn resolve(height: Height, window_rows: u16) u16 {
+        const wanted: u32 = switch (height) {
+            .rows => |rows| rows,
+            .percent => |percent| if (percent == 100)
+                window_rows
+            else
+                @max(min_share, @as(u32, window_rows) * percent / 100),
+        };
+        return @intCast(@min(wanted, window_rows));
+    }
 };
 
 /// The byte a window-size change writes to the wake pipe. Any other byte
@@ -29,14 +66,22 @@ var global: struct {
     wake: posix.fd_t = -1,
     original: posix.termios = undefined,
     raw: bool = false,
+    /// What `restore` writes to give the screen back.
+    leave: []const u8 = "",
 } = .{};
 
-const enter_screen = "\x1b[?1049h";
-/// Ends a frame in progress, resets the style, and shows the cursor again.
+const enter_screen = "\x1b[?1049h\x1b[H";
+/// Both ways of leaving end a frame in progress, reset the style and show
+/// the cursor again. Leaving the reserved rows also clears them, from the
+/// first one, where the cursor rests between frames.
 const leave_screen = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l";
+const leave_rows = "\x1b[?2026l\x1b[0m\r\x1b[J\x1b[?25h";
 
-/// Returns `error.NoTerminal` when the process has no controlling terminal.
-pub fn open(io: Io) !Terminal {
+/// Puts the terminal in raw mode and takes the alternate screen when
+/// `height` asks for the whole window, or else reserves rows below the
+/// cursor. Returns `error.NoTerminal` when the process has no controlling
+/// terminal.
+pub fn open(io: Io, height: Height) !Terminal {
     const tty = Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write }) catch
         return error.NoTerminal;
     errdefer tty.close(io);
@@ -70,8 +115,29 @@ pub fn open(io: Io) !Terminal {
     };
     for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |signal| posix.sigaction(signal, &action, null);
 
-    try tty.writeStreamingAll(io, enter_screen);
-    return .{ .tty = tty, .wake = pipe[0] };
+    var t: Terminal = .{ .tty = tty, .wake = pipe[0], .full_screen = false };
+    const window = t.size();
+    const rows = height.resolve(window.rows);
+    t.full_screen = rows == window.rows;
+    global.leave = if (t.full_screen) leave_screen else leave_rows;
+    if (t.full_screen) {
+        try tty.writeStreamingAll(io, enter_screen);
+    } else {
+        var buffer: [64]u8 = undefined;
+        var writer = tty.writerStreaming(io, &buffer);
+        try t.reserve(&writer.interface, rows);
+        try writer.interface.flush();
+    }
+    return t;
+}
+
+/// Makes sure that `rows` rows exist from the cursor's row down, which
+/// scrolls the window when the cursor is near its bottom, and leaves the
+/// cursor on the first of them. Does nothing on the alternate screen.
+pub fn reserve(t: Terminal, w: *Io.Writer, rows: u16) Io.Writer.Error!void {
+    if (t.full_screen or rows < 2) return;
+    try w.splatByteAll('\n', rows - 1);
+    try w.print("\x1b[{d}A", .{rows - 1});
 }
 
 /// Puts the terminal back as `open` found it. It does nothing when the
@@ -79,7 +145,7 @@ pub fn open(io: Io) !Terminal {
 pub fn restore() void {
     if (!global.raw) return;
     global.raw = false;
-    _ = posix.system.write(global.tty, leave_screen.ptr, leave_screen.len);
+    _ = posix.system.write(global.tty, global.leave.ptr, global.leave.len);
     posix.tcsetattr(global.tty, .FLUSH, global.original) catch {};
 }
 
@@ -157,4 +223,28 @@ pub fn size(t: Terminal) Size {
         return .{ .rows = 24, .cols = 80 };
     }
     return .{ .rows = window.row, .cols = window.col };
+}
+
+const testing = std.testing;
+
+test "a height is rows or a share of the window" {
+    try testing.expectEqual(Height{ .rows = 15 }, Height.parse("15").?);
+    try testing.expectEqual(Height{ .percent = 40 }, Height.parse("40%").?);
+    try testing.expectEqual(Height{ .percent = 100 }, Height.parse("100%").?);
+    for ([_][]const u8{ "", "%", "0%", "101%", "1", "x", "-3", "4 0%" }) |bad| {
+        try testing.expectEqual(null, Height.parse(bad));
+    }
+}
+
+test "a height never exceeds the window" {
+    const share: Height = .{ .percent = 40 };
+    try testing.expectEqual(20, share.resolve(50));
+    // A share has a floor, which a small window caps.
+    try testing.expectEqual(10, share.resolve(24));
+    try testing.expectEqual(8, share.resolve(8));
+    try testing.expectEqual(50, (Height{ .percent = 100 }).resolve(50));
+    try testing.expectEqual(5, (Height{ .percent = 100 }).resolve(5));
+    try testing.expectEqual(15, (Height{ .rows = 15 }).resolve(50));
+    try testing.expectEqual(12, (Height{ .rows = 15 }).resolve(12));
+    try testing.expectEqual(10, Height.default.resolve(10));
 }

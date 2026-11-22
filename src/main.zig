@@ -24,6 +24,9 @@ const usage =
     \\  -q, --query <text>   Start with this query.
     \\  -f, --filter <text>  Print the lines that match, best first, without
     \\                       opening the interface.
+    \\      --height <rows>  Draw on this many rows below the cursor, or on a
+    \\                       share of the window such as 40%, the default.
+    \\                       100% takes the whole window.
     \\  -h, --help           Print this help.
     \\
     \\Exit status: 0 when a line was selected, 1 when none matched or none was
@@ -38,14 +41,16 @@ const exit_canceled = 130;
 const Options = struct {
     query: []const u8 = "",
     filter: ?[]const u8 = null,
+    height: Terminal.Height = .default,
 
-    const Flag = enum { query, filter, help };
+    const Flag = enum { query, filter, height, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
         .{ "--query", .query },
         .{ "-f", .filter },
         .{ "--filter", .filter },
+        .{ "--height", .height },
         .{ "-h", .help },
         .{ "--help", .help },
     });
@@ -72,6 +77,8 @@ const Options = struct {
             switch (flag) {
                 .query => options.query = value,
                 .filter => options.filter = value,
+                .height => options.height = Terminal.Height.parse(value) orelse
+                    fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
                 .help => unreachable,
             }
         }
@@ -98,7 +105,8 @@ pub fn main(init: std.process.Init) !void {
 
     const text = options.filter orelse {
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
-        const outcome = Interface.run(gpa, io, &store, options.query) catch |err| switch (err) {
+        const run = Interface.run(gpa, io, &store, options.query, options.height);
+        const outcome = run catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
             else => |e| return e,
         };
@@ -157,6 +165,9 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqualStrings("a b", options.query);
     try std.testing.expectEqualStrings("x=y", options.filter.?);
     try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
+    try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
+    const tall: Options = .parse(&.{ "hay", "--height=100%" });
+    try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
 }
 
 test {

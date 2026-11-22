@@ -1,5 +1,5 @@
-//! The full-screen interface: a prompt on the top line and the matching lines
-//! below it, best first.
+//! The interface: a prompt on its first row and the matching lines below it,
+//! best first. It takes the whole window or a few rows below the cursor.
 //!
 //! Four threads take part. The one that calls `run` owns the screen and all
 //! the state in this struct that is not marked as shared. The others read
@@ -24,7 +24,12 @@ gpa: Allocator,
 io: Io,
 store: *Store,
 terminal: Terminal,
+/// The size of the window, and how many of its rows hay draws on.
 size: Terminal.Size,
+height: Terminal.Height,
+rows: u16,
+/// The window changed size, so the next frame redraws everything.
+redraw_all: bool = false,
 out: Io.File.Writer,
 out_buffer: [32 * 1024]u8 = undefined,
 event_buffer: [64]Event = undefined,
@@ -117,16 +122,24 @@ const style = struct {
     const matched = "\x1b[32m";
     const unmatched = "\x1b[39m";
     const clear_to_end = "\x1b[K";
-    const begin_frame = "\x1b[?2026h\x1b[?25l\x1b[H";
+    const clear_below = "\x1b[J";
+    const begin_frame = "\x1b[?2026h\x1b[?25l";
     const end_frame = "\x1b[?25h\x1b[?2026l";
 };
 
 /// Opens the interface and returns when the user accepts a line or cancels.
 /// The terminal is restored before it returns. `store` must be empty: the
 /// interface reads stdin into it.
-pub fn run(gpa: Allocator, io: Io, store: *Store, query: []const u8) !Outcome {
-    const terminal: Terminal = try .open(io);
+pub fn run(
+    gpa: Allocator,
+    io: Io,
+    store: *Store,
+    query: []const u8,
+    height: Terminal.Height,
+) !Outcome {
+    const terminal: Terminal = try .open(io, height);
     defer Terminal.restore();
+    const size = terminal.size();
 
     // Never freed: the other threads use it until the process exits, which
     // is after this function returns.
@@ -136,7 +149,9 @@ pub fn run(gpa: Allocator, io: Io, store: *Store, query: []const u8) !Outcome {
         .io = io,
         .store = store,
         .terminal = terminal,
-        .size = terminal.size(),
+        .size = size,
+        .height = height,
+        .rows = height.resolve(size.rows),
         .out = undefined,
         .events = undefined,
         .prompt = .init(query),
@@ -284,6 +299,9 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
         .key => |key| return ui.handleKey(key),
         .resized => {
             ui.size = ui.terminal.size();
+            const window_rows = ui.size.rows;
+            ui.rows = if (ui.terminal.full_screen) window_rows else ui.height.resolve(window_rows);
+            ui.redraw_all = true;
             ui.scrollToSelected();
         },
         .terminated => return .canceled,
@@ -421,7 +439,7 @@ fn startSearch(ui: *Interface) void {
 
 /// The rows of the screen below the prompt.
 fn listRows(ui: *const Interface) usize {
-    return ui.size.rows -| 1;
+    return ui.rows -| 1;
 }
 
 /// How many lines the list holds: every line for an empty query, and the
@@ -446,7 +464,15 @@ fn draw(ui: *Interface) !void {
     const w = &ui.out.interface;
     const cols: usize = ui.size.cols;
     const empty = ui.queryIsEmpty();
+    // Between frames the cursor rests on the prompt's row. Every move within
+    // a frame is relative to it, since the rows may be anywhere in the window.
     try w.writeAll(style.begin_frame);
+    try w.writeAll(if (ui.terminal.full_screen) "\x1b[H" else "\r");
+    if (ui.redraw_all) {
+        try ui.terminal.reserve(w, ui.rows);
+        try w.writeAll(style.clear_below);
+        ui.redraw_all = false;
+    }
 
     // The prompt, cut on the left when it is too long to keep the cursor in view.
     const cursor_col = columns(ui.prompt.beforeCursor());
@@ -486,7 +512,8 @@ fn draw(ui: *Interface) !void {
         try w.writeAll(style.clear_to_end);
     }
 
-    try w.print("\x1b[1;{d}H" ++ style.end_frame, .{3 + cursor_col - skipped});
+    if (ui.listRows() > 0) try w.print("\x1b[{d}A", .{ui.listRows()});
+    try w.print("\x1b[{d}G" ++ style.end_frame, .{3 + cursor_col - skipped});
     try w.flush();
 }
 
