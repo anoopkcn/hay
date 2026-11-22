@@ -18,7 +18,9 @@ const Prompt = @import("Prompt.zig");
 const Searcher = @import("Searcher.zig");
 const Store = @import("Store.zig");
 const Terminal = @import("Terminal.zig");
+const width = @import("width.zig");
 const Hit = Searcher.Hit;
+const LineIndex = Store.LineIndex;
 
 gpa: Allocator,
 io: Io,
@@ -64,11 +66,16 @@ input_done: bool = false,
 /// The row of the list the cursor is on, and the first row on screen.
 selected: usize = 0,
 top: usize = 0,
+/// The lines marked with Tab, in the order they were marked. There are few
+/// enough that a list searched from the front does.
+marks: std.ArrayList(LineIndex) = .empty,
 /// Finds the characters to highlight in the lines on screen.
 matcher: *match.Matcher,
 
 pub const Outcome = union(enum) {
-    accepted: Store.LineIndex,
+    /// The marked lines, or the line under the cursor when none is marked,
+    /// in the order of the input.
+    accepted: []const LineIndex,
     /// Enter was pressed with no line to select.
     nothing,
     canceled,
@@ -119,6 +126,7 @@ const style = struct {
     const bold = "\x1b[1m";
     const dim = "\x1b[2m";
     const prompt = "\x1b[36m";
+    const marked = "\x1b[33m";
     const matched = "\x1b[32m";
     const unmatched = "\x1b[39m";
     const clear_to_end = "\x1b[K";
@@ -325,7 +333,7 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
 
             var replayed: usize = 0;
             while (replayed < ui.deferred_len and !ui.searching) : (replayed += 1) {
-                if (ui.actOnList(ui.deferred[replayed])) |outcome| return outcome;
+                if (try ui.actOnList(ui.deferred[replayed])) |outcome| return outcome;
             }
             // A key that asked for more hits deferred itself again.
             const kept = ui.deferred[replayed..ui.deferred_len];
@@ -343,7 +351,7 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
     return null;
 }
 
-fn handleKey(ui: *Interface, key: input.Key) ?Outcome {
+fn handleKey(ui: *Interface, key: input.Key) !?Outcome {
     // Once Enter waits for a search, only cancelling can change the outcome.
     const closing = ui.deferred_len > 0 and ui.deferred[ui.deferred_len - 1] == .enter;
     if (closing and key != .escape and key != .cancel) return null;
@@ -357,11 +365,10 @@ fn handleKey(ui: *Interface, key: input.Key) ?Outcome {
         .right => ui.prompt.right(),
         .home => ui.prompt.home(),
         .end => ui.prompt.end(),
-        .up, .down, .page_up, .page_down, .enter => {
+        .up, .down, .page_up, .page_down, .tab, .back_tab, .enter => {
             if (!ui.searching) return ui.actOnList(key);
             ui.deferKey(key);
         },
-        .tab, .back_tab => {},
         .escape, .cancel => return .canceled,
     }
     return null;
@@ -373,16 +380,17 @@ fn deferKey(ui: *Interface, key: input.Key) void {
     ui.deferred_len += 1;
 }
 
-/// Applies a key that moves the cursor in the list or accepts the line under
-/// it. Asserts that no search is in progress. A move past the hits on display,
-/// when there are more, asks for them and defers the key until they are in.
-fn actOnList(ui: *Interface, key: input.Key) ?Outcome {
+/// Applies a key that acts on the list: one that moves the cursor, marks the
+/// line under it, or accepts. Asserts that no search is in progress. A move
+/// past the hits on display, when there are more, asks for them and defers
+/// the key until they are in.
+fn actOnList(ui: *Interface, key: input.Key) !?Outcome {
     std.debug.assert(!ui.searching);
     const page = ui.listRows();
     const target = switch (key) {
-        .enter => return if (ui.lineAt(ui.selected)) |line| .{ .accepted = line } else .nothing,
-        .up => ui.selected -| 1,
-        .down => ui.selected + 1,
+        .enter => return try ui.accept(),
+        .up, .back_tab => ui.selected -| 1,
+        .down, .tab => ui.selected + 1,
         .page_up => ui.selected -| page,
         .page_down => ui.selected + page,
         else => unreachable,
@@ -393,11 +401,39 @@ fn actOnList(ui: *Interface, key: input.Key) ?Outcome {
         ui.deferKey(key);
         return null;
     }
+    if (key == .tab or key == .back_tab) {
+        if (ui.lineAt(ui.selected)) |line| try ui.toggleMark(line);
+    }
     ui.selected = @min(target, ui.listLen() -| 1);
     ui.scrollToSelected();
     // Fetch the next hits a page early, so that moving down rarely waits.
     if (more_exist and ui.selected + page >= ui.hits.items.len) ui.fetchMore();
     return null;
+}
+
+fn accept(ui: *Interface) !Outcome {
+    if (ui.marks.items.len == 0) {
+        const line = ui.lineAt(ui.selected) orelse return .nothing;
+        try ui.marks.append(ui.gpa, line);
+    }
+    std.mem.sortUnstable(LineIndex, ui.marks.items, {}, struct {
+        fn earlier(_: void, a: LineIndex, b: LineIndex) bool {
+            return @as(u32, @bitCast(a)) < @as(u32, @bitCast(b));
+        }
+    }.earlier);
+    return .{ .accepted = ui.marks.items };
+}
+
+fn markIndex(ui: *const Interface, line: LineIndex) ?usize {
+    return std.mem.findScalar(LineIndex, ui.marks.items, line);
+}
+
+fn toggleMark(ui: *Interface, line: LineIndex) !void {
+    if (ui.markIndex(line)) |i| {
+        _ = ui.marks.swapRemove(i);
+    } else {
+        try ui.marks.append(ui.gpa, line);
+    }
 }
 
 fn fetchMore(ui: *Interface) void {
@@ -449,7 +485,7 @@ fn listLen(ui: *const Interface) usize {
     return std.math.cast(usize, ui.store.lineCount()) orelse std.math.maxInt(usize);
 }
 
-fn lineAt(ui: *const Interface, row: usize) ?Store.LineIndex {
+fn lineAt(ui: *const Interface, row: usize) ?LineIndex {
     if (ui.queryIsEmpty()) return ui.store.nth(row);
     return if (row < ui.hits.items.len) ui.hits.items[row].line() else null;
 }
@@ -482,13 +518,19 @@ fn draw(ui: *Interface) !void {
     _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
     try w.writeAll(style.clear_to_end);
 
-    var counter_buffer: [64]u8 = undefined;
+    // The counter: marked lines in parentheses if there are any, then
+    // matches and total lines, then dots while input is still arriving.
+    var counter_buffer: [96]u8 = undefined;
+    var counter_writer: Io.Writer = .fixed(&counter_buffer);
     const total = ui.store.lineCount();
-    const counter = std.fmt.bufPrint(&counter_buffer, "{d}/{d}{s}", .{
+    const marked = ui.marks.items.len;
+    if (marked > 0) counter_writer.print("({d}) ", .{marked}) catch unreachable;
+    counter_writer.print("{d}/{d}{s}", .{
         if (empty) total else ui.match_count,
         total,
         if (ui.input_done) "" else " ...",
     }) catch unreachable;
+    const counter = counter_writer.buffered();
     if (2 + columns(ui.prompt.text()) + 2 + counter.len <= cols) {
         const format = "\x1b[{d}G" ++ style.dim ++ "{s}" ++ style.reset;
         try w.print(format, .{ cols - counter.len + 1, counter });
@@ -503,9 +545,13 @@ fn draw(ui: *Interface) !void {
             const line = ui.store.line(index);
             const found = if (empty) 0 else ui.matcher.positions(&query, line, &positions);
             std.mem.sortUnstable(u32, positions[0..found], {}, std.sort.asc(u32));
+            // Two columns before the line: a pointer on the current line,
+            // and a mark on the marked ones.
             const is_selected = item == ui.selected;
-            const pointer = style.bold ++ style.prompt ++ "> " ++ style.unmatched;
-            try w.writeAll(if (is_selected) pointer else "  ");
+            const is_marked = ui.markIndex(index) != null;
+            try w.writeAll(if (is_selected) style.bold ++ style.prompt ++ ">" else " ");
+            try w.writeAll(if (is_marked) style.marked ++ "+" else " ");
+            try w.writeAll(style.unmatched);
             _ = try writeClipped(w, line, positions[0..found], 0, cols -| 2);
             try w.writeAll(style.reset);
         }
@@ -524,10 +570,47 @@ fn columns(text: []const u8) usize {
     return writeClipped(&null_writer.writer, text, &.{}, 0, no_limit) catch unreachable;
 }
 
+/// One character of a line as the screen shows it.
+const Glyph = struct {
+    /// The bytes it takes in the line.
+    len: usize,
+    /// The columns it takes on screen.
+    cols: usize,
+    kind: enum {
+        /// Written as it is.
+        plain,
+        /// A control character, shown as a caret and a letter.
+        control,
+        /// Bytes that are not UTF-8, or a control character above ASCII,
+        /// shown as the replacement character.
+        replaced,
+    },
+
+    const replacement = "\u{fffd}";
+
+    /// Reads the glyph at the start of `text`. Asserts that there is a byte.
+    fn at(text: []const u8) Glyph {
+        const c = text[0];
+        if (c < 0x80) {
+            if (std.ascii.isControl(c)) return .{ .len = 1, .cols = 2, .kind = .control };
+            return .{ .len = 1, .cols = 1, .kind = .plain };
+        }
+        const bad: Glyph = .{ .len = 1, .cols = 1, .kind = .replaced };
+        const len = std.unicode.utf8ByteSequenceLength(c) catch return bad;
+        if (len > text.len) return bad;
+        const character = std.unicode.utf8Decode(text[0..len]) catch return bad;
+        // U+0080 to U+009F are control characters too, and some terminals
+        // obey them.
+        if (character < 0xa0) return .{ .len = len, .cols = 1, .kind = .replaced };
+        return .{ .len = len, .cols = width.of(character), .kind = .plain };
+    }
+};
+
 /// Writes `text` without its first `skip` columns, and stops before column
 /// `skip + max_cols`. The bytes at `positions`, which are sorted, are shown as
-/// matched. Control characters are shown as a caret and a letter, so that no
-/// input can send commands to the terminal. Returns the columns written.
+/// matched. Control characters and bytes that are not UTF-8 are shown in a
+/// harmless form, so that no input can send commands to the terminal.
+/// Returns the columns written.
 fn writeClipped(
     w: *Io.Writer,
     text: []const u8,
@@ -540,12 +623,9 @@ fn writeClipped(
     var matched = false;
     var i: usize = 0;
     while (i < text.len) {
-        const c = text[i];
-        const sequence_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
-        const end = @min(text.len, i + sequence_len);
-        const control = std.ascii.isControl(c);
-        const width: usize = if (control) 2 else 1;
-        if (col + width > skip +| max_cols) break;
+        const glyph: Glyph = .at(text[i..]);
+        const end = i + glyph.len;
+        if (col + glyph.cols > skip +| max_cols) break;
 
         while (next_position < positions.len and positions[next_position] < i) next_position += 1;
         const is_match = next_position < positions.len and positions[next_position] < end;
@@ -554,13 +634,16 @@ fn writeClipped(
                 try w.writeAll(if (is_match) style.matched else style.unmatched);
                 matched = is_match;
             }
-            if (control) {
-                try w.writeAll(&.{ '^', c ^ 0x40 });
-            } else {
-                try w.writeAll(text[i..end]);
+            switch (glyph.kind) {
+                .plain => try w.writeAll(text[i..end]),
+                .control => try w.writeAll(&.{ '^', text[i] ^ 0x40 }),
+                .replaced => try w.writeAll(Glyph.replacement),
             }
+        } else if (col + glyph.cols > skip) {
+            // The cut goes through a wide character: its right half is blank.
+            try w.splatByteAll(' ', col + glyph.cols - skip);
         }
-        col += width;
+        col += glyph.cols;
         i = end;
     }
     if (matched) try w.writeAll(style.unmatched);
@@ -607,4 +690,28 @@ test "matched characters are marked" {
     // Every byte of a matched character is marked together.
     try expectClipped(on ++ "\xc3\xa9" ++ off ++ "x", "\xc3\xa9x", &.{ 0, 1 }, 0, 80);
     try expectClipped("ab" ++ on ++ "c" ++ off, "abcd", &.{2}, 0, 3);
+}
+
+test "wide and combining characters take their columns" {
+    // Each ideograph is two columns.
+    try testing.expectEqual(6, columns("\u{65e5}\u{672c}\u{8a9e}"));
+    try expectClipped("a\u{65e5}", "a\u{65e5}\u{672c}", &.{}, 0, 3);
+    try expectClipped("a\u{65e5}", "a\u{65e5}\u{672c}", &.{}, 0, 4);
+    try expectClipped("a\u{65e5}\u{672c}", "a\u{65e5}\u{672c}", &.{}, 0, 5);
+    // A combining accent takes none, and stays with its letter.
+    try testing.expectEqual(2, columns("e\u{301}x"));
+    try expectClipped("e\u{301}", "e\u{301}x", &.{}, 0, 1);
+    // A cut through a wide character leaves a blank.
+    try expectClipped(" b", "\u{65e5}b", &.{}, 1, 5);
+    try testing.expectEqual(2, columns("\u{1f600}"));
+}
+
+test "bytes that are not text are replaced" {
+    const r = Glyph.replacement;
+    try expectClipped("a" ++ r ++ "b", "a\xffb", &.{}, 0, 80);
+    // A character cut short at the end of the line.
+    try expectClipped("a" ++ r ++ r, "a\xe6\x97", &.{}, 0, 80);
+    // U+009B, which some terminals take as the start of a command.
+    try expectClipped("a" ++ r ++ "2J", "a\xc2\x9b2J", &.{}, 0, 80);
+    try testing.expectEqual(3, columns("a\xffb"));
 }

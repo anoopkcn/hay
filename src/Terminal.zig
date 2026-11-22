@@ -70,12 +70,15 @@ var global: struct {
     leave: []const u8 = "",
 } = .{};
 
+/// Lines are not wrapped while hay is open. A line that turns out wider than
+/// hay measured is then cut by the terminal, and cannot push rows down.
+const no_wrap = "\x1b[?7l";
 const enter_screen = "\x1b[?1049h\x1b[H";
-/// Both ways of leaving end a frame in progress, reset the style and show
-/// the cursor again. Leaving the reserved rows also clears them, from the
-/// first one, where the cursor rests between frames.
-const leave_screen = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l";
-const leave_rows = "\x1b[?2026l\x1b[0m\r\x1b[J\x1b[?25h";
+/// Both ways of leaving end a frame in progress, reset the style, show the
+/// cursor again and turn wrapping back on. Leaving the reserved rows also
+/// clears them, from the first one, where the cursor rests between frames.
+const leave_screen = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1049l";
+const leave_rows = "\x1b[?2026l\x1b[0m\r\x1b[J\x1b[?25h\x1b[?7h";
 
 /// Puts the terminal in raw mode and takes the alternate screen when
 /// `height` asks for the whole window, or else reserves rows below the
@@ -104,7 +107,8 @@ pub fn open(io: Io, height: Height) !Terminal {
     raw.lflag.ISIG = false;
     raw.cc[@backingInt(posix.V.MIN)] = 1;
     raw.cc[@backingInt(posix.V.TIME)] = 0;
-    try posix.tcsetattr(tty.handle, .FLUSH, raw);
+    // Not flushing keeps what was typed before hay was ready for it.
+    try posix.tcsetattr(tty.handle, .NOW, raw);
     global.raw = true;
     errdefer restore();
 
@@ -121,10 +125,11 @@ pub fn open(io: Io, height: Height) !Terminal {
     t.full_screen = rows == window.rows;
     global.leave = if (t.full_screen) leave_screen else leave_rows;
     if (t.full_screen) {
-        try tty.writeStreamingAll(io, enter_screen);
+        try tty.writeStreamingAll(io, enter_screen ++ no_wrap);
     } else {
         var buffer: [64]u8 = undefined;
         var writer = tty.writerStreaming(io, &buffer);
+        try writer.interface.writeAll(no_wrap);
         try t.reserve(&writer.interface, rows);
         try writer.interface.flush();
     }

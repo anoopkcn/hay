@@ -29,6 +29,9 @@ const usage =
     \\                       100% takes the whole window.
     \\  -h, --help           Print this help.
     \\
+    \\Enter prints the line under the cursor. Tab marks a line, and Enter then
+    \\prints the marked lines instead.
+    \\
     \\Exit status: 0 when a line was selected, 1 when none matched or none was
     \\selected, 2 on an error, 130 when cancelled.
     \\
@@ -111,9 +114,11 @@ pub fn main(init: std.process.Init) !void {
             else => |e| return e,
         };
         switch (outcome) {
-            .accepted => |line| {
-                out.writeAll(store.line(line)) catch {};
-                out.writeByte('\n') catch {};
+            .accepted => |lines| {
+                for (lines) |line| {
+                    out.writeAll(store.line(line)) catch {};
+                    out.writeByte('\n') catch {};
+                }
                 out.flush() catch {};
                 std.process.exit(0);
             },
@@ -178,4 +183,5 @@ test {
     _ = Terminal;
     _ = @import("input.zig");
     _ = @import("Prompt.zig");
+    _ = @import("width.zig");
 }
