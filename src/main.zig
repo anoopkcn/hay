@@ -172,6 +172,8 @@ fn filter(gpa: Allocator, io: Io, store: *const Store, text: []const u8, out: *I
 
     var searcher: Searcher = try .init(gpa, io, store, 0);
     defer searcher.deinit();
+    // One search does not repay the cost of the line masks.
+    searcher.use_masks = false;
     var set: Searcher.MatchSet = .{};
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);

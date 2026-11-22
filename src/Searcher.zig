@@ -22,6 +22,10 @@ store: *const Store,
 workers: []Worker,
 /// The best hits of the search in progress, or of the last one, best first.
 best: std.ArrayList(Hit) = .empty,
+/// Whether a search rejects lines by their masks before it scans them.
+/// Computing the masks of a chunk costs more than one search of it saves,
+/// so a caller that searches once turns this off.
+use_masks: bool = true,
 
 /// The match bits of one chunk's lines.
 const Words = [Chunk.max_lines / 64]u64;
@@ -102,6 +106,7 @@ const Job = struct {
     base: ?*const MatchSet,
     out: *MatchSet,
     limit: usize,
+    use_masks: bool,
     io: Io,
     canceled: *const std.atomic.Value(bool),
     next: std.atomic.Value(usize) = .init(0),
@@ -168,6 +173,7 @@ pub fn search(
         .base = base,
         .out = out,
         .limit = limit,
+        .use_masks = s.use_masks,
         .io = s.io,
         .canceled = canceled,
         .best = &s.best,
@@ -209,7 +215,7 @@ fn firstBits(n: usize) u64 {
 fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     const chunk = job.chunks[c];
     const count = chunk.count.load(.acquire);
-    chunk.ensureMasks(count);
+    if (job.use_masks) chunk.ensureMasks(count);
     const wanted: @Vector(64, u64) = @splat(job.query.mask);
 
     var known_words: ?*const Words = null;
@@ -229,7 +235,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         const n_known = @min(n, known_count -| first);
         var candidates = firstBits(n) & ~firstBits(n_known);
         if (known_words) |known| candidates |= known[word] & firstBits(n_known);
-        if (candidates != 0) {
+        if (job.use_masks and candidates != 0) {
             // One comparison per line rejects those that lack a query
             // character.
             const masks: @Vector(64, u64) = chunk.masks[first..][0..64].*;
@@ -246,7 +252,9 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             found |= @as(u64, 1) << bit;
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
             if (floor != 0) {
-                const bound = match.upperBound(job.query, line, chunk.masks[pos]);
+                // Without its mask, a line is taken to have every character.
+                const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
+                const bound = match.upperBound(job.query, line, mask);
                 if (Hit.init(bound, line.len, index).rank() < floor) continue;
             }
             const hit: Hit = .init(w.matcher.scoreLocated(job.query, line), line.len, index);
