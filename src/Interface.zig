@@ -118,6 +118,8 @@ const Search = struct {
 };
 
 const min_limit = 128;
+/// What the prompt's row starts with, before the query.
+const prompt_lead = ">> ";
 /// How long a lone escape byte may wait for the rest of a sequence before it
 /// counts as the Escape key.
 const escape_timeout_ms = 25;
@@ -528,12 +530,12 @@ fn draw(ui: *Interface) !void {
 
     // The prompt, cut on the left when it is too long to keep the cursor in view.
     const cursor_col = columns(ui.prompt.beforeCursor());
-    const room = cols -| 3;
+    const room = cols -| (prompt_lead.len + 1);
     const skipped = cursor_col -| room;
     // Each row is cleared before it is written. After a row that reaches the
     // right edge the cursor is still on the last column, and clearing from
     // there would erase the character just written.
-    try w.writeAll(style.clear_to_end ++ style.prompt ++ "> " ++ style.reset);
+    try w.writeAll(style.clear_to_end ++ style.prompt ++ prompt_lead ++ style.reset);
     _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
 
     // The counter: marked lines in parentheses if there are any, then
@@ -549,7 +551,7 @@ fn draw(ui: *Interface) !void {
         if (ui.input_done) "" else " ...",
     }) catch unreachable;
     const counter = counter_writer.buffered();
-    if (2 + columns(ui.prompt.text()) + 2 + counter.len <= cols) {
+    if (prompt_lead.len + columns(ui.prompt.text()) + 2 + counter.len <= cols) {
         const format = "\x1b[{d}G" ++ style.dim ++ "{s}" ++ style.reset;
         try w.print(format, .{ cols - counter.len + 1, counter });
     }
@@ -576,7 +578,7 @@ fn draw(ui: *Interface) !void {
     }
 
     if (list_rows > 0) try w.print("\x1b[{d}A", .{list_rows});
-    try w.print("\x1b[{d}G" ++ style.end_frame, .{3 + cursor_col - skipped});
+    try w.print("\x1b[{d}G" ++ style.end_frame, .{prompt_lead.len + 1 + cursor_col - skipped});
     try w.flush();
 }
 
