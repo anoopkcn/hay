@@ -103,7 +103,23 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(exit_error);
 }
 
-pub fn main(init: std.process.Init) !void {
+/// The reader of the output going away, as in "hay -f x | head", is not an
+/// error. Anything else that stops the output is.
+fn writeFailed(stdout: *const Io.File.Writer) noreturn {
+    const err = stdout.err orelse error.WriteFailed;
+    if (err == error.BrokenPipe) std.process.exit(0);
+    fail("cannot write the output: {t}", .{err});
+}
+
+pub fn main(init: std.process.Init) void {
+    // Every error ends the program here, with the status for errors. A
+    // returned error would end it with status 1, which means "no match",
+    // and only once the runtime had waited for the interface's threads,
+    // which never end.
+    run(init) catch |err| fail("{t}", .{err});
+}
+
+fn run(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -116,8 +132,9 @@ pub fn main(init: std.process.Init) !void {
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
     if (options.command == .version) {
-        try out.print("hay {s}\n", .{version});
-        return out.flush();
+        out.print("hay {s}\n", .{version}) catch writeFailed(&stdout);
+        out.flush() catch writeFailed(&stdout);
+        return;
     }
 
     // The process exits right after printing, so nothing is freed.
@@ -125,20 +142,18 @@ pub fn main(init: std.process.Init) !void {
 
     const text = options.filter orelse {
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
-        const run = Interface.run(gpa, io, &store, options.query, options.height);
-        const outcome = run catch |err| switch (err) {
+        const finder = Interface.run(gpa, io, &store, options.query, options.height);
+        const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
-            // Exits here: returning would make the runtime wait for the
-            // interface's threads, which never end.
-            else => |e| fail("{t}", .{e}),
+            else => |e| return e,
         };
         switch (outcome) {
             .accepted => |lines| {
                 for (lines) |line| {
-                    out.writeAll(store.line(line)) catch {};
-                    out.writeByte('\n') catch {};
+                    out.writeAll(store.line(line)) catch writeFailed(&stdout);
+                    out.writeByte('\n') catch writeFailed(&stdout);
                 }
-                out.flush() catch {};
+                out.flush() catch writeFailed(&stdout);
                 std.process.exit(0);
             },
             .nothing => std.process.exit(exit_no_match),
@@ -148,11 +163,10 @@ pub fn main(init: std.process.Init) !void {
     try store.readAll(io, .stdin());
 
     const printed = filter(gpa, io, &store, text, out) catch |err| switch (err) {
-        // The reader of the output went away, as in "hay -f x | head".
-        error.WriteFailed => std.process.exit(0),
+        error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
-    out.flush() catch {};
+    out.flush() catch writeFailed(&stdout);
     std.process.exit(if (printed > 0) 0 else exit_no_match);
 }
 
