@@ -128,7 +128,9 @@ pub fn main(init: std.process.Init) !void {
         const run = Interface.run(gpa, io, &store, options.query, options.height);
         const outcome = run catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
-            else => |e| return e,
+            // Exits here: returning would make the runtime wait for the
+            // interface's threads, which never end.
+            else => |e| fail("{t}", .{e}),
         };
         switch (outcome) {
             .accepted => |lines| {
