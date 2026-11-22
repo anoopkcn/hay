@@ -1,9 +1,10 @@
 //! The parallel search. Worker tasks take chunks of lines from a shared
-//! counter, reject most lines by their mask, score the rest, and keep only
-//! the best hits. Once enough good hits are known, a line whose score bound
-//! is below them is counted as a match without being scored. The set of
-//! matching lines is kept as a bitmap, so that a query that extends the
-//! previous one searches only the lines that matched.
+//! counter, reject most lines by their mask, score the rest, and add them to
+//! the best hits of the search, which the workers share. Once enough good
+//! hits are known, a line whose score bound is below them is counted as a
+//! match without being scored. The set of matching lines is kept as a bitmap,
+//! so that a query that extends the previous one searches only the lines
+//! that matched.
 
 const Searcher = @This();
 
@@ -19,7 +20,8 @@ gpa: Allocator,
 io: Io,
 store: *const Store,
 workers: []Worker,
-merged: std.ArrayList(Hit) = .empty,
+/// The best hits of the search in progress, or of the last one, best first.
+best: std.ArrayList(Hit) = .empty,
 
 /// The match bits of one chunk's lines.
 const Words = [Chunk.max_lines / 64]u64;
@@ -86,11 +88,11 @@ pub const MatchSet = struct {
 
 const Worker = struct {
     matcher: match.Matcher = .{},
-    hits: std.ArrayList(Hit) = .empty,
-    /// The rank of the worst hit kept once `hits` is full, and 0 before that.
-    floor: u64 = 0,
+    /// Hits found since the worker last moved its own to the job's. It does
+    /// that at the end of every chunk, so the hits of one chunk always fit.
+    batch: [Chunk.max_lines]Hit = undefined,
+    batch_len: usize = 0,
     count: u64 = 0,
-    failed: bool = false,
 };
 
 /// What the workers of one search share.
@@ -100,11 +102,17 @@ const Job = struct {
     base: ?*const MatchSet,
     out: *MatchSet,
     limit: usize,
-    gpa: Allocator,
+    io: Io,
     canceled: *const std.atomic.Value(bool),
     next: std.atomic.Value(usize) = .init(0),
-    /// The highest floor of any worker. That worker alone holds `limit` hits
-    /// at least this good, so no worse hit can be in the result.
+    mutex: Io.Mutex = .init,
+    /// The best `limit` hits of all workers so far, a min-heap once it is
+    /// full, so that most hits are dismissed by one comparison with the
+    /// worst one kept. Guarded by `mutex`. It has room for every hit it can
+    /// come to hold.
+    best: *std.ArrayList(Hit),
+    /// The rank of the worst hit in `best` once that is full, and 0 before.
+    /// No worse hit can be in the result.
     floor: std.atomic.Value(u64) = .init(0),
 };
 
@@ -117,9 +125,8 @@ pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocat
 }
 
 pub fn deinit(s: *Searcher) void {
-    for (s.workers) |*w| w.hits.deinit(s.gpa);
     s.gpa.free(s.workers);
-    s.merged.deinit(s.gpa);
+    s.best.deinit(s.gpa);
     s.* = undefined;
 }
 
@@ -152,21 +159,23 @@ pub fn search(
     out.chunk_count = @intCast(chunks.len);
     out.count = 0;
 
+    // Room for every hit that can be kept, so that no worker allocates.
+    s.best.clearRetainingCapacity();
+    try s.best.ensureTotalCapacity(s.gpa, @min(limit, chunks.len * Chunk.max_lines));
     var job: Job = .{
         .chunks = chunks,
         .query = query,
         .base = base,
         .out = out,
         .limit = limit,
-        .gpa = s.gpa,
+        .io = s.io,
         .canceled = canceled,
+        .best = &s.best,
     };
     const workers = s.workers[0..@max(1, @min(s.workers.len, chunks.len))];
     for (workers) |*w| {
-        w.hits.clearRetainingCapacity();
-        w.floor = 0;
+        w.batch_len = 0;
         w.count = 0;
-        w.failed = false;
     }
 
     var group: Io.Group = .init;
@@ -179,14 +188,9 @@ pub fn search(
     try group.await(s.io);
     if (canceled.load(.monotonic)) return null;
 
-    s.merged.clearRetainingCapacity();
-    for (workers) |*w| {
-        if (w.failed) return error.OutOfMemory;
-        out.count += w.count;
-        try s.merged.appendSlice(s.gpa, w.hits.items);
-    }
-    std.mem.sortUnstable(Hit, s.merged.items, {}, Hit.better);
-    return s.merged.items[0..@min(limit, s.merged.items.len)];
+    for (workers) |*w| out.count += w.count;
+    std.mem.sortUnstable(Hit, s.best.items, {}, Hit.better);
+    return s.best.items;
 }
 
 fn work(job: *Job, w: *Worker) void {
@@ -232,7 +236,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             candidates &= @bitCast((masks & wanted) == wanted);
         }
 
-        const shared_floor = job.floor.load(.monotonic);
+        const floor = job.floor.load(.monotonic);
         var found: u64 = 0;
         while (candidates != 0) : (candidates &= candidates - 1) {
             const bit: u6 = @intCast(@ctz(candidates));
@@ -241,50 +245,64 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             if (!w.matcher.locate(job.query, line)) continue;
             found |= @as(u64, 1) << bit;
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
-            const floor = @max(w.floor, shared_floor);
             if (floor != 0) {
                 const bound = match.upperBound(job.query, line, chunk.masks[pos]);
                 if (Hit.init(bound, line.len, index).rank() < floor) continue;
             }
-            keep(job, w, .init(w.matcher.scoreLocated(job.query, line), line.len, index));
+            const hit: Hit = .init(w.matcher.scoreLocated(job.query, line), line.len, index);
+            if (hit.rank() < floor) continue;
+            w.batch[w.batch_len] = hit;
+            w.batch_len += 1;
         }
         out_word.* = found;
         matched += @popCount(found);
+        // Hits that can raise the floor go in at once, since a higher floor
+        // spares every worker the scoring of more lines: enough hits to
+        // fill the heap, or any hit once it is full.
+        if (w.batch_len != 0 and (floor != 0 or w.batch_len >= job.limit)) flush(job, w);
     }
     job.out.covered[c] = count;
     w.count += matched;
+    flush(job, w);
 }
 
-/// Adds a hit to the worker's best `limit` hits, kept as a min-heap so that
-/// most hits are dismissed by one comparison with the worst one kept.
-fn keep(job: *Job, w: *Worker, hit: Hit) void {
-    const heap = w.hits.items;
-    if (heap.len < job.limit) {
-        w.hits.append(job.gpa, hit) catch {
-            @branchHint(.cold);
-            w.failed = true;
-            return;
-        };
-        if (w.hits.items.len == job.limit) {
-            // Full: from here on it must be a heap.
-            var i = job.limit / 2;
-            while (i > 0) {
-                i -= 1;
-                siftDown(w.hits.items, i);
-            }
-            raiseFloor(job, w);
-        }
-        return;
+/// Moves the worker's hits to the job's best hits.
+fn flush(job: *Job, w: *Worker) void {
+    var batch: []const Hit = w.batch[0..w.batch_len];
+    if (batch.len == 0) return;
+    w.batch_len = 0;
+    job.mutex.lockUncancelable(job.io);
+    defer job.mutex.unlock(job.io);
+
+    const best = job.best;
+    const room = job.limit - best.items.len;
+    if (room > 0) {
+        // Not full yet: hits are only collected.
+        const fitting = batch[0..@min(room, batch.len)];
+        best.appendSliceAssumeCapacity(fitting);
+        batch = batch[fitting.len..];
+        if (fitting.len < room) return;
+        heapify(job);
     }
-    if (hit.rank() <= heap[0].rank()) return;
-    heap[0] = hit;
-    siftDown(heap, 0);
-    raiseFloor(job, w);
+    const heap = best.items;
+    for (batch) |hit| {
+        if (hit.rank() <= heap[0].rank()) continue;
+        heap[0] = hit;
+        siftDown(heap, 0);
+    }
+    job.floor.store(heap[0].rank(), .monotonic);
 }
 
-fn raiseFloor(job: *Job, w: *Worker) void {
-    w.floor = w.hits.items[0].rank();
-    if (w.floor > job.floor.load(.monotonic)) _ = job.floor.fetchMax(w.floor, .monotonic);
+/// Makes a heap of the job's best hits, which have just come to `limit`, and
+/// sets the floor. Assumes that no other thread uses them meanwhile.
+fn heapify(job: *Job) void {
+    const heap = job.best.items;
+    var i = heap.len / 2;
+    while (i > 0) {
+        i -= 1;
+        siftDown(heap, i);
+    }
+    job.floor.store(heap[0].rank(), .monotonic);
 }
 
 fn siftDown(heap: []Hit, start: usize) void {
