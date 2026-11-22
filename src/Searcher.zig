@@ -1,0 +1,447 @@
+//! The parallel search. Worker tasks take chunks of lines from a shared
+//! counter, reject most lines by their mask, score the rest, and keep only
+//! the best hits. Once enough good hits are known, a line whose score bound
+//! is below them is counted as a match without being scored. The set of
+//! matching lines is kept as a bitmap, so that a query that extends the
+//! previous one searches only the lines that matched.
+
+const Searcher = @This();
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const match = @import("match.zig");
+const Store = @import("Store.zig");
+const Chunk = Store.Chunk;
+
+gpa: Allocator,
+io: Io,
+store: *const Store,
+workers: []Worker,
+merged: std.ArrayList(Hit) = .empty,
+
+/// The match bits of one chunk's lines.
+const Words = [Chunk.max_lines / 64]u64;
+
+/// A matching line with what ranking needs. Read as an integer, a larger hit
+/// is a better one: the score decides, then the shorter line, then the
+/// earlier one.
+pub const Hit = packed struct(u64) {
+    /// The complement of the line's index, so that earlier lines rank higher.
+    line_inverted: u32,
+    /// What the line's length lacks to 65535, or 0 for a longer line.
+    brevity: u16,
+    score: u16,
+
+    fn init(score: u32, len: usize, index: Store.LineIndex) Hit {
+        const cap = std.math.maxInt(u16);
+        return .{
+            .score = @intCast(@min(score, cap)),
+            .brevity = @intCast(cap - @min(len, cap)),
+            .line_inverted = ~@as(u32, @bitCast(index)),
+        };
+    }
+
+    pub fn line(hit: Hit) Store.LineIndex {
+        return @bitCast(~hit.line_inverted);
+    }
+
+    fn rank(hit: Hit) u64 {
+        return @bitCast(hit);
+    }
+
+    fn better(_: void, a: Hit, b: Hit) bool {
+        return a.rank() > b.rank();
+    }
+};
+
+/// The lines that matched a query, one bit per line.
+pub const MatchSet = struct {
+    bits: []Words = &.{},
+    /// For each chunk, how many of its lines the search looked at. Lines that
+    /// arrived later are not in the set either way.
+    covered: []u32 = &.{},
+    chunk_count: u32 = 0,
+    count: u64 = 0,
+
+    pub fn deinit(set: *MatchSet, gpa: Allocator) void {
+        gpa.free(set.bits);
+        gpa.free(set.covered);
+        set.* = undefined;
+    }
+
+    fn reserve(set: *MatchSet, gpa: Allocator, chunk_count: usize) Allocator.Error!void {
+        if (set.covered.len >= chunk_count) return;
+        const n = @max(chunk_count, set.covered.len * 2);
+        set.bits = try gpa.realloc(set.bits, n);
+        set.covered = try gpa.realloc(set.covered, n);
+    }
+
+    pub fn contains(set: *const MatchSet, index: Store.LineIndex) bool {
+        const bit: u6 = @truncate(index.pos);
+        return set.bits[index.chunk][index.pos / 64] >> bit & 1 != 0;
+    }
+};
+
+const Worker = struct {
+    matcher: match.Matcher = .{},
+    hits: std.ArrayList(Hit) = .empty,
+    /// The rank of the worst hit kept once `hits` is full, and 0 before that.
+    floor: u64 = 0,
+    count: u64 = 0,
+    failed: bool = false,
+};
+
+/// What the workers of one search share.
+const Job = struct {
+    chunks: []const *Chunk,
+    query: *const match.Query,
+    base: ?*const MatchSet,
+    out: *MatchSet,
+    limit: usize,
+    gpa: Allocator,
+    canceled: *const std.atomic.Value(bool),
+    next: std.atomic.Value(usize) = .init(0),
+    /// The highest floor of any worker. That worker alone holds `limit` hits
+    /// at least this good, so no worse hit can be in the result.
+    floor: std.atomic.Value(u64) = .init(0),
+};
+
+/// `threads` of 0 uses every CPU.
+pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocator.Error!Searcher {
+    const n = if (threads != 0) threads else std.Thread.getCpuCount() catch 1;
+    const workers = try gpa.alloc(Worker, n);
+    for (workers) |*w| w.* = .{};
+    return .{ .gpa = gpa, .io = io, .store = store, .workers = workers };
+}
+
+pub fn deinit(s: *Searcher) void {
+    for (s.workers) |*w| w.hits.deinit(s.gpa);
+    s.gpa.free(s.workers);
+    s.merged.deinit(s.gpa);
+    s.* = undefined;
+}
+
+/// Searches the lines read so far and returns the best `limit` hits, best
+/// first. The slice is valid until the next search. `out` receives the set of
+/// every matching line.
+///
+/// `base` may be the set of an earlier query that the new query extends. Then
+/// only its lines, and lines that arrived after it, are searched.
+///
+/// Returns null when `canceled` was set during the search. `out` is then
+/// incomplete and must not be used as a base.
+///
+/// Asserts that the query is not empty and that `base` is not `out`. Assumes
+/// that no other search runs on the store, because the workers fill in the
+/// line masks of the chunks they visit.
+pub fn search(
+    s: *Searcher,
+    query: *const match.Query,
+    base: ?*const MatchSet,
+    out: *MatchSet,
+    limit: usize,
+    canceled: *const std.atomic.Value(bool),
+) (Allocator.Error || Io.Cancelable)!?[]const Hit {
+    assert(!query.isEmpty());
+    assert(base != out);
+    assert(limit > 0);
+    const chunks = s.store.chunkSlice();
+    try out.reserve(s.gpa, chunks.len);
+    out.chunk_count = @intCast(chunks.len);
+    out.count = 0;
+
+    var job: Job = .{
+        .chunks = chunks,
+        .query = query,
+        .base = base,
+        .out = out,
+        .limit = limit,
+        .gpa = s.gpa,
+        .canceled = canceled,
+    };
+    const workers = s.workers[0..@max(1, @min(s.workers.len, chunks.len))];
+    for (workers) |*w| {
+        w.hits.clearRetainingCapacity();
+        w.floor = 0;
+        w.count = 0;
+        w.failed = false;
+    }
+
+    var group: Io.Group = .init;
+    for (workers[1..]) |*w| {
+        // Without a free thread, the remaining workers get no chunks and the
+        // ones that run take them all.
+        group.concurrent(s.io, work, .{ &job, w }) catch break;
+    }
+    work(&job, &workers[0]);
+    try group.await(s.io);
+    if (canceled.load(.monotonic)) return null;
+
+    s.merged.clearRetainingCapacity();
+    for (workers) |*w| {
+        if (w.failed) return error.OutOfMemory;
+        out.count += w.count;
+        try s.merged.appendSlice(s.gpa, w.hits.items);
+    }
+    std.mem.sortUnstable(Hit, s.merged.items, {}, Hit.better);
+    return s.merged.items[0..@min(limit, s.merged.items.len)];
+}
+
+fn work(job: *Job, w: *Worker) void {
+    while (!job.canceled.load(.monotonic)) {
+        const c = job.next.fetchAdd(1, .monotonic);
+        if (c >= job.chunks.len) return;
+        searchChunk(job, w, c);
+    }
+}
+
+/// A word with its first `n` bits set.
+fn firstBits(n: usize) u64 {
+    return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
+}
+
+fn searchChunk(job: *Job, w: *Worker, c: usize) void {
+    const chunk = job.chunks[c];
+    const count = chunk.count.load(.acquire);
+    chunk.ensureMasks(count);
+    const wanted: @Vector(64, u64) = @splat(job.query.mask);
+
+    var known_words: ?*const Words = null;
+    var known_count: usize = 0;
+    if (job.base) |base| {
+        if (c < base.chunk_count) {
+            known_words = &base.bits[c];
+            known_count = base.covered[c];
+        }
+    }
+
+    var matched: u64 = 0;
+    for (&job.out.bits[c], 0..) |*out_word, word| {
+        const first = word * 64;
+        const n = @min(64, count -| first);
+        // Lines the base set covers are candidates only if they are in it.
+        const n_known = @min(n, known_count -| first);
+        var candidates = firstBits(n) & ~firstBits(n_known);
+        if (known_words) |known| candidates |= known[word] & firstBits(n_known);
+        if (candidates != 0) {
+            // One comparison per line rejects those that lack a query
+            // character.
+            const masks: @Vector(64, u64) = chunk.masks[first..][0..64].*;
+            candidates &= @bitCast((masks & wanted) == wanted);
+        }
+
+        const shared_floor = job.floor.load(.monotonic);
+        var found: u64 = 0;
+        while (candidates != 0) : (candidates &= candidates - 1) {
+            const bit: u6 = @intCast(@ctz(candidates));
+            const pos = first + bit;
+            const line = chunk.line(pos);
+            if (!w.matcher.locate(job.query, line)) continue;
+            found |= @as(u64, 1) << bit;
+            const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
+            const floor = @max(w.floor, shared_floor);
+            if (floor != 0) {
+                const bound = match.upperBound(job.query, line, chunk.masks[pos]);
+                if (Hit.init(bound, line.len, index).rank() < floor) continue;
+            }
+            keep(job, w, .init(w.matcher.scoreLocated(job.query, line), line.len, index));
+        }
+        out_word.* = found;
+        matched += @popCount(found);
+    }
+    job.out.covered[c] = count;
+    w.count += matched;
+}
+
+/// Adds a hit to the worker's best `limit` hits, kept as a min-heap so that
+/// most hits are dismissed by one comparison with the worst one kept.
+fn keep(job: *Job, w: *Worker, hit: Hit) void {
+    const heap = w.hits.items;
+    if (heap.len < job.limit) {
+        w.hits.append(job.gpa, hit) catch {
+            @branchHint(.cold);
+            w.failed = true;
+            return;
+        };
+        if (w.hits.items.len == job.limit) {
+            // Full: from here on it must be a heap.
+            var i = job.limit / 2;
+            while (i > 0) {
+                i -= 1;
+                siftDown(w.hits.items, i);
+            }
+            raiseFloor(job, w);
+        }
+        return;
+    }
+    if (hit.rank() <= heap[0].rank()) return;
+    heap[0] = hit;
+    siftDown(heap, 0);
+    raiseFloor(job, w);
+}
+
+fn raiseFloor(job: *Job, w: *Worker) void {
+    w.floor = w.hits.items[0].rank();
+    if (w.floor > job.floor.load(.monotonic)) _ = job.floor.fetchMax(w.floor, .monotonic);
+}
+
+fn siftDown(heap: []Hit, start: usize) void {
+    var i = start;
+    const hit = heap[i];
+    while (true) {
+        var child = 2 * i + 1;
+        if (child >= heap.len) break;
+        if (child + 1 < heap.len and heap[child + 1].rank() < heap[child].rank()) child += 1;
+        if (heap[child].rank() >= hit.rank()) break;
+        heap[i] = heap[child];
+        i = child;
+    }
+    heap[i] = hit;
+}
+
+const testing = std.testing;
+
+const TestBed = struct {
+    store: Store,
+    searcher: Searcher,
+    canceled: std.atomic.Value(bool),
+
+    fn init(bed: *TestBed, threads: usize) !void {
+        bed.store = try .init(testing.allocator);
+        bed.searcher = try .init(testing.allocator, testing.io, &bed.store, threads);
+        bed.canceled = .init(false);
+    }
+
+    fn deinit(bed: *TestBed) void {
+        bed.searcher.deinit();
+        bed.store.deinit();
+    }
+
+    fn run(
+        bed: *TestBed,
+        text: []const u8,
+        base: ?*const MatchSet,
+        out: *MatchSet,
+        limit: usize,
+    ) ![]const Hit {
+        const query: match.Query = .parse(text);
+        return (try bed.searcher.search(&query, base, out, limit, &bed.canceled)).?;
+    }
+
+    fn lineOf(bed: *const TestBed, hit: Hit) []const u8 {
+        return bed.store.line(hit.line());
+    }
+};
+
+test "hits come back best first" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    try bed.store.append("src/domain.zig\nsrc/main.zig\nREADME.md\nsrc/main/other.zig\nmain.zig\n");
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+
+    const hits = try bed.run("main", null, &set, 10);
+    try testing.expectEqual(4, hits.len);
+    try testing.expectEqual(4, set.count);
+    try testing.expectEqualStrings("main.zig", bed.lineOf(hits[0]));
+    try testing.expectEqualStrings("src/main.zig", bed.lineOf(hits[1]));
+    try testing.expect(!set.contains(.{ .chunk = 0, .pos = 2 }));
+    try testing.expect(set.contains(.{ .chunk = 0, .pos = 4 }));
+
+    const top = try bed.run("main", null, &set, 2);
+    try testing.expectEqual(2, top.len);
+    try testing.expectEqual(4, set.count);
+    try testing.expectEqualStrings("main.zig", bed.lineOf(top[0]));
+}
+
+test "ties go to the shorter line, then the earlier one" {
+    var bed: TestBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    try bed.store.append("ab cd ef\nab cd\nab cx\n");
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    const hits = try bed.run("ab", null, &set, 10);
+    try testing.expectEqual(3, hits.len);
+    try testing.expectEqual(1, hits[0].line().pos);
+    try testing.expectEqual(2, hits[1].line().pos);
+    try testing.expectEqual(0, hits[2].line().pos);
+}
+
+test "a canceled search returns null" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    try bed.store.append("one\ntwo\n");
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    bed.canceled.store(true, .monotonic);
+    const query: match.Query = .parse("o");
+    try testing.expectEqual(null, try bed.searcher.search(&query, null, &set, 10, &bed.canceled));
+}
+
+test "narrowing and the top hits agree with a full search" {
+    var bed: TestBed = undefined;
+    try bed.init(4);
+    defer bed.deinit();
+    var prng: std.Random.DefaultPrng = .init(42);
+    const rand = prng.random();
+    const parts = [_][]const u8{
+        "src", "lib", "main", "test", "util", "io", "Zig", "core", "x", "README",
+    };
+    var buffer: [128]u8 = undefined;
+    const line_count = Chunk.max_lines * 3 + 123;
+    for (0..line_count) |i| {
+        var w: Io.Writer = .fixed(&buffer);
+        const depth = rand.intRangeAtMost(usize, 1, 5);
+        for (0..depth) |d| {
+            if (d > 0) try w.writeByte('/');
+            try w.writeAll(parts[rand.uintLessThan(usize, parts.len)]);
+        }
+        try w.print("{d}\n", .{i % 97});
+        // The second half arrives after the first search.
+        if (i == line_count / 2) {
+            var early: MatchSet = .{};
+            defer early.deinit(testing.allocator);
+            _ = try bed.run("m", null, &early, 5);
+            try testing.expect(early.count > 0);
+        }
+        try bed.store.append(w.buffered());
+    }
+
+    var full: MatchSet = .{};
+    defer full.deinit(testing.allocator);
+    var prev: MatchSet = .{};
+    defer prev.deinit(testing.allocator);
+    var next: MatchSet = .{};
+    defer next.deinit(testing.allocator);
+    var saved: std.ArrayList(Hit) = .empty;
+    defer saved.deinit(testing.allocator);
+
+    const text = "main sr9";
+    for (1..text.len + 1) |len| {
+        const typed = text[0..len];
+        if (match.Query.parse(typed).isEmpty()) continue;
+        saved.clearRetainingCapacity();
+        try saved.appendSlice(testing.allocator, try bed.run(typed, null, &full, 50));
+        const base: ?*const MatchSet = if (len > 1) &prev else null;
+        const hits = try bed.run(typed, base, &next, 50);
+        try testing.expectEqual(full.count, next.count);
+        try testing.expectEqualSlices(Hit, saved.items, hits);
+        try testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(full.bits[0..full.chunk_count]),
+            std.mem.sliceAsBytes(next.bits[0..next.chunk_count]),
+        );
+        std.mem.swap(MatchSet, &prev, &next);
+
+        // An unlimited search returns the same hits in the same order.
+        const all = try bed.run(typed, null, &full, std.math.maxInt(usize));
+        try testing.expectEqual(full.count, all.len);
+        try testing.expectEqualSlices(Hit, saved.items, all[0..saved.items.len]);
+    }
+    try testing.expect(prev.count > 0);
+}

@@ -1,0 +1,10 @@
+# Zig build output
+.zig-cache/
+zig-out/
+
+# macOS
+.DS_Store
+
+# Local working files, which stay out of the repository
+PLAN.md
+test/

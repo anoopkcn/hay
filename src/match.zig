@@ -1,0 +1,985 @@
+//! The fuzzy matcher: query parsing, the reject scan and the scoring passes.
+//!
+//! Scoring follows fzf's model: a score per matched character, bonuses at
+//! word starts and for consecutive characters, and affine gap penalties. The
+//! scoring pass is a dynamic program computed one row per term character,
+//! with the columns of a row computed in parallel, in the style of frizbee.
+//!
+//! Every function that takes a line assumes that `pad` readable bytes follow
+//! it, because the vector loops read past the end of the line.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+
+/// Readable bytes the matcher assumes after the end of every line.
+pub const pad = 64;
+pub const max_term_len = 64;
+pub const max_terms = 8;
+
+/// Lines whose match window is wider than this, or needs more cells than
+/// `max_cells`, are scored greedily instead of with the dynamic program.
+pub const max_window = 2048;
+pub const max_cells = 32768;
+
+const score_match = 16;
+const gap_start = 3;
+const gap_extend = 1;
+const bonus_boundary = 8;
+const bonus_boundary_white = 10;
+const bonus_boundary_delim = 9;
+const bonus_camel = 7;
+const bonus_non_word = 8;
+const bonus_consecutive = 4;
+const max_bonus = bonus_boundary_white;
+
+/// Bytes the target compares with one instruction.
+const native_len = std.simd.suggestVectorLength(u8) orelse 16;
+/// Bytes the reject scan compares per step. On aarch64, two registers per
+/// step measured up to 22% faster than one, because the scan branches half
+/// as often. Other targets were not measured and use one.
+const scan_len = if (builtin.cpu.arch == .aarch64) 2 * native_len else native_len;
+
+const Bytes = @Vector(native_len, u8);
+const Scan = @Vector(scan_len, u8);
+const ScanMask = @Int(.unsigned, scan_len);
+
+comptime {
+    assert(pad >= scan_len);
+    // The scalar pass stores columns, and the wide rows store scores, in 16 bits.
+    assert(max_window <= std.math.maxInt(u16));
+    assert(maxTermScore(max_term_len, max_bonus) <= std.math.maxInt(u16));
+}
+
+const Class = enum(u3) {
+    white,
+    non_word,
+    delim,
+    lower,
+    upper,
+    /// A byte of a multi-byte UTF-8 character, which counts as part of a word.
+    letter,
+    digit,
+
+    const count = std.enums.values(Class).len;
+
+    const table: [256]Class = blk: {
+        var t: [256]Class = undefined;
+        for (&t, 0..) |*class, c| class.* = switch (c) {
+            'a'...'z' => .lower,
+            'A'...'Z' => .upper,
+            '0'...'9' => .digit,
+            ' ', '\t', '\n', 0x0b, 0x0c, '\r' => .white,
+            '/', ',', ':', ';', '|' => .delim,
+            0x80...0xff => .letter,
+            else => .non_word,
+        };
+        break :blk t;
+    };
+
+    fn of(c: u8) Class {
+        return table[c];
+    }
+};
+
+/// The bonus for matching a character of class `cur` that follows one of
+/// class `prev`.
+fn bonusFor(prev: Class, cur: Class) u8 {
+    if (cur != .white) switch (prev) {
+        .white => return bonus_boundary_white,
+        .delim => return bonus_boundary_delim,
+        .non_word => return bonus_boundary,
+        else => {},
+    };
+    const camel = prev == .lower and cur == .upper;
+    const number = prev != .digit and cur == .digit;
+    if (camel or number) return bonus_camel;
+    return switch (cur) {
+        .non_word, .delim => bonus_non_word,
+        .white => bonus_boundary_white,
+        else => 0,
+    };
+}
+
+/// `bonusFor` for every pair of classes, indexed by the previous class,
+/// then the current one.
+const bonus_table: [Class.count][Class.count]u8 = blk: {
+    var t: [Class.count][Class.count]u8 = undefined;
+    for (std.enums.values(Class)) |prev| {
+        for (std.enums.values(Class)) |cur| {
+            t[@backingInt(prev)][@backingInt(cur)] = bonusFor(prev, cur);
+        }
+    }
+    break :blk t;
+};
+
+/// The bonus for matching the character at `i`. The start of the line counts
+/// as following whitespace.
+fn bonusAt(hay: []const u8, i: usize) u8 {
+    const prev: Class = if (i == 0) .white else .of(hay[i - 1]);
+    return bonus_table[@backingInt(prev)][@backingInt(Class.of(hay[i]))];
+}
+
+/// The mask bit that all whitespace shares. `upperBound` relies on it.
+const white_bit = 40;
+
+/// Maps a byte to its bit in a line mask. Letters fold to one bit per letter,
+/// so the mask serves both case-sensitive and case-insensitive terms.
+const mask_bits: [256]u6 = blk: {
+    var t: [256]u6 = undefined;
+    for (&t, 0..) |*bit, c| bit.* = switch (c) {
+        'a'...'z' => c - 'a',
+        'A'...'Z' => c - 'A',
+        '0'...'9' => 26 + (c - '0'),
+        '/' => 36,
+        '.' => 37,
+        '_' => 38,
+        '-' => 39,
+        ' ', '\t', 0x0b, 0x0c, '\r' => white_bit,
+        0x80...0xff => 41 + (c & 7),
+        else => 49 + (c % 15),
+    };
+    break :blk t;
+};
+
+/// A 64-bit summary of which characters a line contains. A line can match a
+/// query only if it has every bit of the query's mask.
+pub fn lineMask(line: []const u8) u64 {
+    var mask: u64 = 0;
+    for (line) |c| mask |= @as(u64, 1) << mask_bits[c];
+    return mask;
+}
+
+pub const Term = struct {
+    len: u8 = 0,
+    case_sensitive: bool = false,
+    /// The characters to match, lowercased unless the term is case sensitive.
+    chars: [max_term_len]u8 = undefined,
+    /// 0x20 where a line byte must be lowercased before the comparison.
+    fold: [max_term_len]u8 = undefined,
+
+    /// Matching is smart case: a term with an uppercase letter is case
+    /// sensitive. Characters beyond `max_term_len` are ignored.
+    pub fn init(text: []const u8) Term {
+        var t: Term = .{};
+        const kept = text[0..@min(text.len, max_term_len)];
+        for (kept) |c| {
+            if (std.ascii.isUpper(c)) t.case_sensitive = true;
+        }
+        for (kept, t.chars[0..kept.len], t.fold[0..kept.len]) |c, *char, *fold| {
+            char.* = c;
+            fold.* = if (!t.case_sensitive and std.ascii.isLower(c)) 0x20 else 0;
+        }
+        t.len = @intCast(kept.len);
+        return t;
+    }
+
+    pub fn slice(t: *const Term) []const u8 {
+        return t.chars[0..t.len];
+    }
+
+    /// Whether the line byte `c` matches character `i` of the term.
+    pub fn eql(t: *const Term, i: usize, c: u8) bool {
+        return (c | t.fold[i]) == t.chars[i];
+    }
+};
+
+pub const Query = struct {
+    terms: [max_terms]Term = undefined,
+    len: usize = 0,
+    /// The union of the mask bits of every term character.
+    mask: u64 = 0,
+
+    /// Splits `text` on spaces into terms, longest first, so that the term
+    /// most likely to reject a line is tried first. Terms beyond `max_terms`
+    /// are ignored.
+    pub fn parse(text: []const u8) Query {
+        var q: Query = .{};
+        var tokens = std.mem.tokenizeScalar(u8, text, ' ');
+        while (tokens.next()) |token| {
+            if (q.len == max_terms) break;
+            q.terms[q.len] = .init(token);
+            q.len += 1;
+        }
+        std.mem.sort(Term, q.terms[0..q.len], {}, struct {
+            fn longer(_: void, a: Term, b: Term) bool {
+                return a.len > b.len;
+            }
+        }.longer);
+        for (q.slice()) |*t| q.mask |= lineMask(t.slice());
+        return q;
+    }
+
+    pub fn slice(q: *const Query) []const Term {
+        return q.terms[0..q.len];
+    }
+
+    pub fn isEmpty(q: *const Query) bool {
+        return q.len == 0;
+    }
+};
+
+/// Where a term can match in a line: `first[i]` is the earliest position of
+/// term character `i` in any match, and `end` is one past the last position
+/// the final character can take. The reject scan fills `first`, and `end` is
+/// found only for the lines that get scored.
+const Span = struct {
+    first: [max_term_len]u32 = undefined,
+    end: u32 = 0,
+};
+
+fn loadScan(hay: []const u8, at: usize) Scan {
+    return hay.ptr[at..][0..scan_len].*;
+}
+
+/// The mask of the first `n` lanes of a scan vector.
+fn firstLanes(n: usize) ScanMask {
+    return if (n >= scan_len) ~@as(ScanMask, 0) else (@as(ScanMask, 1) << @intCast(n)) - 1;
+}
+
+/// The lanes of `v` that match character `i` of the term.
+fn eqMask(v: Scan, t: *const Term, i: usize) ScanMask {
+    const fold: Scan = @splat(t.fold[i]);
+    const want: Scan = @splat(t.chars[i]);
+    return @bitCast((v | fold) == want);
+}
+
+/// The reject scan. Finds the term's characters in order, one vector of the
+/// line at a time, and returns false when the line cannot match.
+fn locateTerm(t: *const Term, hay: []const u8, span: *Span) bool {
+    var i: usize = 0;
+    var at: usize = 0;
+    scan: while (at < hay.len) : (at += scan_len) {
+        const v = loadScan(hay, at);
+        var live = firstLanes(hay.len - at);
+        while (true) {
+            const hits = eqMask(v, t, i) & live;
+            if (hits == 0) break;
+            const lane = @ctz(hits);
+            span.first[i] = @intCast(at + lane);
+            i += 1;
+            if (i == t.len) break :scan;
+            // Later characters must come after this one.
+            live &= ~@as(ScanMask, 1) << @intCast(lane);
+        }
+    }
+    return i == t.len;
+}
+
+/// Sets `span.end` from the last occurrence of the term's last character.
+/// Assumes the line passed `locateTerm`.
+fn findEnd(t: *const Term, hay: []const u8, span: *Span) void {
+    const last = t.len - 1;
+    var at: usize = (hay.len - 1) / scan_len * scan_len;
+    while (true) : (at -= scan_len) {
+        const hits = eqMask(loadScan(hay, at), t, last) & firstLanes(hay.len - at);
+        if (hits != 0) {
+            span.end = @intCast(at + scan_len - @clz(hits));
+            return;
+        }
+    }
+}
+
+/// The score of a one-character term: its best-placed occurrence, the first
+/// of which is at `first`.
+fn scoreSingle(t: *const Term, hay: []const u8, first: usize) u32 {
+    var best: u8 = 0;
+    var at = first;
+    scan: while (at < hay.len) : (at += scan_len) {
+        var hits = eqMask(loadScan(hay, at), t, 0) & firstLanes(hay.len - at);
+        while (hits != 0) : (hits &= hits - 1) {
+            best = @max(best, bonusAt(hay, at + @ctz(hits)));
+            if (best == max_bonus) break :scan;
+        }
+    }
+    return score_match + 2 * @as(u32, best);
+}
+
+/// Rows are indexed by window column plus `guard`, because a row reads the
+/// one above it at up to two columns to the left.
+const guard = 2;
+const row_len = guard + max_window + pad;
+const window_len = max_window + pad;
+
+/// One row of the scoring pass. For each column it holds the score of the
+/// best alignment that ends with a match there, the bonus that alignment's
+/// run of matches carries, and the best score at or before the column less
+/// one per column since.
+fn Row(comptime T: type) type {
+    return struct {
+        score: [row_len]T,
+        run: [row_len]T,
+        decayed: [row_len]T,
+
+        const zero: @This() = .{ .score = @splat(0), .run = @splat(0), .decayed = @splat(0) };
+    };
+}
+
+/// Per-thread memory for the scoring passes.
+const Scratch = struct {
+    /// The window's bytes, lowercased for a case-insensitive term.
+    folded: [window_len]u8 = undefined,
+    bonus: [window_len]u8 = undefined,
+    // The rows start zeroed, because the scoring pass reads a few cells past
+    // what it wrote.
+    narrow: [2]Row(u8) = @splat(.zero),
+    wide: [2]Row(u16) = @splat(.zero),
+    /// For each cell of the scalar pass, how it was reached.
+    took_consec: [max_cells]bool = undefined,
+    gap_from: [max_cells]u16 = undefined,
+};
+
+fn splat(c: u8) Bytes {
+    return @splat(c);
+}
+
+fn inRange(v: Bytes, first: u8, count: u8) @Vector(native_len, bool) {
+    return (v -% splat(first)) < splat(count);
+}
+
+fn isWhite(v: Bytes) @Vector(native_len, bool) {
+    return (v == splat(' ')) | inRange(v, '\t', 5);
+}
+
+fn isWord(v: Bytes) @Vector(native_len, bool) {
+    return inRange(v, 'a', 26) | inRange(v, 'A', 26) | inRange(v, '0', 10) | (v >= splat(0x80));
+}
+
+/// `bonusFor` for a vector of characters, given the character before each.
+fn bonusVec(prev: Bytes, cur: Bytes) Bytes {
+    const cur_white = isWhite(cur);
+    const prev_delim = (prev == splat('/')) | (prev == splat(',')) | inRange(prev, ':', 2) |
+        (prev == splat('|'));
+    const camel = inRange(prev, 'a', 26) & inRange(cur, 'A', 26);
+    const number = ~inRange(prev, '0', 10) & inRange(cur, '0', 10);
+    const after_break = @select(
+        u8,
+        isWhite(prev),
+        splat(bonus_boundary_white),
+        @select(u8, prev_delim, splat(bonus_boundary_delim), splat(bonus_boundary)),
+    );
+    const on_its_own = @select(
+        u8,
+        cur_white,
+        splat(bonus_boundary_white),
+        @select(u8, isWord(cur), splat(0), splat(bonus_non_word)),
+    );
+    const inside_word = @select(u8, camel | number, splat(bonus_camel), on_its_own);
+    return @select(u8, ~cur_white & ~isWord(prev), after_break, inside_word);
+}
+
+/// Prepares the scoring pass's inputs for the window `hay[start..end]`: the
+/// bonus of each position, and the bytes to compare with the term.
+fn fillWindow(t: *const Term, hay: []const u8, start: usize, end: usize, s: *Scratch) void {
+    const w = end - start;
+    var j: usize = 0;
+    while (j < w) : (j += native_len) {
+        const at = start + j;
+        const v: Bytes = hay.ptr[at..][0..native_len].*;
+        // The start of the line counts as following whitespace.
+        const prev: Bytes = if (at == 0)
+            std.simd.shiftElementsRight(v, 1, ' ')
+        else
+            hay.ptr[at - 1 ..][0..native_len].*;
+        s.bonus[j..][0..native_len].* = bonusVec(prev, v);
+        const upper = inRange(v, 'A', 26);
+        const fold = if (t.case_sensitive) splat(0) else @select(u8, upper, splat(0x20), splat(0));
+        s.folded[j..][0..native_len].* = v | fold;
+    }
+    // Zeros never equal a term character, so cells past the window stay empty.
+    @memset(s.folded[w..][0..pad], 0);
+    @memset(s.bonus[w..][0..pad], 0);
+}
+
+/// Running maximum with a decay of one per element: element `i` becomes the
+/// largest of `x[k] - (i - k)` for `k <= i`, and of `carry - (i + 1)`.
+fn decayScan(
+    comptime T: type,
+    comptime lanes: comptime_int,
+    x: @Vector(lanes, T),
+    carry: T,
+) @Vector(lanes, T) {
+    const V = @Vector(lanes, T);
+    var max = x;
+    comptime var shift = 1;
+    inline while (shift < lanes) : (shift *= 2) {
+        max = @max(max, std.simd.shiftElementsRight(max, shift, 0) -| @as(V, @splat(shift)));
+    }
+    const ramp = std.simd.iota(T, lanes) + @as(V, @splat(1));
+    return @max(max, @as(V, @splat(carry)) -| ramp);
+}
+
+/// The scoring pass. Row `i` holds, for each column, the best score of an
+/// alignment of the first `i + 1` term characters that ends with a match in
+/// that column, or 0 when there is none. A cell extends either the match
+/// diagonally above it, or the best earlier match in the row above, which the
+/// decay scan keeps with the gap penalty already applied.
+///
+/// Asserts that the term has at least two characters.
+fn scoreDp(comptime T: type, t: *const Term, span: *const Span, s: *Scratch) u32 {
+    assert(t.len >= 2);
+    const rows = if (T == u8) &s.narrow else &s.wide;
+    const start = span.first[0];
+    const w = span.end - start;
+    const last = t.len - 1;
+    _ = scoreRow(T, .first, t.chars[0], 0, w, &rows[0], &rows[1], &s.folded, &s.bonus);
+    for (1..last) |i| {
+        const from = span.first[i] - start;
+        const cur, const prev = .{ &rows[i & 1], &rows[~i & 1] };
+        _ = scoreRow(T, .middle, t.chars[i], from, w, cur, prev, &s.folded, &s.bonus);
+    }
+    const from = span.first[last] - start;
+    const cur, const prev = .{ &rows[last & 1], &rows[~last & 1] };
+    return scoreRow(T, .last, t.chars[last], from, w, cur, prev, &s.folded, &s.bonus);
+}
+
+const RowKind = enum { first, middle, last };
+
+/// Computes one row of the scoring pass from column `from` to `w`, reading
+/// the row above from `prev`. Returns the row's best score when it is the
+/// last row. The row's kind is known at compile time, so each kind gets a
+/// loop without the work it does not need.
+fn scoreRow(
+    comptime T: type,
+    comptime kind: RowKind,
+    char: u8,
+    from: usize,
+    w: usize,
+    noalias cur: *Row(T),
+    noalias prev: *const Row(T),
+    noalias folded: *const [window_len]u8,
+    noalias bonuses: *const [window_len]u8,
+) T {
+    const lanes = comptime (std.simd.suggestVectorLength(T) orelse 16 / @sizeOf(T));
+    const V = @Vector(lanes, T);
+    const Chars = @Vector(lanes, u8);
+    const zero: V = @splat(0);
+    const matched: V = @splat(score_match);
+    const ramp = std.simd.iota(T, lanes) + @as(V, @splat(1));
+    const want: Chars = @splat(char);
+
+    var best: V = zero;
+    var carry: T = 0;
+    // The next row reads `decayed` one column before this row's first.
+    if (kind != .last) cur.decayed[guard + from - 1] = 0;
+    var j = from;
+    while (j < w) : (j += lanes) {
+        const eq = @as(Chars, folded[j..][0..lanes].*) == want;
+        if (!@reduce(.Or, eq)) {
+            // No match in this vector: the row is empty here, and the gap
+            // scores only decay.
+            if (kind != .last) {
+                cur.score[guard + j ..][0..lanes].* = zero;
+                cur.decayed[guard + j ..][0..lanes].* = @as(V, @splat(carry)) -| ramp;
+                carry -|= lanes;
+            }
+            continue;
+        }
+        const bonus: V = @as(Chars, bonuses[j..][0..lanes].*);
+        var score: V = undefined;
+        var run: V = undefined;
+        if (kind == .first) {
+            score = @select(T, eq, matched + bonus + bonus, zero);
+            run = bonus;
+        } else {
+            const up: V = prev.score[guard + j - 1 ..][0..lanes].*;
+            const up_run: V = prev.run[guard + j - 1 ..][0..lanes].*;
+            const gap_source: V = prev.decayed[guard + j - 2 ..][0..lanes].*;
+            // A boundary inside a run of matches starts a new run, which
+            // then passes its bonus on to the characters after it.
+            const fresh = (bonus > up_run) & (bonus >= @as(V, @splat(bonus_boundary)));
+            const inherited = @max(bonus, up_run, @as(V, @splat(bonus_consecutive)));
+            const run_bonus = @select(T, fresh, bonus, inherited);
+            // Lanes past the window hold stale values, so the sums wrap.
+            const consec = @select(T, up != zero, up +% matched +% run_bonus, zero);
+            const gapped = (gap_source -| @as(V, @splat(gap_start))) +% matched +% bonus;
+            score = @select(T, eq, @max(consec, gapped), zero);
+            run = @select(T, consec >= gapped, @select(T, fresh, bonus, up_run), bonus);
+        }
+        if (kind == .last) {
+            best = @max(best, score);
+        } else {
+            cur.score[guard + j ..][0..lanes].* = score;
+            cur.run[guard + j ..][0..lanes].* = run;
+            const decayed = decayScan(T, lanes, score, carry);
+            carry = decayed[lanes - 1];
+            cur.decayed[guard + j ..][0..lanes].* = decayed;
+        }
+    }
+    return @reduce(.Max, best);
+}
+
+/// Scores a fixed alignment by the same rules as the scoring pass.
+fn scorePositions(hay: []const u8, positions: []const u32) u32 {
+    var score: u32 = 0;
+    var run: u32 = 0;
+    for (positions, 0..) |p, i| {
+        const bonus: u32 = bonusAt(hay, p);
+        if (i == 0) {
+            score = score_match + 2 * bonus;
+            run = bonus;
+        } else if (p == positions[i - 1] + 1) {
+            const fresh = bonus >= bonus_boundary and bonus > run;
+            if (fresh) run = bonus;
+            score += score_match + if (fresh) bonus else @max(bonus, run, bonus_consecutive);
+        } else {
+            const penalty = gap_start + gap_extend * (p - positions[i - 1] - 2);
+            score = (score -| penalty) + score_match + bonus;
+            run = bonus;
+        }
+    }
+    return score;
+}
+
+/// The fallback for windows too large for the scoring pass. It takes the
+/// first occurrence of the term, then walks back from its end to shorten it,
+/// as fzf's v1 algorithm does.
+fn greedyPositions(t: *const Term, hay: []const u8, span: *const Span, positions: []u32) void {
+    var i: usize = t.len;
+    var p: usize = span.first[t.len - 1] + 1;
+    while (i > 0) {
+        p -= 1;
+        if (t.eql(i - 1, hay[p])) {
+            i -= 1;
+            positions[i] = @intCast(p);
+        }
+    }
+}
+
+fn fitsScoringPass(t: *const Term, span: *const Span) bool {
+    const w = span.end - span.first[0];
+    return w <= max_window and w * @as(usize, t.len) <= max_cells;
+}
+
+/// The highest score a term of length `len` can reach when no bonus exceeds
+/// `bonus`: a single run whose first character counts its bonus twice.
+fn maxTermScore(len: u32, bonus: u32) u32 {
+    return len * score_match + (len + 1) * bonus;
+}
+
+/// Scores one term against a line. Assumes the line passed `locateTerm` into
+/// `span`.
+fn scoreTerm(t: *const Term, hay: []const u8, span: *Span, s: *Scratch) u32 {
+    if (t.len == 1) return scoreSingle(t, hay, span.first[0]);
+    findEnd(t, hay, span);
+    if (!fitsScoringPass(t, span)) {
+        @branchHint(.unlikely);
+        var positions: [max_term_len]u32 = undefined;
+        greedyPositions(t, hay, span, positions[0..t.len]);
+        return scorePositions(hay, positions[0..t.len]);
+    }
+    fillWindow(t, hay, span.first[0], span.end, s);
+    // Scores stay below 256 for short terms, which doubles the lanes.
+    if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8)) return scoreDp(u8, t, span, s);
+    return scoreDp(u16, t, span, s);
+}
+
+/// Scores lines against queries. Each thread needs its own.
+pub const Matcher = struct {
+    scratch: Scratch = .{},
+    spans: [max_terms]Span = undefined,
+
+    /// The reject scan: whether every term of the query matches the line.
+    /// The caller checks the query's mask against the line's first, since
+    /// that is cheaper than calling this.
+    pub fn locate(self: *Matcher, q: *const Query, hay: []const u8) bool {
+        for (q.slice(), self.spans[0..q.len]) |*t, *span| {
+            if (!locateTerm(t, hay, span)) return false;
+        }
+        return true;
+    }
+
+    /// Scores a line. Assumes that `locate` just returned true for the same
+    /// query and line.
+    pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8) u32 {
+        var base: u32 = 0;
+        for (q.slice(), self.spans[0..q.len]) |*t, *span| {
+            base += scoreTerm(t, hay, span, &self.scratch);
+        }
+        return base + fileNameBonus(q, hay, base);
+    }
+
+    /// Scores a line against every term of the query, or returns null when
+    /// the line does not match.
+    pub fn score(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
+        if (!self.locate(q, hay)) return null;
+        return self.scoreLocated(q, hay);
+    }
+
+    /// The scalar scoring pass, with which tests and the benchmark compare
+    /// `score`.
+    pub fn scoreReference(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
+        var unused: [max_term_len]u32 = undefined;
+        var base: u32 = 0;
+        for (q.slice()) |*t| {
+            base += termPositions(t, hay, &self.scratch, unused[0..t.len]) orelse return null;
+        }
+        return base + fileNameBonus(q, hay, base);
+    }
+
+    /// Writes the matched byte positions of every term to `out`, in no
+    /// particular order, and returns how many it wrote. That is 0 when the
+    /// line does not match. Terms that do not fit in `out` are left out.
+    pub fn positions(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) usize {
+        var n: usize = 0;
+        for (q.slice()) |*t| {
+            if (out.len - n < t.len) break;
+            _ = termPositions(t, hay, &self.scratch, out[n..][0..t.len]) orelse return 0;
+            n += t.len;
+        }
+        return n;
+    }
+};
+
+/// The file name bonus for a base score. `exact` is whether the query equals
+/// the file name. The bonus never decreases as the base grows, which
+/// `upperBound` relies on.
+fn nameBonus(base: u32, exact: bool) u32 {
+    return if (exact) base / 5 * 2 else @min(base / 6, 30);
+}
+
+/// A bound that no score of a matching line exceeds, computed from the line's
+/// mask and a few of its bytes. A search that keeps only its best hits uses it
+/// to skip scoring lines that cannot be among them.
+///
+/// Asserts that the line is not empty.
+pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
+    assert(hay.len > 0);
+    // Without whitespace, only a match at the start of the line earns the
+    // highest bonus, and only a term's first character can be there.
+    const has_white = mask >> white_bit & 1 != 0;
+    var base: u32 = 0;
+    for (q.slice()) |*t| {
+        const best_bonus: u32 = if (has_white or t.eql(0, hay[0]))
+            bonus_boundary_white
+        else
+            bonus_boundary_delim;
+        base += maxTermScore(t.len, best_bonus);
+    }
+    const len = q.terms[0].len;
+    const name_has_len = hay.len == len or (hay.len > len and hay[hay.len - len - 1] == '/');
+    return base + nameBonus(base, q.len == 1 and name_has_len);
+}
+
+/// A line that contains "/" is treated as a path, and a query that matches
+/// inside its last component scores higher. A line with neither "/" nor a
+/// space is treated as a bare file name, so that a file in the top directory
+/// does not rank below the same name in a subdirectory. The bonus is a share
+/// of the base score, so it cannot lift a weak match over a strong one.
+fn fileNameBonus(q: *const Query, hay: []const u8, base: u32) u32 {
+    var name = hay;
+    if (std.mem.findScalarLast(u8, hay, '/')) |slash| {
+        name = hay[slash + 1 ..];
+        var span: Span = .{};
+        for (q.slice()) |*t| {
+            if (!locateTerm(t, name, &span)) return 0;
+        }
+    } else if (std.mem.findScalar(u8, hay, ' ') != null) return 0;
+    return nameBonus(base, q.len == 1 and q.terms[0].len == name.len);
+}
+
+/// The scalar form of the scoring pass, which also recovers the alignment.
+/// It runs only for the lines on screen. Returns the term's score, or null
+/// when the term does not match.
+fn termPositions(t: *const Term, hay: []const u8, s: *Scratch, positions: []u32) ?u32 {
+    var span: Span = .{};
+    if (!locateTerm(t, hay, &span)) return null;
+    findEnd(t, hay, &span);
+    if (t.len == 1) {
+        // Any occurrence with the best bonus will do: take the first.
+        var best: usize = span.first[0];
+        for (span.first[0]..span.end) |p| {
+            if (t.eql(0, hay[p]) and bonusAt(hay, p) > bonusAt(hay, best)) best = p;
+        }
+        positions[0] = @intCast(best);
+        return score_match + 2 * @as(u32, bonusAt(hay, best));
+    }
+    if (!fitsScoringPass(t, &span)) {
+        greedyPositions(t, hay, &span, positions);
+        return scorePositions(hay, positions);
+    }
+    const start = span.first[0];
+    const w: usize = span.end - start;
+    fillWindow(t, hay, start, span.end, s);
+
+    const rows = &s.wide;
+    for (t.slice(), 0..) |char, i| {
+        const cur = &rows[i & 1];
+        const prev = &rows[~i & 1];
+        const from = span.first[i] - start;
+        var decayed: u16 = 0;
+        var decayed_from: u16 = 0;
+        cur.decayed[guard + from - 1] = 0;
+        for (from..w) |j| {
+            const eq = s.folded[j] == char;
+            const bonus: u16 = s.bonus[j];
+            var score: u16 = 0;
+            var run = bonus;
+            var took_consec = false;
+            if (i == 0) {
+                if (eq) score = score_match + 2 * bonus;
+            } else {
+                const up = prev.score[guard + j - 1];
+                const up_run = prev.run[guard + j - 1];
+                const fresh = bonus >= bonus_boundary and bonus > up_run;
+                const run_bonus = if (fresh) bonus else @max(bonus, up_run, bonus_consecutive);
+                const consec = if (up != 0) up + score_match + run_bonus else 0;
+                const gapped = (prev.decayed[guard + j - 2] -| gap_start) + score_match + bonus;
+                took_consec = consec >= gapped;
+                if (eq) score = @max(consec, gapped);
+                if (took_consec) run = if (fresh) bonus else up_run;
+            }
+            cur.score[guard + j] = score;
+            cur.run[guard + j] = run;
+            decayed -|= 1;
+            if (score != 0 and score >= decayed) {
+                decayed = score;
+                decayed_from = @intCast(j);
+            }
+            cur.decayed[guard + j] = decayed;
+            s.took_consec[i * w + j] = took_consec;
+            s.gap_from[i * w + j] = decayed_from;
+        }
+    }
+
+    // Walk back from the leftmost best cell of the last row.
+    const last = &rows[(t.len - 1) & 1];
+    var j: usize = span.first[t.len - 1] - start;
+    for (j..w) |k| {
+        if (last.score[guard + k] > last.score[guard + j]) j = k;
+    }
+    const total = last.score[guard + j];
+    var i: usize = t.len - 1;
+    while (true) : (i -= 1) {
+        positions[i] = @intCast(start + j);
+        if (i == 0) break;
+        j = if (s.took_consec[i * w + j]) j - 1 else s.gap_from[(i - 1) * w + j - 2];
+    }
+    return total;
+}
+
+// Tests
+
+const testing = std.testing;
+
+/// Copies a line into a buffer with the padding the matcher requires.
+const Padded = struct {
+    buf: [4096 + pad]u8 = @splat(0xaa),
+    len: usize = 0,
+
+    fn of(text: []const u8) Padded {
+        var p: Padded = .{};
+        @memcpy(p.buf[0..text.len], text);
+        p.len = text.len;
+        return p;
+    }
+
+    fn line(p: *const Padded) []const u8 {
+        return p.buf[0..p.len];
+    }
+};
+
+fn testScore(query: []const u8, text: []const u8) ?u32 {
+    const S = struct {
+        var matcher: Matcher = .{};
+    };
+    const q = Query.parse(query);
+    const p = Padded.of(text);
+    if (q.mask & lineMask(text) != q.mask) return null;
+    return S.matcher.score(&q, p.line());
+}
+
+test "a term matches its characters in order" {
+    try testing.expect(testScore("abc", "a_b_c") != null);
+    try testing.expect(testScore("abc", "a_c_b") == null);
+    try testing.expect(testScore("abc", "ab") == null);
+    try testing.expect(testScore("abc", "") == null);
+    try testing.expect(testScore("a", "bbb") == null);
+    try testing.expect(testScore("zz", "z") == null);
+    try testing.expect(testScore("zz", "zaz") != null);
+}
+
+test "matching is smart case" {
+    try testing.expect(testScore("readme", "README.md") != null);
+    try testing.expect(testScore("Readme", "README.md") == null);
+    try testing.expect(testScore("README", "README.md") != null);
+    try testing.expect(testScore("README", "readme.md") == null);
+    try testing.expect(testScore("r", "R") != null);
+    try testing.expect(testScore("R", "r") == null);
+}
+
+test "every term must match, in any order" {
+    try testing.expect(testScore("foo bar", "bar/foo") != null);
+    try testing.expect(testScore("foo bar", "foo/baz") == null);
+    try testing.expect(testScore("  foo   bar ", "bar foo") != null);
+}
+
+test "scores follow the bonus rules" {
+    // 16 + 2 * 10 for the first character at the line start, then two
+    // characters that inherit its bonus: 2 * (16 + 10).
+    try testing.expectEqual(88, testScore("foo", "foo bar").?);
+    // After a delimiter the bonus is 9: (16 + 18) + 2 * (16 + 9) = 84. The
+    // query equals the file name, which adds 84 / 5 * 2.
+    try testing.expectEqual(84 + 32, testScore("foo", "x/foo").?);
+    // A gap of one costs 3: (16 + 20) - 3 + (16 + 8) for "b" after "_".
+    try testing.expectEqual(57, testScore("ab", "a_b c").?);
+    // A longer gap costs 1 more per character: 36 - 5 + 16.
+    try testing.expectEqual(47, testScore("ab", "axxxb c").?);
+    try testing.expectEqual(36, testScore("a", "a b").?);
+    try testing.expectEqual(16, testScore("a", "ba c").?);
+    // camelCase boundary.
+    try testing.expectEqual(16 + 2 * 7, testScore("B", "fooBar baz").?);
+    // A line without "/" or a space is a file name: 88 + 88 / 5 * 2.
+    try testing.expectEqual(88 + 34, testScore("foo", "foo").?);
+    try testing.expectEqual(88 + 14, testScore("foo", "foo.c").?);
+}
+
+test "ranking prefers word starts, runs and short gaps" {
+    const better = struct {
+        fn f(q: []const u8, a: []const u8, b: []const u8) !void {
+            const sa = testScore(q, a).?;
+            const sb = testScore(q, b).?;
+            if (sa <= sb) {
+                const format = "query '{s}': '{s}' scored {d}, '{s}' scored {d}\n";
+                std.debug.print(format, .{ q, a, sa, b, sb });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }.f;
+    try better("ff", "fuzzy-finder", "fuzzyfinder");
+    try better("br", "fo-bar", "foob-r");
+    try better("ff", "fuzzyfinder", "fuzzy-blurry-and-more-finder");
+    try better("foob", "foobar", "foo-bar");
+    try better("oob", "out-of-bound", "foobar");
+    try better("main", "src/main.zig", "src/domain.zig");
+    try better("main", "src/main.zig", "src/main/other.zig");
+    try better("main", "main", "src/main.zig");
+    try better("main", "main.zig", "src/main.zig");
+}
+
+test "the best alignment is found, not the first" {
+    // The first "abc" subsequence is spread out. The run at the end is better.
+    const spread = testScore("abc", "xaxbxc").?;
+    const both = testScore("abc", "xaxbxc_abc").?;
+    try testing.expect(both > spread);
+}
+
+test "positions give the alignment that was scored" {
+    var matcher: Matcher = .{};
+    var out: [16]u32 = undefined;
+    const q = Query.parse("fb");
+    const p = Padded.of("foo_bar/foo-bar");
+    const n = matcher.positions(&q, p.line(), &out);
+    try testing.expectEqual(2, n);
+    // Both "foo_bar" and "foo-bar" score the same; the leftmost wins.
+    try testing.expectEqualSlices(u32, &.{ 0, 4 }, out[0..n]);
+
+    const q2 = Query.parse("zig main");
+    const p2 = Padded.of("src/main.zig");
+    const n2 = matcher.positions(&q2, p2.line(), &out);
+    try testing.expectEqual(7, n2);
+    try testing.expectEqualSlices(u32, &.{ 4, 5, 6, 7, 9, 10, 11 }, out[0..n2]);
+}
+
+test "long lines fall back to the greedy pass" {
+    var p: Padded = .{};
+    @memset(p.buf[0..4000], 'x');
+    p.buf[10] = 'a';
+    p.buf[3000] = 'b';
+    // The space keeps the line from counting as a file name.
+    p.buf[3999] = ' ';
+    p.len = 4000;
+    var matcher: Matcher = .{};
+    const q = Query.parse("ab");
+    // The gap is long enough to cancel the score of "a", leaving that of "b".
+    try testing.expectEqual(16, matcher.score(&q, p.line()).?);
+    var out: [2]u32 = undefined;
+    try testing.expectEqual(2, matcher.positions(&q, p.line(), &out));
+    try testing.expectEqualSlices(u32, &.{ 10, 3000 }, &out);
+}
+
+test "the SIMD pass agrees with the scalar pass on random input" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const rand = prng.random();
+    const alphabet = "abcABC/_-. 12";
+    var matcher: Matcher = .{};
+    var p: Padded = .{};
+    var hits: usize = 0;
+    for (0..20000) |round| {
+        const max_len: usize = if (round % 50 == 0) 2500 else 90;
+        const len = rand.intRangeAtMost(usize, 1, max_len);
+        for (p.buf[0..len]) |*c| c.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        p.len = len;
+        var text: [20]u8 = undefined;
+        const qlen = rand.intRangeAtMost(usize, 1, if (round % 7 == 0) 20 else 5);
+        for (text[0..qlen]) |*c| c.* = alphabet[rand.uintLessThan(usize, alphabet.len - 1)];
+        const q = Query.parse(text[0..qlen]);
+        if (q.len == 0) continue;
+        const t = &q.terms[0];
+
+        var pos: [max_term_len]u32 = undefined;
+        const want = termPositions(t, p.line(), &matcher.scratch, pos[0..t.len]);
+        var span: Span = .{};
+        const got = if (locateTerm(t, p.line(), &span))
+            scoreTerm(t, p.line(), &span, &matcher.scratch)
+        else
+            null;
+        try testing.expectEqual(want, got);
+        const whole = matcher.score(&q, p.line());
+        try testing.expectEqual(matcher.scoreReference(&q, p.line()), whole);
+        const bound = upperBound(&q, p.line(), lineMask(p.line()));
+        if (whole) |total| try testing.expect(total <= bound);
+        if (want) |score| {
+            hits += 1;
+            // The alignment is valid and scores what the pass reported.
+            for (pos[0..t.len], 0..) |at, i| {
+                try testing.expect(at < len);
+                try testing.expectEqual(t.chars[i], p.buf[at] | t.fold[i]);
+                if (i > 0) try testing.expect(at > pos[i - 1]);
+            }
+            try testing.expectEqual(score, scorePositions(p.line(), pos[0..t.len]));
+        }
+    }
+    try testing.expect(hits > 2000);
+}
+
+test "the vector bonus agrees with the table" {
+    var prng: std.Random.DefaultPrng = .init(11);
+    const rand = prng.random();
+    const alphabet = "abzAZ09 \t/,:;|._-\x80\xff@[`{";
+    var s: Scratch = .{};
+    var p: Padded = .{};
+    for (0..500) |_| {
+        const len = rand.intRangeAtMost(usize, 1, 200);
+        for (p.buf[0..len]) |*c| c.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        p.len = len;
+        const start = rand.uintLessThan(usize, len);
+        fillWindow(&Term.init("x"), p.line(), start, len, &s);
+        for (start..len) |i| try testing.expectEqual(bonusAt(p.line(), i), s.bonus[i - start]);
+    }
+}
+
+test "a line mask never rejects a matching line" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const rand = prng.random();
+    var p: Padded = .{};
+    for (0..2000) |_| {
+        const len = rand.intRangeAtMost(usize, 1, 60);
+        rand.bytes(p.buf[0..len]);
+        p.len = len;
+        // Take a subsequence of the line as the query, avoiding spaces.
+        var text: [8]u8 = undefined;
+        var n: usize = 0;
+        for (p.buf[0..len]) |c| {
+            if (n < text.len and c != ' ' and rand.boolean()) {
+                text[n] = c;
+                n += 1;
+            }
+        }
+        if (n == 0) continue;
+        const q = Query.parse(text[0..n]);
+        try testing.expect(q.mask & lineMask(p.line()) == q.mask);
+        var matcher: Matcher = .{};
+        try testing.expect(matcher.score(&q, p.line()) != null);
+    }
+}

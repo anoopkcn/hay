@@ -1,0 +1,141 @@
+//! hay: a minimal fuzzy finder. Reads lines from stdin and prints the ones
+//! the user selects.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const match = @import("match.zig");
+const Store = @import("Store.zig");
+const Searcher = @import("Searcher.zig");
+
+const usage =
+    \\Usage: hay [options] < lines
+    \\
+    \\  -q, --query <text>   Start with this query.
+    \\  -f, --filter <text>  Print the lines that match, best first, without
+    \\                       opening the interface.
+    \\  -h, --help           Print this help.
+    \\
+    \\Exit status: 0 when a line was selected, 1 when none matched or none was
+    \\selected, 2 on an error, 130 when cancelled.
+    \\
+;
+
+const exit_no_match = 1;
+const exit_error = 2;
+
+const Options = struct {
+    query: []const u8 = "",
+    filter: ?[]const u8 = null,
+
+    const Flag = enum { query, filter, help };
+
+    const flags: std.StaticStringMap(Flag) = .initComptime(.{
+        .{ "-q", .query },
+        .{ "--query", .query },
+        .{ "-f", .filter },
+        .{ "--filter", .filter },
+        .{ "-h", .help },
+        .{ "--help", .help },
+    });
+
+    /// Parses the command line, where a value follows its option or is
+    /// joined to it with "=". Exits on `--help` and on an error.
+    fn parse(args: []const []const u8) Options {
+        var options: Options = .{};
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            const eq = std.mem.findScalar(u8, arg, '=');
+            const name = arg[0 .. eq orelse arg.len];
+            const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
+            if (flag == .help) {
+                std.debug.print("{s}", .{usage});
+                std.process.exit(0);
+            }
+            const value = if (eq) |at| arg[at + 1 ..] else value: {
+                i += 1;
+                if (i == args.len) fail("{s} needs a value", .{name});
+                break :value args[i];
+            };
+            switch (flag) {
+                .query => options.query = value,
+                .filter => options.filter = value,
+                .help => unreachable,
+            }
+        }
+        return options;
+    }
+};
+
+fn fail(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print("hay: " ++ format ++ "\n", args);
+    std.process.exit(exit_error);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const options: Options = .parse(@ptrCast(args));
+
+    const text = options.filter orelse
+        fail("the interface is not built yet. Use --filter <text> for now.", .{});
+
+    // The process exits right after printing, so nothing is freed.
+    var store: Store = try .init(gpa);
+    try store.readAll(io, .stdin());
+
+    var buffer: [64 * 1024]u8 = undefined;
+    var stdout: Io.File.Writer = .init(.stdout(), io, &buffer);
+    const out = &stdout.interface;
+
+    const printed = filter(gpa, io, &store, text, out) catch |err| switch (err) {
+        // The reader of the output went away, as in "hay -f x | head".
+        error.WriteFailed => std.process.exit(0),
+        else => |e| return e,
+    };
+    out.flush() catch {};
+    std.process.exit(if (printed > 0) 0 else exit_no_match);
+}
+
+/// Prints the lines that match `text`, best first, or every line in input
+/// order when the query is empty. Returns how many lines it printed.
+fn filter(gpa: Allocator, io: Io, store: *const Store, text: []const u8, out: *Io.Writer) !u64 {
+    const query: match.Query = .parse(text);
+    if (query.isEmpty()) {
+        for (store.chunkSlice()) |chunk| {
+            for (0..chunk.count.raw) |i| {
+                try out.writeAll(chunk.line(i));
+                try out.writeByte('\n');
+            }
+        }
+        return store.lineCount();
+    }
+
+    var searcher: Searcher = try .init(gpa, io, store, 0);
+    defer searcher.deinit();
+    var set: Searcher.MatchSet = .{};
+    defer set.deinit(gpa);
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const everything = std.math.maxInt(usize);
+    const hits = (try searcher.search(&query, null, &set, everything, &canceled)).?;
+    for (hits) |hit| {
+        try out.writeAll(store.line(hit.line()));
+        try out.writeByte('\n');
+    }
+    return hits.len;
+}
+
+test "options take a value after a space or an equals sign" {
+    const options: Options = .parse(&.{ "hay", "--query", "a b", "-f=x=y" });
+    try std.testing.expectEqualStrings("a b", options.query);
+    try std.testing.expectEqualStrings("x=y", options.filter.?);
+    try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
+}
+
+test {
+    _ = match;
+    _ = Store;
+    _ = Searcher;
+}
