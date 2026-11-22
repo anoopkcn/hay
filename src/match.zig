@@ -617,6 +617,19 @@ fn scoreTerm(t: *const Term, hay: []const u8, span: *Span, name_start: usize, s:
     return scoreDp(u16, t, span, name_start, s);
 }
 
+/// The line without the "/" that ends it. fd writes one after a directory,
+/// and without this the directory would have an empty file name.
+fn pathOf(hay: []const u8) []const u8 {
+    const ends_in_slash = hay.len > 1 and hay[hay.len - 1] == '/';
+    return hay[0 .. hay.len - @intFromBool(ends_in_slash)];
+}
+
+/// Where the file name starts in a path: after its last "/", or at 0.
+fn nameStart(path: []const u8) usize {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return 0;
+    return slash + 1;
+}
+
 /// Scores lines against queries. Each thread needs its own.
 pub const Matcher = struct {
     scratch: Scratch = .{},
@@ -635,15 +648,15 @@ pub const Matcher = struct {
     /// Scores a line. Assumes that `locate` just returned true for the same
     /// query and line.
     pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8) u32 {
-        const slash = std.mem.findScalarLast(u8, hay, '/');
-        const name_start = if (slash) |at| at + 1 else 0;
+        const path = pathOf(hay);
+        const name_start = nameStart(path);
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
             term_scored.* = scoreTerm(t, hay, span, name_start, &self.scratch);
             base += term_scored.score;
         }
-        return base + fileNameBonus(q, hay, name_start, scored[0..q.len], base);
+        return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
     /// Scores a line against every term of the query, or returns null when
@@ -656,8 +669,8 @@ pub const Matcher = struct {
     /// The scalar scoring pass, with which tests and the benchmark compare
     /// `score`.
     pub fn scoreReference(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
-        const slash = std.mem.findScalarLast(u8, hay, '/');
-        const name_start = if (slash) |at| at + 1 else 0;
+        const path = pathOf(hay);
+        const name_start = nameStart(path);
         var found: [max_term_len]u32 = undefined;
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
@@ -667,7 +680,7 @@ pub const Matcher = struct {
             term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
             base += points;
         }
-        return base + fileNameBonus(q, hay, name_start, scored[0..q.len], base);
+        return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
     /// Writes the matched byte positions of every term to `out`, in no
@@ -741,7 +754,7 @@ pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
             bonus_boundary_delim;
         base += maxTermScore(t.len, best_bonus);
     }
-    return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], hay));
+    return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], pathOf(hay)));
 }
 
 /// Whether the query is one term that equals the file name, or the name
@@ -767,8 +780,9 @@ fn equalsName(q: *const Query, name: []const u8) bool {
 /// can match inside the file name. The bonus is a share of what those terms
 /// scored, so it cannot lift a weak match over a strong one, and a query
 /// that is all in the file name earns more than one that only touches it.
-/// The file name starts at `name_start`, `scored` holds the result of each
-/// term, and `base` is the sum of their scores.
+/// `hay` is the line as `pathOf` gives it, the file name starts at
+/// `name_start`, `scored` holds the result of each term, and `base` is the
+/// sum of their scores.
 ///
 /// A line with neither "/" nor a space is treated as a bare file name, so
 /// that a file in the top directory does not rank below the same name in a
@@ -981,6 +995,12 @@ test "ranking prefers word starts, runs and short gaps" {
     try better("readme", "README.md", "vendor/zlib/README");
     try better("readme", "vendor/zlib/README", "vendor/zlib/README.md.orig");
     try better("main", "src/main/main.zig", "src/main/other.zig");
+    // A directory is named by its last component, with or without the "/"
+    // that ends the line.
+    try better("src", "src/", "lib/src.zig");
+    try better("src", "lib/src/", "lib/src/main.zig");
+    try testing.expectEqual(testScore("foo", "x/foo").?, testScore("foo", "x/foo/").?);
+    try testing.expectEqual(testScore("foo", "foo").?, testScore("foo", "foo/").?);
 }
 
 test "the bonus grows with the share of the query in the file name" {
