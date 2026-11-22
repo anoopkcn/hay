@@ -9,7 +9,6 @@
 //! it, because the vector loops read past the end of the line.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 
 /// Readable bytes the matcher assumes after the end of every line.
@@ -35,10 +34,11 @@ const max_bonus = bonus_boundary_white;
 
 /// Bytes the target compares with one instruction.
 const native_len = std.simd.suggestVectorLength(u8) orelse 16;
-/// Bytes the reject scan compares per step. On aarch64, two registers per
-/// step measured up to 22% faster than one, because the scan branches half
-/// as often. Other targets were not measured and use one.
-const scan_len = if (builtin.cpu.arch == .aarch64) 2 * native_len else native_len;
+/// Bytes the reject scan compares per step. Two registers per step measured
+/// faster than one, by up to 22% with NEON and up to 8% with AVX2, because
+/// the scan branches half as often. `pad` caps it, which leaves AVX-512 at
+/// one register.
+const scan_len = @min(2 * native_len, pad);
 
 const Bytes = @Vector(native_len, u8);
 const Scan = @Vector(scan_len, u8);
