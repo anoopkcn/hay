@@ -30,8 +30,9 @@ terminal: Terminal,
 size: Terminal.Size,
 height: Terminal.Height,
 rows: u16,
-/// The window changed size, so the next frame redraws everything.
-redraw_all: bool = false,
+/// The next frame redraws everything: it is the first one, or the window
+/// changed size.
+redraw_all: bool = true,
 out: Io.File.Writer,
 out_buffer: [32 * 1024]u8 = undefined,
 event_buffer: [64]Event = undefined,
@@ -515,6 +516,10 @@ fn draw(ui: *Interface) !void {
     // a frame is relative to it, since the rows may be anywhere in the window.
     try w.writeAll(style.begin_frame);
     try w.writeAll(if (ui.terminal.full_screen) "\x1b[H" else "\r");
+    // While a search is pending, the list is about to be replaced, and no
+    // key can change it, so only the prompt's row is drawn. Drawing the list
+    // would show the hits of the old query for a moment, or none at all.
+    const list_rows = if (ui.searching and !ui.redraw_all) 0 else ui.listRows();
     if (ui.redraw_all) {
         try ui.terminal.reserve(w, ui.rows);
         try w.writeAll(style.clear_below);
@@ -551,7 +556,7 @@ fn draw(ui: *Interface) !void {
 
     const query: match.Query = .parse(ui.prompt.text());
     var positions: [match.max_terms * match.max_term_len]u32 = undefined;
-    for (0..ui.listRows()) |row| {
+    for (0..list_rows) |row| {
         try w.writeAll("\r\n" ++ style.clear_to_end);
         const item = ui.top + row;
         if (ui.lineAt(item)) |index| {
@@ -570,7 +575,7 @@ fn draw(ui: *Interface) !void {
         }
     }
 
-    if (ui.listRows() > 0) try w.print("\x1b[{d}A", .{ui.listRows()});
+    if (list_rows > 0) try w.print("\x1b[{d}A", .{list_rows});
     try w.print("\x1b[{d}G" ++ style.end_frame, .{3 + cursor_col - skipped});
     try w.flush();
 }
