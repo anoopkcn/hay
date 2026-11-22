@@ -202,7 +202,7 @@ fn readLines(ui: *Interface) void {
         ui.store.commit(n) catch |err| return ui.post(.{ .failed = err });
         if (!ui.lines_announced.swap(true, .acq_rel)) ui.post(.lines_arrived);
     }
-    ui.store.finish();
+    ui.store.finish() catch |err| return ui.post(.{ .failed = err });
     ui.post(.input_done);
 }
 

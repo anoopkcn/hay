@@ -90,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
     file.close(io);
 
     var bytes: u64 = 0;
-    for (store.chunkSlice()) |chunk| bytes += chunk.offsets[chunk.count.raw];
+    for (store.chunkSlice()) |chunk| bytes += chunk.byteCount(chunk.count.raw);
     print("{d} lines, {d:.1} MB, read in {d:.1} ms, {d} CPUs\n\n", .{
         store.lineCount(),
         @as(f64, @floatFromInt(bytes)) / 1e6,
