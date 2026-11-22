@@ -1,0 +1,159 @@
+# hay
+
+hay is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout.
+
+```sh
+fd | hay
+```
+
+hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone. It trades features for a small code base and fast searches, and it does not aim to be compatible with fzf's flags or ranking. It uses only Zig's standard library and runs on macOS and Linux.
+
+## Install
+
+Use the install script. It downloads the latest release for your system and installs the binary as `~/.local/bin/hay`. Run the same command again later to update.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anoopkcn/hay/HEAD/install.sh | sh
+```
+
+To install into another directory, set `HAY_INSTALL_DIR`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anoopkcn/hay/HEAD/install.sh | HAY_INSTALL_DIR=/usr/local/bin sh
+```
+
+There are releases for Linux and macOS on `x86_64` and `aarch64`. You can also download an archive from the [releases page](https://github.com/anoopkcn/hay/releases) and unpack it yourself.
+
+### Build from source
+
+Building hay needs [Zig](https://ziglang.org/download/) 0.17.1.
+
+```sh
+git clone https://github.com/anoopkcn/hay.git
+cd hay
+zig build --release --prefix ~/.local
+```
+
+This installs the binary as `~/.local/bin/hay`. Without `--prefix`, the binary is written to `zig-out/bin/hay`.
+
+A build from source uses every vector instruction your CPU has. The `x86_64` release binaries are built to run on any `x86_64` CPU, so they do not use AVX2. On the Intel laptop this was measured on, that made searches up to 20% slower.
+
+hay is tested on an Apple Silicon Mac and on x86_64 Linux.
+
+## Usage
+
+Pipe lines into hay, and use what it prints. The lines can be file paths, shell history, branch names or anything else.
+
+```sh
+vim "$(fd --type f | hay)"
+cd "$(fd --type d | hay)"
+git switch "$(git branch --format='%(refname:short)' | hay)"
+```
+
+hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
+
+### Queries
+
+- A query is split on spaces into terms. A line matches when every term matches, in any order.
+- A term matches a line when its characters appear in the line in order, with any gaps between them. For example, `srcmain` matches `src/main.zig`.
+- A term ignores case unless it contains an uppercase letter. Case folding covers ASCII letters only.
+- An empty query shows every line in input order.
+
+Matches are listed best first. A match scores higher when its characters start a word or follow each other, and when it falls in the file name of a path, which is the text after the last `/`. Between equal scores, the shorter line comes first, and then the line that came earlier in the input.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| Enter | Print the marked lines, or the current line when none is marked, and exit. |
+| Esc, Ctrl-C | Exit without printing anything. |
+| Up, Ctrl-P | Move to the previous line. |
+| Down, Ctrl-N | Move to the next line. |
+| PgUp, PgDn | Move by a page. |
+| Tab | Mark or unmark the current line, and move down. |
+| Shift-Tab | Mark or unmark the current line, and move up. |
+| Left, Ctrl-B | Move left in the query. |
+| Right, Ctrl-F | Move right in the query. |
+| Home, Ctrl-A | Move to the start of the query. |
+| End, Ctrl-E | Move to the end of the query. |
+| Backspace | Delete the character before the cursor. |
+| Delete, Ctrl-D | Delete the character under the cursor. |
+| Ctrl-U | Delete from the start of the query to the cursor. |
+| Ctrl-W | Delete the word before the cursor. |
+
+Marks survive changes to the query, and marked lines are printed in input order.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `-q`, `--query <text>` | Start with this query. |
+| `-f`, `--filter <text>` | Print the lines that match, best first, without opening the interface. |
+| `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
+| `-h`, `--help` | Print the help. |
+
+A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`. `hay version` prints the version.
+
+With `--filter`, hay needs no terminal, which makes it usable in scripts:
+
+```sh
+fd | hay --filter 'zig std mem' | head
+```
+
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | A line was selected, or `--filter` printed a match. |
+| 1 | No line matched, or none was selected. |
+| 2 | An error occurred. |
+| 130 | The user cancelled with Esc or Ctrl-C. |
+
+## What hay leaves out
+
+These features are left out on purpose, to keep hay small:
+
+- regex matching and fzf's query operators, such as `'exact`, `^`, `$` and `!`
+- a preview window
+- a history file or any other stored state
+- configurable key bindings and colors
+- ANSI color codes in the input, which hay shows escaped instead of interpreting
+- shell integration scripts
+
+The width of a character on screen comes from a short list of hand-written ranges, not from the full Unicode tables. East Asian scripts and the common emoji blocks are measured as two columns, and a wide symbol outside those blocks can be measured as one.
+
+## Performance
+
+hay is built to stay interactive on about a million lines. It searches on all cores, compares 32 or 64 bytes of a line at a time with vector instructions, and scores only the lines that can still reach the best results.
+
+The table gives the time of one whole run in filter mode, in which both tools read the input and rank every match.
+
+| Query | Matching lines | hay 0.2.0 | fzf 0.75.0 |
+|---|---|---|---|
+| `m` | 928,784 | 56 ms | 682 ms |
+| `main` | 653,567 | 52 ms | 555 ms |
+| `srcmain` | 455,897 | 46 ms | 431 ms |
+| `zig std mem` | 69,171 | 24 ms | 189 ms |
+| `README` | 5,156 | 20 ms | 48 ms |
+| `qzxjkv` | 2 | 19 ms | 44 ms |
+
+These times were measured on 2026-11-22 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
+
+The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes between 1 ms and 10 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
+
+## Development
+
+```sh
+zig build                                # debug build in zig-out/bin/hay
+zig build test                           # run the tests
+zig build bench -- <file> [query...]     # time searches over a file of lines
+zig build release                        # pack a binary for each platform in zig-out/releases
+```
+
+The source is in `src`, and each file starts with a comment that says what it holds.
+
+To publish a release, set the version in `build.zig.zon` and push a tag of the same version, such as `v0.2.0`. The release workflow runs the tests, builds the archives and attaches them to a GitHub release, which is where `install.sh` gets them.
+
+## License
+
+hay is released under the MIT license. See [LICENSE](LICENSE).
