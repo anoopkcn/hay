@@ -103,7 +103,10 @@ pub fn main(init: std.process.Init) !void {
     // The process exits right after printing, so nothing is freed.
     var store: Store = try .init(gpa);
     var buffer: [64 * 1024]u8 = undefined;
-    var stdout: Io.File.Writer = .init(.stdout(), io, &buffer);
+    // Streaming, so that output goes where the file position is. A writer
+    // that keeps its own position would start at 0 and overwrite what an
+    // earlier command put in the same file.
+    var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
 
     const text = options.filter orelse {
