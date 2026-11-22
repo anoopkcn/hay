@@ -280,19 +280,33 @@ fn findEnd(t: *const Term, hay: []const u8, span: *Span) void {
     }
 }
 
+/// The score of the best alignment of a term, and whether that alignment
+/// ends in the line's file name. Of several alignments that are as good, the
+/// one that ends first counts.
+const Scored = struct {
+    score: u32,
+    in_name: bool,
+};
+
 /// The score of a one-character term: its best-placed occurrence, the first
-/// of which is at `first`.
-fn scoreSingle(t: *const Term, hay: []const u8, first: usize) u32 {
+/// of which is at `first`. The file name starts at `name_start`.
+fn scoreSingle(t: *const Term, hay: []const u8, first: usize, name_start: usize) Scored {
     var best: u8 = 0;
+    var best_at = first;
     var at = first;
     scan: while (at < hay.len) : (at += scan_len) {
         var hits = eqMask(loadScan(hay, at), t, 0) & firstLanes(hay.len - at);
         while (hits != 0) : (hits &= hits - 1) {
-            best = @max(best, bonusAt(hay, at + @ctz(hits)));
+            const position = at + @ctz(hits);
+            const bonus = bonusAt(hay, position);
+            if (bonus > best) {
+                best = bonus;
+                best_at = position;
+            }
             if (best == max_bonus) break :scan;
         }
     }
-    return score_match + 2 * @as(u32, best);
+    return .{ .score = score_match + 2 * @as(u32, best), .in_name = best_at >= name_start };
 }
 
 /// Rows are indexed by window column plus `guard`, because a row reads the
@@ -416,40 +430,52 @@ fn decayScan(
 /// decay scan keeps with the gap penalty already applied.
 ///
 /// Asserts that the term has at least two characters.
-fn scoreDp(comptime T: type, t: *const Term, span: *const Span, s: *Scratch) u32 {
+fn scoreDp(
+    comptime T: type,
+    t: *const Term,
+    span: *const Span,
+    name_start: usize,
+    s: *Scratch,
+) Scored {
     assert(t.len >= 2);
     const rows = if (T == u8) &s.narrow else &s.wide;
     const start = span.first[0];
     const w = span.end - start;
     const last = t.len - 1;
-    _ = scoreRow(T, .first, t.chars[0], 0, w, &rows[0], &rows[1], &s.folded, &s.bonus);
+    _ = scoreRow(T, .first, t.chars[0], 0, w, 0, &rows[0], &rows[1], &s.folded, &s.bonus);
     for (1..last) |i| {
         const from = span.first[i] - start;
         const cur, const prev = .{ &rows[i & 1], &rows[~i & 1] };
-        _ = scoreRow(T, .middle, t.chars[i], from, w, cur, prev, &s.folded, &s.bonus);
+        _ = scoreRow(T, .middle, t.chars[i], from, w, 0, cur, prev, &s.folded, &s.bonus);
     }
     const from = span.first[last] - start;
+    const split = name_start -| start;
     const cur, const prev = .{ &rows[last & 1], &rows[~last & 1] };
-    return scoreRow(T, .last, t.chars[last], from, w, cur, prev, &s.folded, &s.bonus);
+    return scoreRow(T, .last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus);
 }
 
 const RowKind = enum { first, middle, last };
 
 /// Computes one row of the scoring pass from column `from` to `w`, reading
-/// the row above from `prev`. Returns the row's best score when it is the
-/// last row. The row's kind is known at compile time, so each kind gets a
-/// loop without the work it does not need.
+/// the row above from `prev`. The row's kind is known at compile time, so
+/// each kind gets a loop without the work it does not need.
+///
+/// The last row returns the term's score. It keeps the best score before
+/// column `split` apart from the best at or after it, because the file name
+/// starts at `split`: the best alignment ends in the name when the second is
+/// greater. Other rows ignore `split` and return nothing of use.
 fn scoreRow(
     comptime T: type,
     comptime kind: RowKind,
     char: u8,
     from: usize,
     w: usize,
+    split: usize,
     noalias cur: *Row(T),
     noalias prev: *const Row(T),
     noalias folded: *const [window_len]u8,
     noalias bonuses: *const [window_len]u8,
-) T {
+) Scored {
     const lanes = comptime (std.simd.suggestVectorLength(T) orelse 16 / @sizeOf(T));
     const V = @Vector(lanes, T);
     const Chars = @Vector(lanes, u8);
@@ -458,7 +484,8 @@ fn scoreRow(
     const ramp = std.simd.iota(T, lanes) + @as(V, @splat(1));
     const want: Chars = @splat(char);
 
-    var best: V = zero;
+    var before: V = zero;
+    var after: V = zero;
     var carry: T = 0;
     // The next row reads `decayed` one column before this row's first.
     if (kind != .last) cur.decayed[guard + from - 1] = 0;
@@ -497,7 +524,16 @@ fn scoreRow(
             run = @select(T, consec >= gapped, @select(T, fresh, bonus, up_run), bonus);
         }
         if (kind == .last) {
-            best = @max(best, score);
+            if (j >= split) {
+                after = @max(after, score);
+            } else if (j + lanes <= split) {
+                before = @max(before, score);
+            } else {
+                // The file name starts inside this vector.
+                const in_name = std.simd.iota(T, lanes) >= @as(V, @splat(@intCast(split - j)));
+                after = @max(after, @select(T, in_name, score, zero));
+                before = @max(before, @select(T, in_name, zero, score));
+            }
         } else {
             cur.score[guard + j ..][0..lanes].* = score;
             cur.run[guard + j ..][0..lanes].* = run;
@@ -506,7 +542,9 @@ fn scoreRow(
             cur.decayed[guard + j ..][0..lanes].* = decayed;
         }
     }
-    return @reduce(.Max, best);
+    const best_before: u32 = @reduce(.Max, before);
+    const best_after: u32 = @reduce(.Max, after);
+    return .{ .score = @max(best_before, best_after), .in_name = best_after > best_before };
 }
 
 /// Scores a fixed alignment by the same rules as the scoring pass.
@@ -557,21 +595,26 @@ fn maxTermScore(len: u32, bonus: u32) u32 {
     return len * score_match + (len + 1) * bonus;
 }
 
-/// Scores one term against a line. Assumes the line passed `locateTerm` into
-/// `span`.
-fn scoreTerm(t: *const Term, hay: []const u8, span: *Span, s: *Scratch) u32 {
-    if (t.len == 1) return scoreSingle(t, hay, span.first[0]);
+/// Scores one term against a line whose file name starts at `name_start`.
+/// Assumes the line passed `locateTerm` into `span`.
+fn scoreTerm(t: *const Term, hay: []const u8, span: *Span, name_start: usize, s: *Scratch) Scored {
+    if (t.len == 1) return scoreSingle(t, hay, span.first[0], name_start);
     findEnd(t, hay, span);
     if (!fitsScoringPass(t, span)) {
         @branchHint(.unlikely);
         var positions: [max_term_len]u32 = undefined;
         greedyPositions(t, hay, span, positions[0..t.len]);
-        return scorePositions(hay, positions[0..t.len]);
+        return .{
+            .score = scorePositions(hay, positions[0..t.len]),
+            .in_name = positions[t.len - 1] >= name_start,
+        };
     }
     fillWindow(t, hay, span.first[0], span.end, s);
     // Scores stay below 256 for short terms, which doubles the lanes.
-    if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8)) return scoreDp(u8, t, span, s);
-    return scoreDp(u16, t, span, s);
+    if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8)) {
+        return scoreDp(u8, t, span, name_start, s);
+    }
+    return scoreDp(u16, t, span, name_start, s);
 }
 
 /// Scores lines against queries. Each thread needs its own.
@@ -592,11 +635,15 @@ pub const Matcher = struct {
     /// Scores a line. Assumes that `locate` just returned true for the same
     /// query and line.
     pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8) u32 {
+        const slash = std.mem.findScalarLast(u8, hay, '/');
+        const name_start = if (slash) |at| at + 1 else 0;
+        var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
-        for (q.slice(), self.spans[0..q.len]) |*t, *span| {
-            base += scoreTerm(t, hay, span, &self.scratch);
+        for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
+            term_scored.* = scoreTerm(t, hay, span, name_start, &self.scratch);
+            base += term_scored.score;
         }
-        return base + fileNameBonus(q, hay, base);
+        return base + fileNameBonus(q, hay, name_start, scored[0..q.len], base);
     }
 
     /// Scores a line against every term of the query, or returns null when
@@ -609,12 +656,18 @@ pub const Matcher = struct {
     /// The scalar scoring pass, with which tests and the benchmark compare
     /// `score`.
     pub fn scoreReference(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
-        var unused: [max_term_len]u32 = undefined;
+        const slash = std.mem.findScalarLast(u8, hay, '/');
+        const name_start = if (slash) |at| at + 1 else 0;
+        var found: [max_term_len]u32 = undefined;
+        var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
-        for (q.slice()) |*t| {
-            base += termPositions(t, hay, &self.scratch, unused[0..t.len]) orelse return null;
+        for (q.slice(), scored[0..q.len]) |*t, *term_scored| {
+            const points = termPositions(t, hay, &self.scratch, found[0..t.len]) orelse
+                return null;
+            term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
+            base += points;
         }
-        return base + fileNameBonus(q, hay, base);
+        return base + fileNameBonus(q, hay, name_start, scored[0..q.len], base);
     }
 
     /// Writes the matched byte positions of every term to `out`, in no
@@ -638,6 +691,38 @@ fn nameBonus(base: u32, exact: bool) u32 {
     return if (exact) base / 5 * 2 else @min(base / 6, 30);
 }
 
+/// An extension is what follows the last dot of a file name, unless the name
+/// starts with that dot, as ".gitignore" does. One longer than this is taken
+/// as part of the name. The limit lets `upperBound` find the extension by
+/// looking at the end of the line.
+const max_extension = 15;
+
+/// Whether the term could be the text that starts at `start`, if a file
+/// name started there: the byte before is right, and so are the first and
+/// last characters.
+fn couldBeNameAt(t: *const Term, hay: []const u8, start: usize) bool {
+    if (start != 0 and hay[start - 1] != '/') return false;
+    return t.eql(0, hay[start]) and t.eql(t.len - 1, hay[start + t.len - 1]);
+}
+
+/// Whether the term could equal the line's file name, or that name without
+/// its extension, judging by a few bytes. It is true whenever `equalsName`
+/// is, and false for nearly every line where that is not.
+fn mayEqualName(t: *const Term, hay: []const u8) bool {
+    if (hay.len < t.len) return false;
+    if (couldBeNameAt(t, hay, hay.len - t.len)) return true;
+    // The extension's dot, if there is one, is among the last bytes. This
+    // runs for every matching line, so one comparison looks at all of them.
+    const tail_len = max_extension + 1;
+    const stem_end = if (hay.len >= tail_len) dot: {
+        const tail: @Vector(tail_len, u8) = hay[hay.len - tail_len ..][0..tail_len].*;
+        const dots: u16 = @bitCast(tail == @as(@Vector(tail_len, u8), @splat('.')));
+        if (dots == 0) return false;
+        break :dot hay.len - 1 - @clz(dots);
+    } else std.mem.findScalarLast(u8, hay, '.') orelse return false;
+    return stem_end >= t.len and couldBeNameAt(t, hay, stem_end - t.len);
+}
+
 /// A bound that no score of a matching line exceeds, computed from the line's
 /// mask and a few of its bytes. A search that keeps only its best hits uses it
 /// to skip scoring lines that cannot be among them.
@@ -656,26 +741,56 @@ pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
             bonus_boundary_delim;
         base += maxTermScore(t.len, best_bonus);
     }
-    const len = q.terms[0].len;
-    const name_has_len = hay.len == len or (hay.len > len and hay[hay.len - len - 1] == '/');
-    return base + nameBonus(base, q.len == 1 and name_has_len);
+    return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], hay));
 }
 
-/// A line that contains "/" is treated as a path, and a query that matches
-/// inside its last component scores higher. A line with neither "/" nor a
-/// space is treated as a bare file name, so that a file in the top directory
-/// does not rank below the same name in a subdirectory. The bonus is a share
-/// of the base score, so it cannot lift a weak match over a strong one.
-fn fileNameBonus(q: *const Query, hay: []const u8, base: u32) u32 {
-    var name = hay;
-    if (std.mem.findScalarLast(u8, hay, '/')) |slash| {
-        name = hay[slash + 1 ..];
+/// Whether the query is one term that equals the file name, or the name
+/// without its extension. A term as long as a text that it matches equals it.
+fn equalsName(q: *const Query, name: []const u8) bool {
+    if (q.len != 1) return false;
+    const t = &q.terms[0];
+    var span: Span = .{};
+    if (t.len == name.len) return locateTerm(t, name, &span);
+    // The term can only equal the name without its extension when the dot
+    // comes right after as many characters as the term has. Most names fail
+    // that test, which costs one comparison.
+    if (name.len <= t.len or name[t.len] != '.') return false;
+    const extension = name[t.len + 1 ..];
+    if (extension.len > max_extension) return false;
+    if (std.mem.findScalar(u8, extension, '.') != null) return false;
+    return locateTerm(t, name[0..t.len], &span);
+}
+
+/// A line that contains "/" is treated as a path, and its last component as
+/// a file name. A term counts toward the bonus when its best match ends in
+/// the file name, as that of "srcmain" does in "src/main.zig", or when it
+/// can match inside the file name. The bonus is a share of what those terms
+/// scored, so it cannot lift a weak match over a strong one, and a query
+/// that is all in the file name earns more than one that only touches it.
+/// The file name starts at `name_start`, `scored` holds the result of each
+/// term, and `base` is the sum of their scores.
+///
+/// A line with neither "/" nor a space is treated as a bare file name, so
+/// that a file in the top directory does not rank below the same name in a
+/// subdirectory.
+fn fileNameBonus(
+    q: *const Query,
+    hay: []const u8,
+    name_start: usize,
+    scored: []const Scored,
+    base: u32,
+) u32 {
+    const name = hay[name_start..];
+    var in_name = base;
+    if (name_start > 0) {
+        in_name = 0;
         var span: Span = .{};
-        for (q.slice()) |*t| {
-            if (!locateTerm(t, name, &span)) return 0;
+        for (q.slice(), scored) |*t, term_scored| {
+            if (term_scored.in_name or locateTerm(t, name, &span)) in_name += term_scored.score;
         }
+        if (in_name == 0) return 0;
     } else if (std.mem.findScalar(u8, hay, ' ') != null) return 0;
-    return nameBonus(base, q.len == 1 and q.terms[0].len == name.len);
+    return if (equalsName(q, name)) nameBonus(base, true) else nameBonus(in_name, false);
 }
 
 /// The scalar form of the scoring pass, which also recovers the alignment.
@@ -831,7 +946,10 @@ test "scores follow the bonus rules" {
     try testing.expectEqual(16 + 2 * 7, testScore("B", "fooBar baz").?);
     // A line without "/" or a space is a file name: 88 + 88 / 5 * 2.
     try testing.expectEqual(88 + 34, testScore("foo", "foo").?);
-    try testing.expectEqual(88 + 14, testScore("foo", "foo.c").?);
+    // The name without its extension counts as the name.
+    try testing.expectEqual(88 + 34, testScore("foo", "foo.c").?);
+    try testing.expectEqual(88 + 14, testScore("foo", "foo.c.d").?);
+    try testing.expectEqual(88 + 14, testScore("foo", "foob.c").?);
 }
 
 test "ranking prefers word starts, runs and short gaps" {
@@ -855,6 +973,28 @@ test "ranking prefers word starts, runs and short gaps" {
     try better("main", "src/main.zig", "src/main/other.zig");
     try better("main", "main", "src/main.zig");
     try better("main", "main.zig", "src/main.zig");
+    // A match that ends in the file name earns the bonus, even when it
+    // starts in a directory.
+    try better("srcmain", "a/src/main.zig", "a/%src%main.zig");
+    try better("srcmain", "a/src/main.zig", "a/src/main/other.zig");
+    // The name without its extension is as good as the whole name.
+    try better("readme", "README.md", "vendor/zlib/README");
+    try better("readme", "vendor/zlib/README", "vendor/zlib/README.md.orig");
+    try better("main", "src/main/main.zig", "src/main/other.zig");
+}
+
+test "the bonus grows with the share of the query in the file name" {
+    // Both terms are in the first file name, only "json" is in the second,
+    // and neither is in the third.
+    const both = testScore("conf json", "man/man3/Config::Any::JSON.3pm").?;
+    const one = testScore("conf json", "lib/Config/Any/JSON.pm").?;
+    const none = testScore("conf json", "lib/Config/JSON/x.pm").?;
+    try testing.expect(both > one);
+    try testing.expect(one > none);
+    // A term that only reaches the extension does not outweigh a file name
+    // that holds the whole query.
+    const whole = testScore("build zig", "init/build.zig").?;
+    try testing.expect(whole > testScore("build zig", "build-web/fuzz.zig").?);
 }
 
 test "the best alignment is found, not the first" {
@@ -920,11 +1060,12 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         var pos: [max_term_len]u32 = undefined;
         const want = termPositions(t, p.line(), &matcher.scratch, pos[0..t.len]);
         var span: Span = .{};
-        const got = if (locateTerm(t, p.line(), &span))
-            scoreTerm(t, p.line(), &span, &matcher.scratch)
+        const split = rand.uintLessThan(usize, len + 1);
+        const got: ?Scored = if (locateTerm(t, p.line(), &span))
+            scoreTerm(t, p.line(), &span, split, &matcher.scratch)
         else
             null;
-        try testing.expectEqual(want, got);
+        try testing.expectEqual(want, if (got) |scored| scored.score else null);
         const whole = matcher.score(&q, p.line());
         try testing.expectEqual(matcher.scoreReference(&q, p.line()), whole);
         const bound = upperBound(&q, p.line(), lineMask(p.line()));
@@ -938,6 +1079,9 @@ test "the SIMD pass agrees with the scalar pass on random input" {
                 if (i > 0) try testing.expect(at > pos[i - 1]);
             }
             try testing.expectEqual(score, scorePositions(p.line(), pos[0..t.len]));
+            // Both passes agree on whether the best alignment ends at or
+            // after a given column.
+            try testing.expectEqual(pos[t.len - 1] >= split, got.?.in_name);
         }
     }
     try testing.expect(hits > 2000);
