@@ -9,6 +9,7 @@ const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Interface = @import("Interface.zig");
 const Terminal = @import("Terminal.zig");
+const version = @import("build_options").version;
 
 /// A panic must not leave the terminal in raw mode on the alternate screen.
 pub const panic = std.debug.FullPanic(struct {
@@ -20,6 +21,7 @@ pub const panic = std.debug.FullPanic(struct {
 
 const usage =
     \\Usage: hay [options] < lines
+    \\       hay version
     \\
     \\  -q, --query <text>   Start with this query.
     \\  -f, --filter <text>  Print the lines that match, best first, without
@@ -42,9 +44,12 @@ const exit_error = 2;
 const exit_canceled = 130;
 
 const Options = struct {
+    command: Command = .find,
     query: []const u8 = "",
     filter: ?[]const u8 = null,
     height: Terminal.Height = .default,
+
+    const Command = enum { find, version };
 
     const Flag = enum { query, filter, height, help };
 
@@ -61,6 +66,10 @@ const Options = struct {
     /// Parses the command line, where a value follows its option or is
     /// joined to it with "=". Exits on `--help` and on an error.
     fn parse(args: []const []const u8) Options {
+        if (args.len > 1 and std.mem.eql(u8, args[1], "version")) {
+            if (args.len > 2) fail("version takes no arguments", .{});
+            return .{ .command = .version };
+        }
         var options: Options = .{};
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -100,14 +109,19 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options: Options = .parse(@ptrCast(args));
 
-    // The process exits right after printing, so nothing is freed.
-    var store: Store = try .init(gpa);
     var buffer: [64 * 1024]u8 = undefined;
     // Streaming, so that output goes where the file position is. A writer
     // that keeps its own position would start at 0 and overwrite what an
     // earlier command put in the same file.
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
+    if (options.command == .version) {
+        try out.print("hay {s}\n", .{version});
+        return out.flush();
+    }
+
+    // The process exits right after printing, so nothing is freed.
+    var store: Store = try .init(gpa);
 
     const text = options.filter orelse {
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
@@ -173,6 +187,8 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqualStrings("a b", options.query);
     try std.testing.expectEqualStrings("x=y", options.filter.?);
     try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
+    try std.testing.expectEqual(.find, Options.parse(&.{"hay"}).command);
+    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "version" }).command);
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
     const tall: Options = .parse(&.{ "hay", "--height=100%" });
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);

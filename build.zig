@@ -1,9 +1,14 @@
 const std = @import("std");
+const package = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // "zig build --release" builds for speed.
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+
+    // The version is set in build.zig.zon, and "hay version" prints it.
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", package.version);
 
     const exe = b.addExecutable(.{
         .name = "hay",
@@ -11,6 +16,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
         }),
     });
     b.installArtifact(exe);
