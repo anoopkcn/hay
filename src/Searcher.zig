@@ -24,6 +24,10 @@ workers: []Worker,
 /// that finished, best first.
 best: std.ArrayList(Hit) = .empty,
 result: std.ArrayList(Hit) = .empty,
+/// Counters for `sortOrdered`, one for each value of a hit's score and one
+/// for each value of its brevity. Allocated by the first search that keeps
+/// every hit.
+counts: []u32 = &.{},
 /// Whether a search rejects lines by their masks before it scans them.
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
@@ -123,6 +127,9 @@ const Job = struct {
     out: *MatchSet,
     limit: usize,
     same_query: bool,
+    /// Every hit is kept, so each chunk's hits go to a place of their own in
+    /// `best`, where they lie in input order.
+    ordered: bool,
     use_masks: bool,
     io: Io,
     canceled: *const std.atomic.Value(bool),
@@ -148,6 +155,7 @@ pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocat
 
 pub fn deinit(s: *Searcher) void {
     s.gpa.free(s.workers);
+    s.gpa.free(s.counts);
     s.best.deinit(s.gpa);
     s.result.deinit(s.gpa);
     s.* = undefined;
@@ -189,8 +197,11 @@ pub fn search(
     out.count = 0;
 
     // Room for every hit that can be kept, so that no worker allocates.
+    const line_capacity = chunks.len * Chunk.max_lines;
+    const ordered = limit >= line_capacity and !same_query;
+    if (ordered and s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     s.best.clearRetainingCapacity();
-    try s.best.ensureTotalCapacity(s.gpa, @min(limit, chunks.len * Chunk.max_lines));
+    try s.best.ensureTotalCapacity(s.gpa, @min(limit, line_capacity));
     var job: Job = .{
         .chunks = chunks,
         .query = query,
@@ -198,6 +209,7 @@ pub fn search(
         .out = out,
         .limit = limit,
         .same_query = same_query,
+        .ordered = ordered,
         .use_masks = s.use_masks,
         .io = s.io,
         .canceled = canceled,
@@ -226,7 +238,11 @@ pub fn search(
     if (canceled.load(.monotonic)) return null;
 
     for (workers) |*w| out.count += w.count;
-    std.mem.sortUnstable(Hit, s.best.items, {}, Hit.better);
+    if (ordered) {
+        try s.sortOrdered(out);
+    } else {
+        std.mem.sortUnstable(Hit, s.best.items, {}, Hit.better);
+    }
     // The hits of the last search that finished stay in `result` until the
     // next one finishes, canceled searches or not.
     std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
@@ -330,7 +346,84 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     }
     job.out.covered[c] = count;
     w.count += matched;
-    flush(job, w);
+    if (job.ordered) {
+        // No hit was left out or moved on early, so the batch holds the
+        // chunk's hits in input order.
+        assert(w.batch_len == matched);
+        const place = job.best.items.ptr[c * Chunk.max_lines ..];
+        @memcpy(place[0..w.batch_len], w.batch[0..w.batch_len]);
+        w.batch_len = 0;
+    } else {
+        flush(job, w);
+    }
+}
+
+/// How many values a hit's score has, and its brevity.
+const value_count = 1 << 16;
+
+comptime {
+    assert(@bitSizeOf(@FieldType(Hit, "score")) == 16);
+    assert(@bitSizeOf(@FieldType(Hit, "brevity")) == 16);
+}
+
+/// How many lines of chunk `c` are in the set.
+fn matchedIn(set: *const MatchSet, c: usize) usize {
+    var n: usize = 0;
+    for (set.bits[c]) |word| n += @popCount(word);
+    return n;
+}
+
+/// Turns the number of hits with each value into where the hits with that
+/// value start, the largest value first.
+fn startsFromCounts(counts: []u32) void {
+    var start: u32 = 0;
+    var value = counts.len;
+    while (value > 0) {
+        value -= 1;
+        const n = counts[value];
+        counts[value] = start;
+        start += n;
+    }
+}
+
+/// Sorts the hits of a search that kept every hit, best first. They lie in
+/// `best` chunk by chunk, in input order, and `set` says how many each chunk
+/// has. Hits that rank the same but for their lines are in order already, so
+/// two passes of a counting sort that keeps the order of equal hits do it:
+/// by brevity, then by score. That reads the hits three times, where a
+/// comparison sort of a million of them takes about twenty passes.
+fn sortOrdered(s: *Searcher, set: *const MatchSet) Allocator.Error!void {
+    const total: usize = @intCast(set.count);
+    // The hits of the search before are not needed any more.
+    try s.result.resize(s.gpa, total);
+    const by_brevity = s.result.items;
+    const by_score = s.best.allocatedSlice()[0..total];
+    const scores = s.counts[0..value_count];
+    const brevities = s.counts[value_count..];
+    @memset(s.counts, 0);
+
+    for (0..set.chunk_count) |c| {
+        const place = s.best.items.ptr[c * Chunk.max_lines ..];
+        for (place[0..matchedIn(set, c)]) |hit| {
+            scores[hit.score] += 1;
+            brevities[hit.brevity] += 1;
+        }
+    }
+    startsFromCounts(scores);
+    startsFromCounts(brevities);
+    for (0..set.chunk_count) |c| {
+        const place = s.best.items.ptr[c * Chunk.max_lines ..];
+        for (place[0..matchedIn(set, c)]) |hit| {
+            by_brevity[brevities[hit.brevity]] = hit;
+            brevities[hit.brevity] += 1;
+        }
+    }
+    // The chunks' places are free now, and the sorted hits go to their front.
+    for (by_brevity) |hit| {
+        by_score[scores[hit.score]] = hit;
+        scores[hit.score] += 1;
+    }
+    s.best.items.len = total;
 }
 
 /// Moves the worker's hits to the job's best hits.
