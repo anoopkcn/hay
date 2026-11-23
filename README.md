@@ -173,18 +173,22 @@ hay is built to stay interactive on about a million lines. It searches on all co
 
 The table gives the time of one whole run in filter mode, in which both tools read the input and rank every match.
 
-| Query | Matching lines | hay 0.2.0 | fzf 0.75.0 |
+| Query | Matching lines | hay | fzf 0.75.0 |
 |---|---|---|---|
-| `m` | 928,784 | 56 ms | 682 ms |
-| `main` | 653,567 | 52 ms | 555 ms |
-| `srcmain` | 455,897 | 46 ms | 431 ms |
-| `zig std mem` | 69,171 | 24 ms | 189 ms |
-| `README` | 5,156 | 20 ms | 48 ms |
-| `qzxjkv` | 2 | 19 ms | 44 ms |
+| `m` | 928,784 | 21 ms | 668 ms |
+| `main` | 653,567 | 24 ms | 545 ms |
+| `srcmain` | 455,897 | 22 ms | 422 ms |
+| `zig std mem` | 69,171 | 9 ms | 184 ms |
+| `README` | 5,156 | 6 ms | 45 ms |
+| `qzxjkv` | 2 | 6 ms | 40 ms |
 
-These times were measured on 2026-11-22 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
+These times were measured on 2026-11-23 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
 
-The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes between 1 ms and 10 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
+hay was built from this source, which is newer than release 0.2.0. That release takes two to three times as long for these runs.
+
+Both tools read the input from a file here. hay maps a file instead of copying it, which saves about 9 ms of each run, and input from a pipe does not get that.
+
+The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes at most 9 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
 
 ## Development
 
