@@ -626,8 +626,16 @@ fn pathOf(hay: []const u8) []const u8 {
 
 /// Where the file name starts in a path: after its last "/", or at 0.
 fn nameStart(path: []const u8) usize {
-    const slash = std.mem.findScalarLast(u8, path, '/') orelse return 0;
-    return slash + 1;
+    const slash: Scan = @splat('/');
+    var at = path.len;
+    while (at > 0) {
+        // The block that holds the last byte not looked at yet.
+        at = (at - 1) / scan_len * scan_len;
+        const found: ScanMask = @bitCast(loadScan(path, at) == slash);
+        const hits = found & firstLanes(path.len - at);
+        if (hits != 0) return at + scan_len - @clz(hits);
+    }
+    return 0;
 }
 
 /// Scores lines against queries. Each thread needs its own.
@@ -935,6 +943,21 @@ test "matching is smart case" {
     try testing.expect(testScore("README", "readme.md") == null);
     try testing.expect(testScore("r", "R") != null);
     try testing.expect(testScore("R", "r") == null);
+}
+
+test "the file name starts after the last slash" {
+    try testing.expectEqual(0, nameStart(Padded.of("").line()));
+    try testing.expectEqual(0, nameStart(Padded.of("main.zig").line()));
+    try testing.expectEqual(1, nameStart(Padded.of("/").line()));
+    try testing.expectEqual(4, nameStart(Padded.of("src/main.zig").line()));
+    var p: Padded = .{};
+    @memset(p.buf[0..300], 'x');
+    p.len = 300;
+    try testing.expectEqual(0, nameStart(p.line()));
+    for ([_]usize{ 0, 31, 32, 63, 64, 200, 299 }) |slash| {
+        p.buf[slash] = '/';
+        try testing.expectEqual(slash + 1, nameStart(p.line()));
+    }
 }
 
 test "every term must match, in any order" {
