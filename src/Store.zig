@@ -1,12 +1,15 @@
 //! Line storage. Input is appended into large slabs that never move once they
 //! hold a line, so search threads can read them while more input arrives.
 //! Lines are grouped into chunks, which are the units a search hands out.
+//! A regular file that is read whole is mapped instead, as one slab, and
+//! split into lines on every CPU.
 
 const Store = @This();
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const match = @import("match.zig");
@@ -18,6 +21,9 @@ chunk_count: std.atomic.Value(u32) = .init(0),
 line_count: std.atomic.Value(u64) = .init(0),
 /// How large a slab is, unless one line needs more.
 slab_len: usize = default_slab_len,
+/// How much of a mapped file one task splits into lines at a time. A smaller
+/// file is read like any other input.
+piece_len: usize = default_piece_len,
 
 // The reader's position: the slab being filled, which is the last one, the
 // bytes used in it, where its unfinished last line starts, and the chunk
@@ -35,6 +41,7 @@ pub const max_chunks = 1 << @bitSizeOf(@FieldType(LineIndex, "chunk"));
 const slab_alignment = 2 << 20;
 const Slab = []align(slab_alignment) u8;
 const default_slab_len = 32 << 20;
+const default_piece_len = 2 << 20;
 /// Bounds how much input arrives before its lines are visible to readers.
 const max_read = 1 << 20;
 /// Bytes searched for newlines at once, one bit of a word for each.
@@ -72,6 +79,25 @@ pub const Chunk = struct {
 
     comptime {
         assert(max_lines % 64 == 0);
+    }
+
+    /// Makes an empty chunk whose first line starts at `first_start` in
+    /// `slab`.
+    fn create(gpa: Allocator, slab: [*]const u8, first_start: usize) Allocator.Error!*Chunk {
+        const c = try gpa.create(Chunk);
+        c.* = .{ .slab = slab, .offsets = undefined, .masks = undefined };
+        c.offsets[0] = @intCast(first_start);
+        return c;
+    }
+
+    /// Sets the offset of the line that follows the ones set so far: it ends
+    /// with the newline before `next_start`. Returns whether the chunk is
+    /// full now.
+    fn addLine(c: *Chunk, next_start: usize) bool {
+        const set = c.offsets_set + 1;
+        c.offsets[set] = @intCast(next_start);
+        c.offsets_set = set;
+        return set == max_lines;
     }
 
     pub fn line(c: *const Chunk, i: usize) []const u8 {
@@ -135,6 +161,7 @@ pub fn nth(s: *const Store, n: u64) ?LineIndex {
 
 /// Reads `file` to its end.
 pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
+    try s.mapFile(io, file);
     while (true) {
         const buffer = try s.writable();
         const n = file.readStreaming(io, &.{buffer}) catch |err| switch (err) {
@@ -144,6 +171,158 @@ pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
         try s.commit(n);
     }
     try s.finish();
+}
+
+/// Takes a regular file by mapping it, and splits it into lines on every
+/// CPU. That spares copying the file and the page faults of the memory to
+/// copy it to, which were most of the time it took to read one. The file
+/// position moves to the end of what was taken, so that reading on from
+/// there finds what the file gained meanwhile.
+///
+/// It takes nothing, and leaves the input to be read, when the store holds
+/// input already, when `file` is not a regular file at its start, as a pipe
+/// is not, and when the file is smaller than a piece or too large for a
+/// slab.
+///
+/// The lines are the file's pages, not a copy. When another process cuts the
+/// file short, reading a line that was lost ends this process with SIGBUS.
+fn mapFile(s: *Store, io: Io, file: Io.File) !void {
+    if (s.slabs.items.len != 0) return;
+    const stat = file.stat(io) catch return;
+    if (stat.kind != .file) return;
+    if ((seek(file, 0, .current) orelse return) != 0) return;
+    if (stat.size < s.piece_len or stat.size > std.math.maxInt(u32) - match.pad) return;
+    const len: usize = @intCast(stat.size);
+
+    // The slab is memory first and the file is mapped over its start, so
+    // that the padding after the last line is readable whatever the file's
+    // length is.
+    try s.slabs.ensureUnusedCapacity(s.gpa, 1);
+    const slab = try page_allocator.alignedAlloc(u8, .fromByteUnits(slab_alignment), len + match.pad);
+    const protection: posix.PROT = .{ .READ = true, .WRITE = true };
+    _ = posix.mmap(slab.ptr, len, protection, .{ .TYPE = .PRIVATE, .FIXED = true }, file.handle, 0) catch {
+        page_allocator.free(slab);
+        return;
+    };
+    s.slabs.appendAssumeCapacity(slab);
+    try s.splitMapped(io, slab, len);
+    _ = seek(file, len, .start);
+}
+
+/// Moves the file position to `offset` from the start of the file or from
+/// where it is, and returns the new position. Returns null for a file that
+/// has no position.
+fn seek(file: Io.File, offset: u64, from: enum { start, current }) ?u64 {
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            const whence: u32 = if (from == .start) linux.SEEK.SET else linux.SEEK.CUR;
+            const result = linux.lseek(file.handle, @intCast(offset), whence);
+            return if (linux.errno(result) == .SUCCESS) result else null;
+        },
+        else => {
+            const c = std.c;
+            const result = c.lseek(file.handle, @intCast(offset), if (from == .start) c.SEEK.SET else c.SEEK.CUR);
+            return if (result >= 0) @intCast(result) else null;
+        },
+    }
+}
+
+/// What the tasks that split a mapped file share.
+const Split = struct {
+    gpa: Allocator,
+    bytes: []const u8,
+    piece_len: usize,
+    /// The chunks of each piece's lines, in order.
+    pieces: []std.ArrayList(*Chunk),
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn work(split: *Split) void {
+        while (!split.failed.load(.monotonic)) {
+            const piece = split.next.fetchAdd(1, .monotonic);
+            if (piece >= split.pieces.len) return;
+            split.splitPiece(piece) catch split.failed.store(true, .monotonic);
+        }
+    }
+
+    /// Makes the chunks of the lines that start in a piece and end with a
+    /// newline. A line belongs to the piece it starts in, however far it
+    /// runs on, so the pieces need nothing from each other.
+    fn splitPiece(split: *Split, piece: usize) Allocator.Error!void {
+        const bytes = split.bytes;
+        const piece_start = piece * split.piece_len;
+        const piece_end = @min(bytes.len, piece_start + split.piece_len);
+        // The first line of a later piece follows the first newline at or
+        // after the byte before the piece.
+        var line_start: usize = 0;
+        if (piece > 0) {
+            const newline = std.mem.findScalarPos(u8, bytes, piece_start - 1, '\n') orelse return;
+            line_start = newline + 1;
+        }
+        if (line_start >= piece_end) return;
+
+        // A search for each newline is 10% slower here than the scan by
+        // blocks in `commit`, and much shorter.
+        const chunks = &split.pieces[piece];
+        var open: ?*Chunk = null;
+        var at = line_start;
+        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |newline| {
+            const c = open orelse c: {
+                try chunks.ensureUnusedCapacity(split.gpa, 1);
+                const c = try Chunk.create(split.gpa, bytes.ptr, line_start);
+                chunks.appendAssumeCapacity(c);
+                break :c c;
+            };
+            line_start = newline + 1;
+            open = if (c.addLine(line_start)) null else c;
+            if (line_start >= piece_end) return;
+            at = line_start;
+        }
+    }
+};
+
+/// Splits the first `len` bytes of a mapped slab into lines. A last line
+/// without a newline is left unfinished, as it is after `commit`.
+fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
+    const piece_count = (len + s.piece_len - 1) / s.piece_len;
+    const pieces = try s.gpa.alloc(std.ArrayList(*Chunk), piece_count);
+    defer s.gpa.free(pieces);
+    @memset(pieces, .empty);
+    var kept = false;
+    defer for (pieces) |*piece| {
+        if (!kept) for (piece.items) |c| s.gpa.destroy(c);
+        piece.deinit(s.gpa);
+    };
+
+    var split: Split = .{ .gpa = s.gpa, .bytes = slab[0..len], .piece_len = s.piece_len, .pieces = pieces };
+    var group: Io.Group = .init;
+    const tasks = @min(piece_count, std.Thread.getCpuCount() catch 1);
+    // Without a free thread, the tasks that run take every piece.
+    for (1..tasks) |_| group.concurrent(io, Split.work, .{&split}) catch break;
+    split.work();
+    try group.await(io);
+    if (split.failed.load(.monotonic)) return error.OutOfMemory;
+
+    var index: usize = s.chunk_count.raw;
+    var lines: u64 = 0;
+    for (pieces) |piece| index += piece.items.len;
+    if (index > max_chunks) return error.TooManyLines;
+    index = s.chunk_count.raw;
+    for (pieces) |piece| {
+        for (piece.items) |c| {
+            c.count.raw = c.offsets_set;
+            lines += c.offsets_set;
+            s.chunks[index] = c;
+            index += 1;
+        }
+    }
+    kept = true;
+    s.chunk_count.store(@intCast(index), .release);
+    _ = s.line_count.fetchAdd(lines, .release);
+    s.used = len;
+    s.line_start = if (std.mem.findScalarLast(u8, slab[0..len], '\n')) |newline| newline + 1 else 0;
+    s.open = null;
 }
 
 /// Appends bytes that are already in memory.
@@ -216,11 +395,8 @@ pub fn finish(s: *Store) !void {
 /// open chunk. Readers do not see it until `publish`.
 fn addLine(s: *Store, slab: Slab, next_start: usize) !void {
     const c = s.open orelse try s.addChunk(slab);
-    const count = c.offsets_set;
-    c.offsets[count + 1] = @intCast(next_start);
-    c.offsets_set = count + 1;
     s.line_start = next_start;
-    if (count + 1 == Chunk.max_lines) {
+    if (c.addLine(next_start)) {
         s.publish();
         s.open = null;
     }
@@ -239,9 +415,7 @@ fn publish(s: *Store) void {
 fn addChunk(s: *Store, slab: Slab) !*Chunk {
     const index = s.chunk_count.raw;
     if (index == max_chunks) return error.TooManyLines;
-    const c = try s.gpa.create(Chunk);
-    c.* = .{ .slab = slab.ptr, .offsets = undefined, .masks = undefined };
-    c.offsets[0] = @intCast(s.line_start);
+    const c = try Chunk.create(s.gpa, slab.ptr, s.line_start);
     s.chunks[index] = c;
     s.open = c;
     s.chunk_count.store(index + 1, .release);
@@ -345,4 +519,44 @@ test "lines continue across slabs and a long line gets a slab of its own" {
     }
     try testing.expectEqual(253, seen);
     try testing.expectEqualStrings("line 0100", s.line(s.nth(100).?));
+}
+
+test "a mapped file gives the same lines as input that is read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var prng: std.Random.DefaultPrng = .init(3);
+    const rand = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+
+    for ([_]bool{ true, false }) |ends_with_newline| {
+        // Short lines, empty ones, and a few that run over several pieces.
+        text.clearRetainingCapacity();
+        for (0..3000) |i| {
+            const len = if (i % 500 == 7) 700 else rand.uintLessThan(usize, 40);
+            for (0..len) |_| try text.append(testing.allocator, rand.intRangeAtMost(u8, 'a', 'z'));
+            try text.append(testing.allocator, '\n');
+        }
+        if (!ends_with_newline) try text.appendSlice(testing.allocator, "no newline");
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "lines", .data = text.items });
+
+        var read: Store = try .init(testing.allocator);
+        defer read.deinit();
+        try read.append(text.items);
+        try read.finish();
+
+        var mapped: Store = try .init(testing.allocator);
+        defer mapped.deinit();
+        mapped.piece_len = 256;
+        const file = try tmp.dir.openFile(testing.io, "lines", .{});
+        defer file.close(testing.io);
+        try mapped.readAll(testing.io, file);
+
+        // Each piece starts a chunk, so a mapped file has more of them.
+        try testing.expect(mapped.chunkSlice().len > read.chunkSlice().len);
+        try testing.expectEqual(read.lineCount(), mapped.lineCount());
+        for (0..read.lineCount()) |n| {
+            try testing.expectEqualStrings(read.line(read.nth(n).?), mapped.line(mapped.nth(n).?));
+        }
+    }
 }

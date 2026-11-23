@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const Store = @import("Store.zig");
@@ -162,6 +163,14 @@ fn run(init: std.process.Init) !void {
             .canceled => std.process.exit(exit_canceled),
         }
     };
+    // The store maps a regular file, and loses pages of it when another
+    // process cuts the file short. Reading one of those raises this signal.
+    const action: posix.Sigaction = .{
+        .handler = .{ .handler = onLostInput },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.BUS, &action, null);
     try store.readAll(io, .stdin());
 
     const printed = filter(gpa, io, &store, text, out) catch |err| switch (err) {
@@ -170,6 +179,12 @@ fn run(init: std.process.Init) !void {
     };
     out.flush() catch writeFailed(&stdout);
     std.process.exit(if (printed > 0) 0 else exit_no_match);
+}
+
+fn onLostInput(_: posix.SIG) callconv(.c) void {
+    const message = "hay: the input file was cut short while it was read\n";
+    _ = posix.system.write(2, message.ptr, message.len);
+    std.process.exit(exit_error);
 }
 
 /// Prints the lines that match `text`, best first, or every line in input
