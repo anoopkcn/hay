@@ -99,6 +99,20 @@ const Worker = struct {
     batch: [Chunk.max_lines]Hit = undefined,
     batch_len: usize = 0,
     count: u64 = 0,
+    /// How the tighter bound did on the last lines it was tried on, and how
+    /// many lines go without it because it ruled out too few of them.
+    bound: struct {
+        tried: u32 = 0,
+        ruled_out: u32 = 0,
+        resting: u32 = 0,
+    } = .{},
+
+    /// The tighter bound is judged over this many lines. It costs about a
+    /// third of what scoring does, so it must rule out more than a third of
+    /// them. Otherwise it rests for several times as many lines, so that a
+    /// query it cannot help pays little for it.
+    const bound_window = 256;
+    const bound_rest = 4 * bound_window;
 };
 
 /// What the workers of one search share.
@@ -198,6 +212,7 @@ pub fn search(
     for (workers) |*w| {
         w.batch_len = 0;
         w.count = 0;
+        w.bound = .{};
     }
 
     var group: Io.Group = .init;
@@ -275,13 +290,33 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             if (!w.matcher.locate(job.query, line)) continue;
             found |= @as(u64, 1) << bit;
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
+            var bounded = false;
             if (floor != 0) {
                 // Without its mask, a line is taken to have every character.
                 const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
                 const bound = match.upperBound(job.query, line, mask);
                 if (Hit.init(bound, line.len, index).rank() < floor) continue;
+                // That bound is the same for most lines, so it rules a line
+                // out only when the floor is a perfect score. This one knows
+                // where the characters can be.
+                if (w.bound.resting > 0) {
+                    w.bound.resting -= 1;
+                } else {
+                    bounded = true;
+                    const tighter = w.matcher.boundLocated(job.query, line, mask);
+                    const ruled_out = Hit.init(tighter, line.len, index).rank() < floor;
+                    w.bound.tried += 1;
+                    w.bound.ruled_out += @intFromBool(ruled_out);
+                    if (w.bound.tried == Worker.bound_window) {
+                        if (w.bound.ruled_out * 3 < w.bound.tried) w.bound.resting = Worker.bound_rest;
+                        w.bound.tried = 0;
+                        w.bound.ruled_out = 0;
+                    }
+                    if (ruled_out) continue;
+                }
             }
-            const hit: Hit = .init(w.matcher.scoreLocated(job.query, line), line.len, index);
+            const score = w.matcher.scoreLocated(job.query, line, bounded);
+            const hit: Hit = .init(score, line.len, index);
             if (hit.rank() < floor) continue;
             w.batch[w.batch_len] = hit;
             w.batch_len += 1;

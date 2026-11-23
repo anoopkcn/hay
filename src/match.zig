@@ -220,11 +220,12 @@ pub const Query = struct {
 };
 
 /// Where a term can match in a line: `first[i]` is the earliest position of
-/// term character `i` in any match, and `end` is one past the last position
-/// the final character can take. The reject scan fills `first`, and `end` is
-/// found only for the lines that get scored.
+/// term character `i` in any match, `last[i]` is the latest, and `end` is one
+/// past the last position the final character can take. The reject scan fills
+/// `first`. The rest is found only for the lines that get bounded or scored.
 const Span = struct {
     first: [max_term_len]u32 = undefined,
+    last: [max_term_len]u32 = undefined,
     end: u32 = 0,
 };
 
@@ -276,6 +277,30 @@ fn findEnd(t: *const Term, hay: []const u8, span: *Span) void {
         if (hits != 0) {
             span.end = @intCast(at + scan_len - @clz(hits));
             return;
+        }
+    }
+}
+
+/// The reject scan run from the end of the line: sets `span.last` and
+/// `span.end`. Assumes the line passed `locateTerm`.
+fn locateLast(t: *const Term, hay: []const u8, span: *Span) void {
+    var i: usize = t.len;
+    var at: usize = (hay.len - 1) / scan_len * scan_len;
+    while (true) : (at -= scan_len) {
+        const v = loadScan(hay, at);
+        var live = firstLanes(hay.len - at);
+        while (true) {
+            const hits = eqMask(v, t, i - 1) & live;
+            if (hits == 0) break;
+            const lane = scan_len - 1 - @as(usize, @clz(hits));
+            span.last[i - 1] = @intCast(at + lane);
+            i -= 1;
+            if (i == 0) {
+                span.end = span.last[t.len - 1] + 1;
+                return;
+            }
+            // Earlier characters must come before this one.
+            live &= (@as(ScanMask, 1) << @intCast(lane)) - 1;
         }
     }
 }
@@ -595,11 +620,59 @@ fn maxTermScore(len: u32, bonus: u32) u32 {
     return len * score_match + (len + 1) * bonus;
 }
 
+/// A bound that no alignment of the term scores above when no bonus exceeds
+/// `bonus`, found from `span` alone. Characters `i` and `j` are no closer than
+/// `first[j]` is to `last[i]`, so when that is further than `j - i`, every
+/// alignment has a gap between them at least that much longer. The bound is
+/// the score of a perfect run less the most that such gaps must cost.
+fn boundTerm(t: *const Term, span: *const Span, bonus: u32) u32 {
+    // Being `gap` further apart costs at least one gap of that length, which
+    // is `gap_start + gap_extend * (gap - 1)`. The sums below take
+    // `gap_extend` as 1.
+    comptime assert(gap_extend == 1);
+    const n: usize = t.len;
+    // `first[j] - j` plus the least cost of the gaps after `j`, at its
+    // largest among the characters from `j` on. Less `last[i] - i`, that is
+    // the length of a gap after `i` plus the cost of the gaps that follow.
+    var far: [max_term_len + 1]u32 = undefined;
+    far[n] = 0;
+    // The characters from this index on cannot be in one run with character
+    // `i`, because their `first[j] - j` exceeds `last[i] - i`. Both grow
+    // with the index, so this only moves left as `i` does.
+    var apart = n;
+    // The least that the gaps after character `i` cost.
+    var least: u32 = 0;
+    var bound: u32 = 0;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const near = span.last[i] - @as(u32, @intCast(i));
+        while (apart > i + 1 and span.first[apart - 1] - @as(u32, @intCast(apart - 1)) > near) {
+            apart -= 1;
+        }
+        if (apart < n) least = @max(least, far[apart] - near + (gap_start - gap_extend));
+        far[i] = @max(far[i + 1], span.first[i] - @as(u32, @intCast(i)) + least);
+        // A gap that costs more than the score so far leaves a score of 0, so
+        // the best alignment may count only the characters from `i` on.
+        const run: u32 = @intCast((n - i) * (score_match + bonus));
+        bound = @max(bound, (run + if (i == 0) bonus else 0) -| least);
+    }
+    return bound;
+}
+
 /// Scores one term against a line whose file name starts at `name_start`.
-/// Assumes the line passed `locateTerm` into `span`.
-fn scoreTerm(t: *const Term, hay: []const u8, span: *Span, name_start: usize, s: *Scratch) Scored {
+/// Assumes the line passed `locateTerm` into `span`. `end_known` says that
+/// `span.end` is set already.
+fn scoreTerm(
+    t: *const Term,
+    hay: []const u8,
+    span: *Span,
+    end_known: bool,
+    name_start: usize,
+    s: *Scratch,
+) Scored {
     if (t.len == 1) return scoreSingle(t, hay, span.first[0], name_start);
-    findEnd(t, hay, span);
+    if (!end_known) findEnd(t, hay, span);
     if (!fitsScoringPass(t, span)) {
         @branchHint(.unlikely);
         var positions: [max_term_len]u32 = undefined;
@@ -653,15 +726,40 @@ pub const Matcher = struct {
         return true;
     }
 
+    /// A bound that the score of a line does not exceed. It is tighter than
+    /// `upperBound`, because it knows where the characters can be, and it
+    /// costs a second reject scan, which is far less than scoring the line.
+    /// `mask` is the line's mask. Assumes that `locate` just returned true
+    /// for the same query and line. `scoreLocated` may still follow.
+    pub noinline fn boundLocated(self: *Matcher, q: *const Query, hay: []const u8, mask: u64) u32 {
+        // Not inlined: in the search loop this code slowed the reject scan,
+        // which runs for far more lines, by a tenth.
+        const path = pathOf(hay);
+        const name_start = nameStart(path);
+        var base: u32 = 0;
+        var in_name: u32 = 0;
+        for (q.slice(), self.spans[0..q.len]) |*t, *span| {
+            locateLast(t, hay, span);
+            const bound = boundTerm(t, span, bestBonus(t, hay, mask));
+            base += bound;
+            // A term counts toward the file name bonus only when its last
+            // character is in the name.
+            if (span.end > name_start) in_name += bound;
+        }
+        const exact = q.len == 1 and mayEqualName(&q.terms[0], path);
+        return base + if (exact) nameBonus(base, true) else nameBonus(in_name, false);
+    }
+
     /// Scores a line. Assumes that `locate` just returned true for the same
-    /// query and line.
-    pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8) u32 {
+    /// query and line. `bounded` says that `boundLocated` ran in between,
+    /// which spares this the part of the work that it did.
+    pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8, bounded: bool) u32 {
         const path = pathOf(hay);
         const name_start = nameStart(path);
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
-            term_scored.* = scoreTerm(t, hay, span, name_start, &self.scratch);
+            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch);
             base += term_scored.score;
         }
         return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
@@ -671,7 +769,7 @@ pub const Matcher = struct {
     /// the line does not match.
     pub fn score(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
         if (!self.locate(q, hay)) return null;
-        return self.scoreLocated(q, hay);
+        return self.scoreLocated(q, hay, false);
     }
 
     /// The scalar scoring pass, with which tests and the benchmark compare
@@ -744,6 +842,14 @@ fn mayEqualName(t: *const Term, hay: []const u8) bool {
     return stem_end >= t.len and couldBeNameAt(t, hay, stem_end - t.len);
 }
 
+/// The highest bonus a character of the term can earn in a line with this
+/// mask. Without whitespace, only a match at the start of the line earns the
+/// highest bonus, and only a term's first character can be there.
+fn bestBonus(t: *const Term, hay: []const u8, mask: u64) u32 {
+    const has_white = mask >> white_bit & 1 != 0;
+    return if (has_white or t.eql(0, hay[0])) bonus_boundary_white else bonus_boundary_delim;
+}
+
 /// A bound that no score of a matching line exceeds, computed from the line's
 /// mask and a few of its bytes. A search that keeps only its best hits uses it
 /// to skip scoring lines that cannot be among them.
@@ -751,17 +857,8 @@ fn mayEqualName(t: *const Term, hay: []const u8) bool {
 /// Asserts that the line is not empty.
 pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
     assert(hay.len > 0);
-    // Without whitespace, only a match at the start of the line earns the
-    // highest bonus, and only a term's first character can be there.
-    const has_white = mask >> white_bit & 1 != 0;
     var base: u32 = 0;
-    for (q.slice()) |*t| {
-        const best_bonus: u32 = if (has_white or t.eql(0, hay[0]))
-            bonus_boundary_white
-        else
-            bonus_boundary_delim;
-        base += maxTermScore(t.len, best_bonus);
-    }
+    for (q.slice()) |*t| base += maxTermScore(t.len, bestBonus(t, hay, mask));
     return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], pathOf(hay)));
 }
 
@@ -1092,6 +1189,8 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         const max_len: usize = if (round % 50 == 0) 2500 else 90;
         const len = rand.intRangeAtMost(usize, 1, max_len);
         for (p.buf[0..len]) |*c| c.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        // Paths have no whitespace, and the bounds allow such lines less.
+        if (round % 3 == 0) std.mem.replaceScalar(u8, p.buf[0..len], ' ', '/');
         p.len = len;
         var text: [20]u8 = undefined;
         const qlen = rand.intRangeAtMost(usize, 1, if (round % 7 == 0) 20 else 5);
@@ -1105,14 +1204,20 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         var span: Span = .{};
         const split = rand.uintLessThan(usize, len + 1);
         const got: ?Scored = if (locateTerm(t, p.line(), &span))
-            scoreTerm(t, p.line(), &span, split, &matcher.scratch)
+            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch)
         else
             null;
         try testing.expectEqual(want, if (got) |scored| scored.score else null);
-        const whole = matcher.score(&q, p.line());
+        // The search bounds a line between locating and scoring it.
+        const located = matcher.locate(&q, p.line());
+        const tight = if (located) matcher.boundLocated(&q, p.line(), lineMask(p.line())) else 0;
+        const whole: ?u32 = if (located) matcher.scoreLocated(&q, p.line(), true) else null;
         try testing.expectEqual(matcher.scoreReference(&q, p.line()), whole);
         const bound = upperBound(&q, p.line(), lineMask(p.line()));
-        if (whole) |total| try testing.expect(total <= bound);
+        if (whole) |total| {
+            try testing.expect(total <= bound);
+            try testing.expect(total <= tight);
+        }
         if (want) |score| {
             hits += 1;
             // The alignment is valid and scores what the pass reported.
