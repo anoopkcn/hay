@@ -173,7 +173,7 @@ hay is built to stay interactive on about a million lines. It searches on all co
 
 The table gives the time of one whole run in filter mode, in which both tools read the input and rank every match.
 
-| Query | Matching lines | hay | fzf 0.75.0 |
+| Query | Matching lines | hay 0.2.1 | fzf 0.75.0 |
 |---|---|---|---|
 | `m` | 928,784 | 21 ms | 668 ms |
 | `main` | 653,567 | 24 ms | 545 ms |
@@ -183,8 +183,6 @@ The table gives the time of one whole run in filter mode, in which both tools re
 | `qzxjkv` | 2 | 6 ms | 40 ms |
 
 These times were measured on 2026-11-23 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
-
-hay was built from this source, which is newer than release 0.2.0. That release takes two to three times as long for these runs.
 
 Both tools read the input from a file here. hay maps a file instead of copying it, which saves about 9 ms of each run, and input from a pipe does not get that.
 
