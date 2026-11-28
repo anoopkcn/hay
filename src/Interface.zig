@@ -67,6 +67,9 @@ input_done: bool = false,
 /// The row of the list the cursor is on, and the first row on screen.
 selected: usize = 0,
 top: usize = 0,
+/// The line the user moved the cursor to, for this query. New lines can rank
+/// above it, so the cursor follows it rather than staying on its row.
+chosen: ?LineIndex = null,
 /// The lines marked with Tab, in the order they were marked. There are few
 /// enough that a list searched from the front does.
 marks: std.ArrayList(LineIndex) = .empty,
@@ -336,6 +339,7 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
 
             const again = ui.search_again;
             ui.searching = false;
+            ui.followChosen();
             ui.selected = @min(ui.selected, ui.listLen() -| 1);
             ui.scrollToSelected();
 
@@ -419,6 +423,7 @@ fn actOnList(ui: *Interface, key: input.Key) !?Outcome {
         if (ui.lineAt(ui.selected)) |line| try ui.toggleMark(line);
     }
     ui.selected = @min(target, ui.listLen() -| 1);
+    ui.chosen = ui.lineAt(ui.selected);
     ui.scrollToSelected();
     // Fetch the next hits a page early, so that moving down rarely waits.
     if (more_exist and ui.selected + page >= ui.hits.items.len) ui.fetchMore();
@@ -436,6 +441,19 @@ fn accept(ui: *Interface) !Outcome {
         }
     }.earlier);
     return .{ .accepted = ui.marks.items };
+}
+
+/// Moves the cursor to the row of the chosen line, if it is still among the
+/// hits on display.
+fn followChosen(ui: *Interface) void {
+    const line = ui.chosen orelse return;
+    if (ui.queryIsEmpty()) return;
+    for (ui.hits.items, 0..) |hit, row| {
+        if (hit.line() == line) {
+            ui.selected = row;
+            return;
+        }
+    }
 }
 
 fn markIndex(ui: *const Interface, line: LineIndex) ?usize {
@@ -463,6 +481,7 @@ fn queryChanged(ui: *Interface) void {
     ui.deferred_len = 0;
     ui.selected = 0;
     ui.top = 0;
+    ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
     ui.startSearch();
 }
