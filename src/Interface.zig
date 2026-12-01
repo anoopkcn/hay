@@ -29,6 +29,8 @@ terminal: Terminal,
 /// The size of the window, and how many of its rows hay draws on.
 size: Terminal.Size,
 height: Terminal.Height,
+/// Rank the lines as shell history, as `match.Query.history` says.
+history: bool,
 rows: u16,
 /// The next frame redraws everything: it is the first one, the window
 /// changed size, or the user asked for it.
@@ -153,6 +155,7 @@ pub fn run(
     store: *Store,
     query: []const u8,
     height: Terminal.Height,
+    history: bool,
 ) !Outcome {
     const terminal: Terminal = try .open(io, height);
     defer Terminal.restore();
@@ -168,6 +171,7 @@ pub fn run(
         .terminal = terminal,
         .size = size,
         .height = height,
+        .history = history,
         .rows = height.resolve(size.rows),
         .out = undefined,
         .events = undefined,
@@ -283,7 +287,8 @@ fn searchLoop(ui: *Interface) !void {
         const limit = s.limit;
         s.mutex.unlock(io);
 
-        const query: match.Query = .parse(text);
+        var query: match.Query = .parse(text);
+        query.history = ui.history;
         if (query.isEmpty()) {
             done = null;
             continue;

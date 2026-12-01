@@ -30,6 +30,9 @@ const usage =
     \\      --height <rows>  Draw on this many rows below the cursor, or on a
     \\                       share of the window such as 40%, the default.
     \\                       100% takes the whole window.
+    \\      --history        Rank the lines as shell history, newest first:
+    \\                       ties go to the earlier line whatever its
+    \\                       length, and paths earn no file name bonus.
     \\  -h, --help           Print this help.
     \\
     \\Enter prints the line under the cursor. Tab marks a line, and Enter then
@@ -49,10 +52,11 @@ const Options = struct {
     query: []const u8 = "",
     filter: ?[]const u8 = null,
     height: Terminal.Height = .default,
+    history: bool = false,
 
     const Command = enum { find, version, help };
 
-    const Flag = enum { query, filter, height, help };
+    const Flag = enum { query, filter, height, history, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
@@ -60,6 +64,7 @@ const Options = struct {
         .{ "-f", .filter },
         .{ "--filter", .filter },
         .{ "--height", .height },
+        .{ "--history", .history },
         .{ "-h", .help },
         .{ "--help", .help },
     });
@@ -79,6 +84,11 @@ const Options = struct {
             const name = arg[0 .. eq orelse arg.len];
             const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
             if (flag == .help) return .{ .command = .help };
+            if (flag == .history) {
+                if (eq != null) fail("--history takes no value", .{});
+                options.history = true;
+                continue;
+            }
             const value = if (eq) |at| arg[at + 1 ..] else value: {
                 i += 1;
                 if (i == args.len) fail("{s} needs a value", .{name});
@@ -89,7 +99,7 @@ const Options = struct {
                 .filter => options.filter = value,
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                .help => unreachable,
+                .history, .help => unreachable,
             }
         }
         return options;
@@ -145,7 +155,7 @@ fn run(init: std.process.Init) !void {
 
     const text = options.filter orelse {
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
-        const finder = Interface.run(gpa, io, &store, options.query, options.height);
+        const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
             else => |e| return e,
@@ -173,7 +183,7 @@ fn run(init: std.process.Init) !void {
     posix.sigaction(.BUS, &action, null);
     try store.readAll(io, .stdin());
 
-    const printed = filter(gpa, io, &store, text, out) catch |err| switch (err) {
+    const printed = filter(gpa, io, &store, text, options.history, out) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
@@ -188,9 +198,18 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
 }
 
 /// Prints the lines that match `text`, best first, or every line in input
-/// order when the query is empty. Returns how many lines it printed.
-fn filter(gpa: Allocator, io: Io, store: *const Store, text: []const u8, out: *Io.Writer) !u64 {
-    const query: match.Query = .parse(text);
+/// order when the query is empty. `history` ranks them as shell history.
+/// Returns how many lines it printed.
+fn filter(
+    gpa: Allocator,
+    io: Io,
+    store: *const Store,
+    text: []const u8,
+    history: bool,
+    out: *Io.Writer,
+) !u64 {
+    var query: match.Query = .parse(text);
+    query.history = history;
     if (query.isEmpty()) {
         for (store.chunkSlice()) |chunk| {
             for (0..chunk.count.raw) |i| {
@@ -237,6 +256,8 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
     const tall: Options = .parse(&.{ "hay", "--height=100%" });
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
+    try std.testing.expect(!Options.parse(&.{"hay"}).history);
+    try std.testing.expect(Options.parse(&.{ "hay", "--history", "-q", "x" }).history);
 }
 
 test {

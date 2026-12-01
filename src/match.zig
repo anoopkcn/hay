@@ -189,6 +189,9 @@ pub const Query = struct {
     len: usize = 0,
     /// The union of the mask bits of every term character.
     mask: u64 = 0,
+    /// Ranks for shell history: no line gets the file name bonus, and a
+    /// search breaks ties by input order alone, whatever the lengths.
+    history: bool = false,
 
     /// Splits `text` on spaces into terms, longest first, so that the term
     /// most likely to reject a line is tried first. Terms beyond `max_terms`
@@ -711,6 +714,12 @@ fn nameStart(path: []const u8) usize {
     return 0;
 }
 
+/// `nameStart`, or 0 for a query that gives no file name bonus, which
+/// spares the scan for "/".
+fn nameStartFor(q: *const Query, path: []const u8) usize {
+    return if (q.history) 0 else nameStart(path);
+}
+
 /// Scores lines against queries. Each thread needs its own.
 pub const Matcher = struct {
     scratch: Scratch = .{},
@@ -735,7 +744,7 @@ pub const Matcher = struct {
         // Not inlined: in the search loop this code slowed the reject scan,
         // which runs for far more lines, by a tenth.
         const path = pathOf(hay);
-        const name_start = nameStart(path);
+        const name_start = nameStartFor(q, path);
         var base: u32 = 0;
         var in_name: u32 = 0;
         for (q.slice(), self.spans[0..q.len]) |*t, *span| {
@@ -746,6 +755,7 @@ pub const Matcher = struct {
             // character is in the name.
             if (span.end > name_start) in_name += bound;
         }
+        if (q.history) return base;
         const exact = q.len == 1 and mayEqualName(&q.terms[0], path);
         return base + if (exact) nameBonus(base, true) else nameBonus(in_name, false);
     }
@@ -755,13 +765,14 @@ pub const Matcher = struct {
     /// which spares this the part of the work that it did.
     pub fn scoreLocated(self: *Matcher, q: *const Query, hay: []const u8, bounded: bool) u32 {
         const path = pathOf(hay);
-        const name_start = nameStart(path);
+        const name_start = nameStartFor(q, path);
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
             term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch);
             base += term_scored.score;
         }
+        if (q.history) return base;
         return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
@@ -776,7 +787,7 @@ pub const Matcher = struct {
     /// `score`.
     pub fn scoreReference(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
         const path = pathOf(hay);
-        const name_start = nameStart(path);
+        const name_start = nameStartFor(q, path);
         var found: [max_term_len]u32 = undefined;
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
@@ -786,6 +797,7 @@ pub const Matcher = struct {
             term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
             base += points;
         }
+        if (q.history) return base;
         return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
@@ -859,6 +871,7 @@ pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
     assert(hay.len > 0);
     var base: u32 = 0;
     for (q.slice()) |*t| base += maxTermScore(t.len, bestBonus(t, hay, mask));
+    if (q.history) return base;
     return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], pathOf(hay)));
 }
 
@@ -1135,6 +1148,25 @@ test "the bonus grows with the share of the query in the file name" {
     // that holds the whole query.
     const whole = testScore("build zig", "init/build.zig").?;
     try testing.expect(whole > testScore("build zig", "build-web/fuzz.zig").?);
+}
+
+test "history ranking gives no file name bonus" {
+    // A command that holds a path does not outrank the same command
+    // without one.
+    try testing.expect(testScore("hay ver", "./zig-out/bin/hay version").? >
+        testScore("hay ver", "hay version").?);
+    var q = Query.parse("hay ver");
+    q.history = true;
+    var m: Matcher = .{};
+    const path = Padded.of(" 3102  ./zig-out/bin/hay version");
+    const bare = Padded.of(" 3110  hay version");
+    const path_score = m.score(&q, path.line()).?;
+    const bare_score = m.score(&q, bare.line()).?;
+    try testing.expect(bare_score >= path_score);
+    try testing.expectEqual(path_score, m.scoreReference(&q, path.line()).?);
+    try testing.expect(upperBound(&q, path.line(), ~@as(u64, 0)) >= path_score);
+    try testing.expect(m.locate(&q, path.line()));
+    try testing.expect(m.boundLocated(&q, path.line(), ~@as(u64, 0)) >= path_score);
 }
 
 test "the best alignment is found, not the first" {

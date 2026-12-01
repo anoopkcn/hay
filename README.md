@@ -61,7 +61,7 @@ hay draws on the rows below the cursor, so earlier output stays in view, and it 
 - A term ignores case unless it contains an uppercase letter. Case folding covers ASCII letters only.
 - An empty query shows every line in input order.
 
-Matches are listed best first. A match scores higher when its characters start a word or follow each other, and when it falls in the file name of a path, which is the text after the last `/`. Between equal scores, the shorter line comes first, and then the line that came earlier in the input.
+Matches are listed best first. A match scores higher when its characters start a word or follow each other, and when it falls in the file name of a path, which is the text after the last `/`. Between equal scores, the shorter line comes first, and then the line that came earlier in the input. With `--history`, a line gets no bonus for its file name, and between equal scores the line that came earlier in the input comes first, whatever the lengths.
 
 ### Keys
 
@@ -93,6 +93,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-q`, `--query <text>` | Start with this query. |
 | `-f`, `--filter <text>` | Print the lines that match, best first, without opening the interface. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
+| `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
 | `-h`, `--help` | Print the help. |
 
 A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`. `hay version` prints the version.
@@ -114,7 +115,7 @@ fd | hay --filter 'zig std mem' | head
 
 ### Search the shell history with Ctrl-R
 
-hay has no shell integration of its own, but a short function in your shell's startup file binds it to Ctrl-R. With either function below, the list shows the newest command first and each command once. What you typed before pressing Ctrl-R becomes the query. Enter puts the selected command on the command line without running it, and Esc leaves the command line as it was.
+hay has no shell integration of its own, but a short function in your shell's startup file binds it to Ctrl-R. With either function below, the list shows the newest command first and each command once. What you typed before pressing Ctrl-R becomes the query. The functions pass `--history`, so that the newer of two equally good matches comes first, and a command does not rank higher for containing a path. Enter puts the selected command on the command line without running it, and Esc leaves the command line as it was.
 
 For zsh, add this to `~/.zshrc`:
 
@@ -123,7 +124,7 @@ hay-history-widget() {
   local selected num ret
   selected=$(fc -rl 1 |
     awk '{ cmd = $0; sub(/^ *[0-9]+[*]? +/, "", cmd); if (!seen[cmd]++) print }' |
-    hay --query "$LBUFFER")
+    hay --history --query "$LBUFFER")
   ret=$?
   if [[ -n $selected ]]; then
     num=${selected[(w)1]}
@@ -146,7 +147,7 @@ __hay_history() {
     selected=$(HISTTIMEFORMAT='' history |
         awk '{ sub(/^ *[0-9]+[* ] /, ""); line[NR] = $0 }
              END { for (i = NR; i > 0; i--) if (!seen[line[i]]++) print line[i] }' |
-        hay --query "$READLINE_LINE") || return
+        hay --history --query "$READLINE_LINE") || return
     READLINE_LINE=$selected
     READLINE_POINT=${#READLINE_LINE}
 }

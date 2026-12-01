@@ -38,7 +38,8 @@ const Words = [Chunk.max_lines / 64]u64;
 
 /// A matching line with what ranking needs. Read as an integer, a larger hit
 /// is a better one: the score decides, then the shorter line, then the
-/// earlier one.
+/// earlier one. A history query gives every line the same length, so the
+/// earlier line wins a tie.
 pub const Hit = packed struct(u64) {
     /// The complement of the line's index, so that earlier lines rank higher.
     line_inverted: u32,
@@ -304,6 +305,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             const pos = first + bit;
             const line = chunk.line(pos);
             if (!w.matcher.locate(job.query, line)) continue;
+            const len = if (job.query.history) 0 else line.len;
             found |= @as(u64, 1) << bit;
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
             var bounded = false;
@@ -311,7 +313,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                 // Without its mask, a line is taken to have every character.
                 const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
                 const bound = match.upperBound(job.query, line, mask);
-                if (Hit.init(bound, line.len, index).rank() < floor) continue;
+                if (Hit.init(bound, len, index).rank() < floor) continue;
                 // That bound is the same for most lines, so it rules a line
                 // out only when the floor is a perfect score. This one knows
                 // where the characters can be.
@@ -320,7 +322,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                 } else {
                     bounded = true;
                     const tighter = w.matcher.boundLocated(job.query, line, mask);
-                    const ruled_out = Hit.init(tighter, line.len, index).rank() < floor;
+                    const ruled_out = Hit.init(tighter, len, index).rank() < floor;
                     w.bound.tried += 1;
                     w.bound.ruled_out += @intFromBool(ruled_out);
                     if (w.bound.tried == Worker.bound_window) {
@@ -332,7 +334,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                 }
             }
             const score = w.matcher.scoreLocated(job.query, line, bounded);
-            const hit: Hit = .init(score, line.len, index);
+            const hit: Hit = .init(score, len, index);
             if (hit.rank() < floor) continue;
             w.batch[w.batch_len] = hit;
             w.batch_len += 1;
@@ -547,6 +549,23 @@ test "ties go to the shorter line, then the earlier one" {
     try testing.expectEqual(1, hits[0].line().pos);
     try testing.expectEqual(2, hits[1].line().pos);
     try testing.expectEqual(0, hits[2].line().pos);
+}
+
+test "history ties go to the earlier line, whatever its length" {
+    var bed: TestBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    try bed.store.append("ab cd ef\nab cd\nab cx\n");
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    var query: match.Query = .parse("ab");
+    query.history = true;
+    // Every hit kept, which takes the counting sort, and the best few.
+    for ([_]usize{ std.math.maxInt(usize), 10, 2 }) |limit| {
+        const hits = (try bed.searcher.search(&query, null, &set, limit, false, &bed.canceled)).?;
+        try testing.expectEqual(@min(limit, 3), hits.len);
+        for (hits, 0..) |hit, i| try testing.expectEqual(i, hit.line().pos);
+    }
 }
 
 test "a canceled search returns null" {
