@@ -82,6 +82,7 @@ Matches are listed best first. A match scores higher when its characters start a
 | Delete, Ctrl-D | Delete the character under the cursor. |
 | Ctrl-U | Delete from the start of the query to the cursor. |
 | Ctrl-W | Delete the word before the cursor. |
+| Ctrl-L | Draw the interface again, for when other output has written over it. |
 
 Marks survive changes to the query, and marked lines are printed in input order.
 

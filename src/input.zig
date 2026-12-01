@@ -25,6 +25,8 @@ pub const Key = union(enum) {
     kill_line,
     /// Ctrl-W: delete the word before the cursor.
     kill_word,
+    /// Ctrl-L: draw the whole interface again.
+    redraw,
     tab,
     back_tab,
 
@@ -67,6 +69,7 @@ pub fn parse(bytes: []const u8) Parsed {
         'D' - 0x40 => .delete,
         'E' - 0x40 => .end,
         'F' - 0x40 => .right,
+        'L' - 0x40 => .redraw,
         'N' - 0x40 => .down,
         'P' - 0x40 => .up,
         'U' - 0x40 => .kill_line,
@@ -151,6 +154,7 @@ test "plain keys" {
     try expectKey(.backspace, 1, "\x7f");
     try expectKey(.up, 1, "\x10rest");
     try expectKey(.kill_word, 1, "\x17");
+    try expectKey(.redraw, 1, "\x0c");
     try testing.expectEqual(Parsed{ .ignored = 1 }, parse("\x00"));
 }
 

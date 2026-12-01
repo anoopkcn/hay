@@ -30,8 +30,8 @@ terminal: Terminal,
 size: Terminal.Size,
 height: Terminal.Height,
 rows: u16,
-/// The next frame redraws everything: it is the first one, or the window
-/// changed size.
+/// The next frame redraws everything: it is the first one, the window
+/// changed size, or the user asked for it.
 redraw_all: bool = true,
 /// A hash of what each row of the list shows, or null for a row that the
 /// next frame must draw. A row that would show the same is not drawn again.
@@ -386,6 +386,9 @@ fn handleKey(ui: *Interface, key: input.Key) !?Outcome {
         .right => ui.prompt.right(),
         .home => ui.prompt.home(),
         .end => ui.prompt.end(),
+        // Repairs rows that something else wrote over, which the frames
+        // after do not, since they skip the rows that did not change.
+        .redraw => ui.redraw_all = true,
         .up, .down, .page_up, .page_down, .tab, .back_tab, .enter => {
             if (!ui.searching) return ui.actOnList(key);
             ui.deferKey(key);
