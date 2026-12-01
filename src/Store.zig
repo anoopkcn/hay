@@ -159,6 +159,22 @@ pub fn nth(s: *const Store, n: u64) ?LineIndex {
     return null;
 }
 
+/// The line after `index` in the input, or null when no line follows it yet.
+pub fn after(s: *const Store, index: LineIndex) ?LineIndex {
+    const chunks = s.chunkSlice();
+    var chunk: usize = index.chunk;
+    var pos: u32 = @as(u32, index.pos) + 1;
+    while (chunk < chunks.len) : ({
+        chunk += 1;
+        pos = 0;
+    }) {
+        if (pos < chunks[chunk].count.load(.acquire)) {
+            return .{ .chunk = @intCast(chunk), .pos = @intCast(pos) };
+        }
+    }
+    return null;
+}
+
 /// Reads `file` to its end.
 pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
     try s.mapFile(io, file);
@@ -484,6 +500,9 @@ test "a chunk fills with lines and the next one continues in the slab" {
     try testing.expectEqual(lineAt(0, 7), s.nth(7).?);
     try testing.expectEqual(lineAt(2, 9), s.nth(8201).?);
     try testing.expectEqual(null, s.nth(n));
+    try testing.expectEqual(lineAt(0, 8), s.after(lineAt(0, 7)).?);
+    try testing.expectEqual(lineAt(1, 0), s.after(lineAt(0, 4095)).?);
+    try testing.expectEqual(null, s.after(s.nth(n - 1).?));
 }
 
 test "lines continue across slabs and a long line gets a slab of its own" {

@@ -33,6 +33,9 @@ rows: u16,
 /// The next frame redraws everything: it is the first one, or the window
 /// changed size.
 redraw_all: bool = true,
+/// A hash of what each row of the list shows, or null for a row that the
+/// next frame must draw. A row that would show the same is not drawn again.
+drawn: std.ArrayList(?u64) = .empty,
 out: Io.File.Writer,
 out_buffer: [32 * 1024]u8 = undefined,
 event_buffer: [64]Event = undefined,
@@ -544,6 +547,8 @@ fn draw(ui: *Interface) !void {
     if (ui.redraw_all) {
         try ui.terminal.reserve(w, ui.rows);
         try w.writeAll(style.clear_below);
+        try ui.drawn.resize(ui.gpa, ui.listRows());
+        @memset(ui.drawn.items, null);
         ui.redraw_all = false;
     }
 
@@ -577,29 +582,68 @@ fn draw(ui: *Interface) !void {
 
     const query: match.Query = .parse(ui.prompt.text());
     var positions: [match.max_terms * match.max_term_len]u32 = undefined;
+    // Finding a line by its place in the input walks the chunks, so only the
+    // first one is found that way.
+    var next_in_input = if (empty) ui.store.nth(ui.top) else null;
+    // How far the cursor is below the prompt's row.
+    var down: usize = 0;
     for (0..list_rows) |row| {
-        try w.writeAll("\r\n" ++ style.clear_to_end);
         const item = ui.top + row;
-        if (ui.lineAt(item)) |index| {
+        const found_line = if (empty) next_in_input else ui.lineAt(item);
+        var shown: Row = .{};
+        if (found_line) |index| {
+            if (empty) next_in_input = ui.store.after(index);
             const line = ui.store.line(index);
             const found = if (empty) 0 else ui.matcher.positions(&query, line, &positions);
             std.mem.sortUnstable(u32, positions[0..found], {}, std.sort.asc(u32));
-            // Two columns before the line: a pointer on the current line,
-            // and a mark on the marked ones.
-            const is_selected = item == ui.selected;
-            const is_marked = ui.markIndex(index) != null;
-            try w.writeAll(if (is_selected) style.bold ++ style.prompt ++ ">" else " ");
-            try w.writeAll(if (is_marked) style.marked ++ "+" else " ");
-            try w.writeAll(style.unmatched);
-            _ = try writeClipped(w, line, positions[0..found], 0, cols -| 2);
-            try w.writeAll(style.reset);
+            shown = .{
+                .line = line,
+                .positions = positions[0..found],
+                .selected = item == ui.selected,
+                .marked = ui.markIndex(index) != null,
+            };
         }
+        var hashing: Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &.{});
+        shown.write(&hashing.writer, cols) catch unreachable;
+        const hash = hashing.hasher.final();
+        if (ui.drawn.items[row] == hash) continue;
+        ui.drawn.items[row] = hash;
+        // Unchanged rows are skipped with one move down. The rows exist, so
+        // neither move needs to scroll.
+        if (row == down) {
+            try w.writeAll("\r\n");
+        } else {
+            try w.print("\r\x1b[{d}B", .{row + 1 - down});
+        }
+        try w.writeAll(style.clear_to_end);
+        down = row + 1;
+        try shown.write(w, cols);
     }
 
-    if (list_rows > 0) try w.print("\x1b[{d}A", .{list_rows});
+    if (down > 0) try w.print("\x1b[{d}A", .{down});
     try w.print("\x1b[{d}G" ++ style.end_frame, .{prompt_lead.len + 1 + cursor_col - skipped});
     try w.flush();
 }
+
+/// What one row of the list shows. A row past the end of the list is empty.
+const Row = struct {
+    line: ?[]const u8 = null,
+    /// The bytes of the line to show as matched, sorted.
+    positions: []const u32 = &.{},
+    selected: bool = false,
+    marked: bool = false,
+
+    fn write(row: *const Row, w: *Io.Writer, cols: usize) Io.Writer.Error!void {
+        const line = row.line orelse return;
+        // Two columns before the line: a pointer on the current line, and a
+        // mark on the marked ones.
+        try w.writeAll(if (row.selected) style.bold ++ style.prompt ++ ">" else " ");
+        try w.writeAll(if (row.marked) style.marked ++ "+" else " ");
+        try w.writeAll(style.unmatched);
+        _ = try writeClipped(w, line, row.positions, 0, cols -| 2);
+        try w.writeAll(style.reset);
+    }
+};
 
 /// How many columns `text` takes on screen.
 fn columns(text: []const u8) usize {
