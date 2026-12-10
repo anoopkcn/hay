@@ -178,6 +178,16 @@ pub fn after(s: *const Store, index: LineIndex) ?LineIndex {
 /// Reads `file` to its end.
 pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
     try s.mapFile(io, file);
+    if (s.slabs.items.len > 0) {
+        // A mapped file is usually already at EOF; probe before `writable`
+        // allocates a new slab.
+        var extra: [4096]u8 = undefined;
+        const n = file.readStreaming(io, &.{&extra}) catch |err| switch (err) {
+            error.EndOfStream => return s.finish(),
+            else => |e| return e,
+        };
+        try s.append(extra[0..n]);
+    }
     while (true) {
         const buffer = try s.writable();
         const n = file.readStreaming(io, &.{buffer}) catch |err| switch (err) {
@@ -571,8 +581,10 @@ test "a mapped file gives the same lines as input that is read" {
         defer file.close(testing.io);
         try mapped.readAll(testing.io, file);
 
-        // Each piece starts a chunk, so a mapped file has more of them.
+        // Each piece starts a chunk, so a mapped file has more of them, and
+        // reading to EOF does not allocate an extra slab.
         try testing.expect(mapped.chunkSlice().len > read.chunkSlice().len);
+        try testing.expectEqual(1, mapped.slabs.items.len);
         try testing.expectEqual(read.lineCount(), mapped.lineCount());
         for (0..read.lineCount()) |n| {
             try testing.expectEqualStrings(read.line(read.nth(n).?), mapped.line(mapped.nth(n).?));

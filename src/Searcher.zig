@@ -28,6 +28,9 @@ result: std.ArrayList(Hit) = .empty,
 /// for each value of its brevity. Allocated by the first search that keeps
 /// every hit.
 counts: []u32 = &.{},
+/// Cumulative line count before each chunk for the search in progress, used
+/// to size and partition `best` in ordered searches.
+chunk_starts: std.ArrayList(usize) = .empty,
 /// Whether a search rejects lines by their masks before it scans them.
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
@@ -128,6 +131,10 @@ const Job = struct {
     out: *MatchSet,
     limit: usize,
     same_query: bool,
+    /// For an ordered search, `chunk_starts[c]` is where chunk `c`'s hits
+    /// start in `best`, and `chunk_starts[c + 1] - chunk_starts[c]` is how
+    /// many lines of chunk `c` this search inspects.
+    chunk_starts: []const usize,
     /// Every hit is kept, so each chunk's hits go to a place of their own in
     /// `best`, where they lie in input order.
     ordered: bool,
@@ -157,6 +164,7 @@ pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocat
 pub fn deinit(s: *Searcher) void {
     s.gpa.free(s.workers);
     s.gpa.free(s.counts);
+    s.chunk_starts.deinit(s.gpa);
     s.best.deinit(s.gpa);
     s.result.deinit(s.gpa);
     s.* = undefined;
@@ -197,12 +205,27 @@ pub fn search(
     out.chunk_count = @intCast(chunks.len);
     out.count = 0;
 
+    // Snapshot each chunk's line count once so that ordered searches place
+    // every chunk's hits tightly in `best` without over-allocating for
+    // partially filled chunks.
+    try s.chunk_starts.resize(s.gpa, chunks.len + 1);
+    var total_lines: usize = 0;
+    for (chunks, 0..) |chunk, i| {
+        s.chunk_starts.items[i] = total_lines;
+        total_lines += chunk.count.load(.acquire);
+    }
+    s.chunk_starts.items[chunks.len] = total_lines;
+    if (total_lines == 0) {
+        if (canceled.load(.monotonic)) return null;
+        s.result.clearRetainingCapacity();
+        return s.result.items;
+    }
+
     // Room for every hit that can be kept, so that no worker allocates.
-    const line_capacity = chunks.len * Chunk.max_lines;
-    const ordered = limit >= line_capacity and !same_query;
+    const ordered = limit >= total_lines and !same_query;
     if (ordered and s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     s.best.clearRetainingCapacity();
-    try s.best.ensureTotalCapacity(s.gpa, @min(limit, line_capacity));
+    try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
     var job: Job = .{
         .chunks = chunks,
         .query = query,
@@ -210,6 +233,7 @@ pub fn search(
         .out = out,
         .limit = limit,
         .same_query = same_query,
+        .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
         .use_masks = s.use_masks,
         .io = s.io,
@@ -265,7 +289,7 @@ fn firstBits(n: usize) u64 {
 
 fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     const chunk = job.chunks[c];
-    const count = chunk.count.load(.acquire);
+    const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
     if (job.use_masks) chunk.ensureMasks(count);
     const wanted: @Vector(64, u64) = @splat(job.query.mask);
 
@@ -344,7 +368,9 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         // Hits that can raise the floor go in at once, since a higher floor
         // spares every worker the scoring of more lines: enough hits to
         // fill the heap, or any hit once it is full.
-        if (w.batch_len != 0 and (floor != 0 or w.batch_len >= job.limit)) flush(job, w);
+        if (!job.ordered and w.batch_len != 0 and (floor != 0 or w.batch_len >= job.limit)) {
+            flush(job, w);
+        }
     }
     job.out.covered[c] = count;
     w.count += matched;
@@ -352,7 +378,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         // No hit was left out or moved on early, so the batch holds the
         // chunk's hits in input order.
         assert(w.batch_len == matched);
-        const place = job.best.items.ptr[c * Chunk.max_lines ..];
+        const place = job.best.items.ptr[job.chunk_starts[c] ..];
         @memcpy(place[0..w.batch_len], w.batch[0..w.batch_len]);
         w.batch_len = 0;
     } else {
@@ -405,7 +431,7 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet) Allocator.Error!void {
     @memset(s.counts, 0);
 
     for (0..set.chunk_count) |c| {
-        const place = s.best.items.ptr[c * Chunk.max_lines ..];
+        const place = s.best.items.ptr[s.chunk_starts.items[c] ..];
         for (place[0..matchedIn(set, c)]) |hit| {
             scores[hit.score] += 1;
             brevities[hit.brevity] += 1;
@@ -414,7 +440,7 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet) Allocator.Error!void {
     startsFromCounts(scores);
     startsFromCounts(brevities);
     for (0..set.chunk_count) |c| {
-        const place = s.best.items.ptr[c * Chunk.max_lines ..];
+        const place = s.best.items.ptr[s.chunk_starts.items[c] ..];
         for (place[0..matchedIn(set, c)]) |hit| {
             by_brevity[brevities[hit.brevity]] = hit;
             brevities[hit.brevity] += 1;
@@ -687,4 +713,19 @@ test "narrowing and the top hits agree with a full search" {
         try testing.expectEqualSlices(Hit, saved.items, all[0..saved.items.len]);
     }
     try testing.expect(prev.count > 0);
+}
+
+test "an ordered search with a full chunk and exact limit preserves input order" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    for (0..Chunk.max_lines) |_| try bed.store.append("aa\n");
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+
+    const hits = try bed.run("a", null, &set, Chunk.max_lines);
+    try testing.expectEqual(Chunk.max_lines, hits.len);
+    for (hits, 0..) |hit, i| {
+        try testing.expectEqual(@as(Chunk.Pos, @intCast(i)), hit.line().pos);
+    }
 }

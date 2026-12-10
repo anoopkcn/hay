@@ -164,6 +164,7 @@ pub const Term = struct {
         var t: Term = .{};
         const kept = text[0..@min(text.len, max_term_len)];
         for (kept) |c| {
+            assert(c != 0);
             if (std.ascii.isUpper(c)) t.case_sensitive = true;
         }
         for (kept, t.chars[0..kept.len], t.fold[0..kept.len]) |c, *char, *fold| {
@@ -1295,7 +1296,7 @@ test "a line mask never rejects a matching line" {
         var text: [8]u8 = undefined;
         var n: usize = 0;
         for (p.buf[0..len]) |c| {
-            if (n < text.len and c != ' ' and rand.boolean()) {
+            if (n < text.len and c != ' ' and c != 0 and rand.boolean()) {
                 text[n] = c;
                 n += 1;
             }
