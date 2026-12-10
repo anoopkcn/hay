@@ -29,9 +29,11 @@ jobs:
         run: zig build test
 
       - name: Build the release archives
-        run: zig build release
+        run: |
+          zig build release
+          (cd zig-out/releases && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" zig-out/releases/*.tar.gz --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" zig-out/releases/*.tar.gz zig-out/releases/SHA256SUMS --generate-notes

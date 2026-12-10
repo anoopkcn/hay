@@ -31,7 +31,10 @@ main() {
     archive="hay-$arch-$os.tar.gz"
     url="https://github.com/anoopkcn/hay/releases/latest/download/$archive"
 
-    tmp=$(mktemp -d)
+    mkdir -p "$dir" || fail "cannot create $dir"
+    # Stage in the destination directory so mv is a same-filesystem rename,
+    # replacing the binary in one step even when /tmp is a separate filesystem.
+    tmp=$(mktemp -d "$dir/.hay.XXXXXX") || fail "cannot create a temporary directory in $dir"
     trap 'rm -rf "$tmp"' EXIT
     # A signal exits, and the EXIT trap then removes the directory.
     trap 'exit 130' INT
@@ -40,9 +43,7 @@ main() {
     echo "Downloading $url"
     curl -fsSL -o "$tmp/$archive" "$url" || fail "cannot download $url"
     tar -xzf "$tmp/$archive" -C "$tmp" || fail "cannot unpack $archive"
-    mkdir -p "$dir" || fail "cannot create $dir"
-    # mv replaces the file in one step, so a running hay keeps its old binary.
-    mv "$tmp/hay" "$dir/hay" || fail "cannot write $dir/hay"
+    mv -f "$tmp/hay" "$dir/hay" || fail "cannot write $dir/hay"
     version=$("$dir/hay" version) || fail "$dir/hay does not run on this system"
     echo "Installed $version as $dir/hay"
 
