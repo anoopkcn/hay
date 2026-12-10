@@ -47,6 +47,9 @@ events: Io.Queue(Event),
 /// Shared: set while a `lines_arrived` event is queued, so that the reader
 /// queues one at a time.
 lines_announced: std.atomic.Value(bool) = .init(false),
+/// Shared: set when the interface is leaving, so `readKeys` stops reading
+/// `/dev/tty` before the terminal returns to cooked mode.
+closing: std.atomic.Value(bool) = .init(false),
 search: Search = .{},
 
 prompt: Prompt,
@@ -185,6 +188,7 @@ pub fn run(
     _ = try io.concurrent(readLines, .{ui});
     _ = try io.concurrent(readKeys, .{ui});
     _ = try io.concurrent(runSearches, .{ui});
+    defer ui.closing.store(true, .release);
 
     ui.queryChanged();
     try ui.draw();
@@ -239,6 +243,7 @@ fn readKeys(ui: *Interface) void {
 
         // With part of a sequence in hand, the rest must follow at once.
         const ready = ui.terminal.wait(if (len > 0) escape_timeout_ms else null);
+        if (ui.closing.load(.acquire)) return;
         if (ready.wake) {
             var signals: [16]u8 = undefined;
             const n = posix.read(ui.terminal.wake, &signals) catch 0;
@@ -351,26 +356,13 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
             ui.selected = @min(ui.selected, ui.listLen() -| 1);
             ui.scrollToSelected();
 
-            // The keys that waited for this search now act, in order. One
-            // that asks for more hits starts a search, and defers itself
-            // when it cannot act without them. The keys after it wait
-            // behind it.
-            const waiting = ui.deferred;
-            const waiting_len = ui.deferred_len;
-            ui.deferred_len = 0;
-            for (waiting[0..waiting_len], 0..) |key, i| {
-                if (ui.searching) {
-                    for (waiting[i..waiting_len]) |later| ui.deferKey(later);
-                    break;
-                }
-                if (try ui.actOnList(key)) |outcome| return outcome;
-            }
+            if (try ui.replayDeferred()) |outcome| return outcome;
             if (again and !ui.searching) ui.startSearch();
         },
         .lines_arrived, .input_done => {
             if (event == .input_done) ui.input_done = true;
             ui.lines_announced.store(false, .release);
-            if (ui.queryIsEmpty()) return null;
+            if (ui.queryIsEmpty()) return ui.replayDeferred();
             if (ui.searching) ui.search_again = true else ui.startSearch();
         },
     }
@@ -395,7 +387,9 @@ fn handleKey(ui: *Interface, key: input.Key) !?Outcome {
         // after do not, since they skip the rows that did not change.
         .redraw => ui.redraw_all = true,
         .up, .down, .page_up, .page_down, .tab, .back_tab, .enter => {
-            if (!ui.searching) return ui.actOnList(key);
+            if (!ui.searching and (ui.input_done or ui.store.lineCount() > 0)) {
+                return ui.actOnList(key);
+            }
             ui.deferKey(key);
         },
         .escape, .cancel => return .canceled,
@@ -403,8 +397,30 @@ fn handleKey(ui: *Interface, key: input.Key) !?Outcome {
     return null;
 }
 
+/// Applies keys that waited for a search or for the first input, in order.
+/// A key that asks for more hits starts a search and defers itself; any keys
+/// after it wait behind it.
+fn replayDeferred(ui: *Interface) !?Outcome {
+    if (!ui.input_done and ui.store.lineCount() == 0) return null;
+    const waiting = ui.deferred;
+    const waiting_len = ui.deferred_len;
+    ui.deferred_len = 0;
+    for (waiting[0..waiting_len], 0..) |key, i| {
+        if (ui.searching) {
+            for (waiting[i..waiting_len]) |later| ui.deferKey(later);
+            break;
+        }
+        if (try ui.actOnList(key)) |outcome| return outcome;
+    }
+    return null;
+}
+
 fn deferKey(ui: *Interface, key: input.Key) void {
-    if (ui.deferred_len == ui.deferred.len) return;
+    if (ui.deferred_len == ui.deferred.len) {
+        // Never drop Enter when the queue is full.
+        if (key == .enter) ui.deferred[ui.deferred.len - 1] = .enter;
+        return;
+    }
     ui.deferred[ui.deferred_len] = key;
     ui.deferred_len += 1;
 }
@@ -551,7 +567,7 @@ fn draw(ui: *Interface) !void {
     // While a search is pending, the list is about to be replaced, and no
     // key can change it, so only the prompt's row is drawn. Drawing the list
     // would show the hits of the old query for a moment, or none at all.
-    const list_rows = if (ui.searching and !ui.redraw_all) 0 else ui.listRows();
+    const list_rows = if (ui.searching) 0 else ui.listRows();
     if (ui.redraw_all) {
         try ui.terminal.reserve(w, ui.rows);
         try w.writeAll(style.clear_below);
@@ -719,7 +735,9 @@ fn writeClipped(
 
         while (next_position < positions.len and positions[next_position] < i) next_position += 1;
         const is_match = next_position < positions.len and positions[next_position] < end;
-        if (col >= skip) {
+        // Skip zero-width marks at the left edge so they do not attach to
+        // whatever precedes this slice.
+        if (col >= skip and (glyph.cols > 0 or col > skip)) {
             if (is_match != matched) {
                 try w.writeAll(if (is_match) style.matched else style.unmatched);
                 matched = is_match;
@@ -788,9 +806,12 @@ test "wide and combining characters take their columns" {
     try expectClipped("a\u{65e5}", "a\u{65e5}\u{672c}", &.{}, 0, 3);
     try expectClipped("a\u{65e5}", "a\u{65e5}\u{672c}", &.{}, 0, 4);
     try expectClipped("a\u{65e5}\u{672c}", "a\u{65e5}\u{672c}", &.{}, 0, 5);
-    // A combining accent takes none, and stays with its letter.
+    // A combining accent takes none, and stays with its letter, but is dropped
+    // if its base character was clipped on the left or when max_cols is 0.
     try testing.expectEqual(2, columns("e\u{301}x"));
     try expectClipped("e\u{301}", "e\u{301}x", &.{}, 0, 1);
+    try expectClipped("x", "e\u{301}x", &.{}, 1, 5);
+    try expectClipped("", "\u{301}a", &.{}, 0, 0);
     // A cut through a wide character leaves a blank.
     try expectClipped(" b", "\u{65e5}b", &.{}, 1, 5);
     try testing.expectEqual(2, columns("\u{1f600}"));

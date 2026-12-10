@@ -65,7 +65,7 @@ var global: struct {
     tty: posix.fd_t = -1,
     wake: posix.fd_t = -1,
     original: posix.termios = undefined,
-    raw: bool = false,
+    raw: std.atomic.Value(bool) = .init(false),
     /// What `restore` writes to give the screen back.
     leave: []const u8 = "",
 } = .{};
@@ -81,9 +81,8 @@ const leave_screen = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1049l";
 const leave_rows = "\x1b[?2026l\x1b[0m\r\x1b[J\x1b[?25h\x1b[?7h";
 
 /// Puts the terminal in raw mode and takes the alternate screen when
-/// `height` asks for the whole window, or else reserves rows below the
-/// cursor. Returns `error.NoTerminal` when the process has no controlling
-/// terminal.
+/// `height` asks for the whole window. Returns `error.NoTerminal` when the
+/// process has no controlling terminal.
 pub fn open(io: Io, height: Height) !Terminal {
     const tty = Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write }) catch
         return error.NoTerminal;
@@ -91,6 +90,11 @@ pub fn open(io: Io, height: Height) !Terminal {
     const original = posix.tcgetattr(tty.handle) catch return error.NoTerminal;
     var pipe: [2]posix.fd_t = undefined;
     if (posix.errno(posix.system.pipe(&pipe)) != .SUCCESS) return error.SystemResources;
+    if (builtin.os.tag.isDarwin() and (tty.handle >= 1024 or pipe[0] >= 1024)) {
+        return error.SystemResources;
+    }
+    const nonblock: usize = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+    _ = posix.system.fcntl(pipe[1], posix.F.SETFL, nonblock);
     global = .{ .tty = tty.handle, .wake = pipe[1], .original = original };
 
     var raw = original;
@@ -109,7 +113,7 @@ pub fn open(io: Io, height: Height) !Terminal {
     raw.cc[@backingInt(posix.V.TIME)] = 0;
     // Not flushing keeps what was typed before hay was ready for it.
     try posix.tcsetattr(tty.handle, .NOW, raw);
-    global.raw = true;
+    global.raw.store(true, .release);
     errdefer restore();
 
     const action: posix.Sigaction = .{
@@ -124,15 +128,7 @@ pub fn open(io: Io, height: Height) !Terminal {
     const rows = height.resolve(window.rows);
     t.full_screen = rows == window.rows;
     global.leave = if (t.full_screen) leave_screen else leave_rows;
-    if (t.full_screen) {
-        try tty.writeStreamingAll(io, enter_screen ++ no_wrap);
-    } else {
-        var buffer: [64]u8 = undefined;
-        var writer = tty.writerStreaming(io, &buffer);
-        try writer.interface.writeAll(no_wrap);
-        try t.reserve(&writer.interface, rows);
-        try writer.interface.flush();
-    }
+    try tty.writeStreamingAll(io, if (t.full_screen) enter_screen ++ no_wrap else no_wrap);
     return t;
 }
 
@@ -148,8 +144,9 @@ pub fn reserve(t: Terminal, w: *Io.Writer, rows: u16) Io.Writer.Error!void {
 /// Puts the terminal back as `open` found it. It does nothing when the
 /// terminal is not open, and it is safe in a signal handler and in a panic.
 pub fn restore() void {
-    if (!global.raw) return;
-    global.raw = false;
+    if (!global.raw.swap(false, .acq_rel)) return;
+    const byte: u8 = 'q';
+    _ = posix.system.write(global.wake, @ptrCast(&byte), 1);
     _ = posix.system.write(global.tty, global.leave.ptr, global.leave.len);
     posix.tcsetattr(global.tty, .FLUSH, global.original) catch {};
 }

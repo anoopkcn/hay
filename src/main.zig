@@ -2,6 +2,7 @@
 //! the user selects.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
@@ -83,9 +84,9 @@ const Options = struct {
             const eq = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
             const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
-            if (flag == .help) return .{ .command = .help };
-            if (flag == .history) {
-                if (eq != null) fail("--history takes no value", .{});
+            if (flag == .help or flag == .history) {
+                if (eq != null) fail("{s} takes no value", .{name});
+                if (flag == .help) return .{ .command = .help };
                 options.history = true;
                 continue;
             }
@@ -194,7 +195,11 @@ fn run(init: std.process.Init) !void {
 fn onLostInput(_: posix.SIG) callconv(.c) void {
     const message = "hay: the input file was cut short while it was read\n";
     _ = posix.system.write(2, message.ptr, message.len);
-    std.process.exit(exit_error);
+    if (builtin.os.tag == .linux) {
+        std.os.linux.exit_group(exit_error);
+    } else {
+        std.c._exit(exit_error);
+    }
 }
 
 /// Prints the lines that match `text`, best first, or every line in input
