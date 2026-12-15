@@ -1,15 +1,73 @@
+import fcntl
 import os
 from pathlib import Path
+import pty
 import select
+import signal
+import struct
 import subprocess
 import sys
+import termios
+import time
 import unittest
 
 
 hay = Path(sys.argv.pop(1)).resolve()
 
 
+def attach_terminal():
+    os.setsid()
+    fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
+
 class Cli(unittest.TestCase):
+    def start(self, *args, rows=12):
+        self.master, slave = pty.openpty()
+        self.resize(rows)
+        try:
+            self.child = subprocess.Popen(
+                [hay, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=slave, preexec_fn=attach_terminal,
+            )
+        finally:
+            os.close(slave)
+        self.addCleanup(self.stop)
+
+    def resize(self, rows):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 80, 0, 0))
+
+    def stop(self):
+        if self.child.poll() is None:
+            self.child.kill()
+        os.close(self.master)
+        self.child.wait(timeout=5)
+        self.child.stdin.close()
+        self.child.stdout.close()
+
+    def feed(self, data):
+        self.child.stdin.write(data)
+        self.child.stdin.flush()
+
+    def wait_for(self, marker):
+        screen = bytearray()
+        deadline = time.monotonic() + 10
+        while marker not in screen:
+            remaining = max(0, deadline - time.monotonic())
+            self.assertTrue(select.select([self.master], [], [], remaining)[0], screen[-400:])
+            chunk = os.read(self.master, 65536)
+            self.assertTrue(chunk, screen[-400:])
+            screen.extend(chunk)
+
+    def test_blocked_output(self):
+        self.start()
+        self.feed(b"x" * (2 * 1024 * 1024) + b"\n")
+        self.wait_for(b"1/1")
+        os.write(self.master, b"\r")
+        self.wait_for(b"\x1b[?7h")
+        self.assertTrue(select.select([self.child.stdout], [], [], 10)[0])
+        self.child.terminate()
+        self.assertEqual(self.child.wait(timeout=5), -signal.SIGTERM)
+
     def test_empty_filter(self):
         for query in ("", "   "):
             for data in (b"", b"\n", b"a\n\n", b"a\0\xff\r", b"x" * 65536, b"y" * 1048577):

@@ -59,12 +59,14 @@ pub const Height = union(enum) {
 /// The byte a window-size change writes to the wake pipe. Any other byte
 /// means a signal that asks hay to end.
 pub const resized = 'w';
+const signals = [_]posix.SIG{ .WINCH, .INT, .TERM, .HUP };
 
 /// What the signal and panic handlers need, since they take no arguments.
 var global: struct {
     tty: posix.fd_t = -1,
     wake: posix.fd_t = -1,
     original: posix.termios = undefined,
+    previous: [signals.len]posix.Sigaction = undefined,
     raw: std.atomic.Value(bool) = .init(false),
     /// What `restore` writes to give the screen back.
     leave: []const u8 = "",
@@ -111,17 +113,18 @@ pub fn open(io: Io, height: Height) !Terminal {
     raw.lflag.ISIG = false;
     raw.cc[@backingInt(posix.V.MIN)] = 1;
     raw.cc[@backingInt(posix.V.TIME)] = 0;
-    // Not flushing keeps what was typed before hay was ready for it.
-    try posix.tcsetattr(tty.handle, .NOW, raw);
-    global.raw.store(true, .release);
-    errdefer restore();
-
     const action: posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = posix.sigemptyset(),
         .flags = posix.SA.RESTART,
     };
-    for ([_]posix.SIG{ .WINCH, .INT, .TERM, .HUP }) |signal| posix.sigaction(signal, &action, null);
+    for (signals, &global.previous) |signal, *old| posix.sigaction(signal, &action, old);
+    posix.tcsetattr(tty.handle, .NOW, raw) catch |err| {
+        restoreSignals();
+        return err;
+    };
+    global.raw.store(true, .release);
+    errdefer restore();
 
     var t: Terminal = .{ .tty = tty, .wake = pipe[0], .full_screen = false };
     const window = t.size();
@@ -149,6 +152,11 @@ pub fn restore() void {
     _ = posix.system.write(global.wake, @ptrCast(&byte), 1);
     _ = posix.system.write(global.tty, global.leave.ptr, global.leave.len);
     posix.tcsetattr(global.tty, .FLUSH, global.original) catch {};
+    restoreSignals();
+}
+
+fn restoreSignals() void {
+    for (signals, &global.previous) |signal, *old| posix.sigaction(signal, old, null);
 }
 
 fn onSignal(signal: posix.SIG) callconv(.c) void {
