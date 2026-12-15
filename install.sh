@@ -42,9 +42,22 @@ main() {
 
     echo "Downloading $url"
     curl -fsSL -o "$tmp/$archive" "$url" || fail "cannot download $url"
-    tar -xzf "$tmp/$archive" -C "$tmp" || fail "cannot unpack $archive"
+    curl -fsSL -o "$tmp/SHA256SUMS" "${url%/*}/SHA256SUMS" || fail "cannot download SHA256SUMS"
+    expected=$(awk -v file="$archive" '$2 == file { print $1 }' "$tmp/SHA256SUMS")
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$tmp/$archive")
+    else
+        actual=$(shasum -a 256 < "$tmp/$archive")
+    fi
+    [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $archive"
+    tar -xzf "$tmp/$archive" -C "$tmp" hay || fail "cannot unpack $archive"
+    version=$("$tmp/hay" version) || fail "the downloaded binary does not run on this system"
+    case "$version" in
+        "hay "[0-9]*) ;;
+        *) fail "unexpected version output" ;;
+    esac
+    [ ! -d "$dir/hay" ] || fail "$dir/hay is a directory"
     mv -f "$tmp/hay" "$dir/hay" || fail "cannot write $dir/hay"
-    version=$("$dir/hay" version) || fail "$dir/hay does not run on this system"
     echo "Installed $version as $dir/hay"
 
     case ":$PATH:" in

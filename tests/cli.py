@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import pty
@@ -7,6 +8,8 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import termios
 import time
 import unittest
@@ -118,6 +121,35 @@ class Cli(unittest.TestCase):
         result = subprocess.run([hay, "-q", " " * 1025], input=b"line\n", capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"1024", result.stderr)
+
+    def test_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            dest = directory / "hay"
+            dest.write_bytes(b"old")
+            env = dict(os.environ, HAY_INSTALL_DIR=tmp)
+            script = '''
+            curl() {
+                case "$4" in
+                    */SHA256SUMS) printf '%s  %s\n' "$HASH" "$archive" > "$3" ;;
+                    *) cp "$HAY_INSTALL_DIR/build.tar.gz" "$3" ;;
+                esac
+            }
+            . ./install.sh
+            '''
+            fixture = directory / "build.tar.gz"
+            for mode, valid in ((0o755, False), (0o644, True), (0o755, True)):
+                with tarfile.open(fixture, "w:gz", compresslevel=1) as archive:
+                    info = archive.gettarinfo(str(hay), "hay")
+                    info.mode = mode
+                    with hay.open("rb") as f:
+                        archive.addfile(info, f)
+                env["HASH"] = hashlib.sha256(fixture.read_bytes()).hexdigest() if valid else "bad"
+                proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, timeout=10)
+                success = valid and mode == 0o755
+                self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+                self.assertEqual(dest.read_bytes(), hay.read_bytes() if success else b"old")
+                self.assertFalse(list(directory.glob(".hay.*")))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone
 
 ## Install
 
-Use the install script. It downloads the latest release for your system and installs the binary as `~/.local/bin/hay`. Run the same command again later to update.
+The install script downloads the latest release for your system and installs it as `~/.local/bin/hay`. It checks the archive against the published SHA-256 checksum and runs `hay version` on the new binary before replacing an existing installation. Run the same command again later to update.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anoopkcn/hay/HEAD/install.sh | sh
