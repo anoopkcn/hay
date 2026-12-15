@@ -39,10 +39,6 @@ use_masks: bool = true,
 /// The match bits of one chunk's lines.
 const Words = [Chunk.max_lines / 64]u64;
 
-/// A matching line with what ranking needs. Read as an integer, a larger hit
-/// is a better one: the score decides, then the shorter line, then the
-/// earlier one. A history query gives every line the same length, so the
-/// earlier line wins a tie.
 pub const Hit = packed struct(u64) {
     /// The complement of the line's index, so that earlier lines rank higher.
     line_inverted: u32,
@@ -67,7 +63,12 @@ pub const Hit = packed struct(u64) {
         return @bitCast(hit);
     }
 
-    fn better(_: void, a: Hit, b: Hit) bool {
+    fn better(store: *const Store, a: Hit, b: Hit) bool {
+        if (a.brevity == 0 and b.brevity == 0 and a.score == b.score) {
+            const left = store.line(a.line()).len;
+            const right = store.line(b.line()).len;
+            if (left != right) return left < right;
+        }
         return a.rank() > b.rank();
     }
 };
@@ -80,6 +81,7 @@ pub const MatchSet = struct {
     covered: []u32 = &.{},
     chunk_count: u32 = 0,
     count: u64 = 0,
+    examined: u64 = 0,
 
     pub fn deinit(set: *MatchSet, gpa: Allocator) void {
         gpa.free(set.bits);
@@ -125,6 +127,7 @@ const Worker = struct {
 
 /// What the workers of one search share.
 const Job = struct {
+    store: *const Store,
     chunks: []const *Chunk,
     query: *const match.Query,
     base: ?*const MatchSet,
@@ -215,18 +218,21 @@ pub fn search(
         total_lines += chunk.count.load(.acquire);
     }
     s.chunk_starts.items[chunks.len] = total_lines;
+    out.examined = total_lines;
     if (total_lines == 0) {
+        out.chunk_count = 0;
         if (canceled.load(.monotonic)) return null;
         s.result.clearRetainingCapacity();
         return s.result.items;
     }
 
     // Room for every hit that can be kept, so that no worker allocates.
-    const ordered = limit >= total_lines and !same_query;
+    const ordered = total_lines > 256 and limit >= total_lines and !same_query;
     if (ordered and s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     s.best.clearRetainingCapacity();
     try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
     var job: Job = .{
+        .store = s.store,
         .chunks = chunks,
         .query = query,
         .base = base,
@@ -263,10 +269,11 @@ pub fn search(
     if (canceled.load(.monotonic)) return null;
 
     for (workers) |*w| out.count += w.count;
-    if (ordered) {
-        try s.sortOrdered(out);
+    if (ordered and out.count != 0) {
+        try s.sortOrdered(out, query.history);
+        if (query.history) return s.result.items;
     } else {
-        std.mem.sortUnstable(Hit, s.best.items, {}, Hit.better);
+        std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
     }
     // The hits of the last search that finished stay in `result` until the
     // next one finishes, canceled searches or not.
@@ -290,6 +297,7 @@ fn firstBits(n: usize) u64 {
 fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
+    const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
     if (job.use_masks) chunk.ensureMasks(count);
     const wanted: @Vector(64, u64) = @splat(job.query.mask);
 
@@ -337,7 +345,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                 // Without its mask, a line is taken to have every character.
                 const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
                 const bound = match.upperBound(job.query, line, mask);
-                if (Hit.init(bound, len, index).rank() < floor) continue;
+                if (Hit.better(job.store, @bitCast(floor), Hit.init(bound, len, index))) continue;
                 // That bound is the same for most lines, so it rules a line
                 // out only when the floor is a perfect score. This one knows
                 // where the characters can be.
@@ -346,7 +354,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                 } else {
                     bounded = true;
                     const tighter = w.matcher.boundLocated(job.query, line, mask);
-                    const ruled_out = Hit.init(tighter, len, index).rank() < floor;
+                    const ruled_out = Hit.better(job.store, @bitCast(floor), Hit.init(tighter, len, index));
                     w.bound.tried += 1;
                     w.bound.ruled_out += @intFromBool(ruled_out);
                     if (w.bound.tried == Worker.bound_window) {
@@ -359,8 +367,8 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             }
             const score = w.matcher.scoreLocated(job.query, line, bounded);
             const hit: Hit = .init(score, len, index);
-            if (hit.rank() < floor) continue;
-            w.batch[w.batch_len] = hit;
+            if (floor != 0 and Hit.better(job.store, @bitCast(floor), hit)) continue;
+            batch[w.batch_len] = hit;
             w.batch_len += 1;
         }
         out_word.* = found;
@@ -375,11 +383,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     job.out.covered[c] = count;
     w.count += matched;
     if (job.ordered) {
-        // No hit was left out or moved on early, so the batch holds the
-        // chunk's hits in input order.
         assert(w.batch_len == matched);
-        const place = job.best.items.ptr[job.chunk_starts[c] ..];
-        @memcpy(place[0..w.batch_len], w.batch[0..w.batch_len]);
         w.batch_len = 0;
     } else {
         flush(job, w);
@@ -414,40 +418,39 @@ fn startsFromCounts(counts: []u32) void {
     }
 }
 
-/// Sorts the hits of a search that kept every hit, best first. They lie in
-/// `best` chunk by chunk, in input order, and `set` says how many each chunk
-/// has. Hits that rank the same but for their lines are in order already, so
-/// two passes of a counting sort that keeps the order of equal hits do it:
-/// by brevity, then by score. That reads the hits three times, where a
-/// comparison sort of a million of them takes about twenty passes.
-fn sortOrdered(s: *Searcher, set: *const MatchSet) Allocator.Error!void {
+fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Error!void {
     const total: usize = @intCast(set.count);
     // The hits of the search before are not needed any more.
     try s.result.resize(s.gpa, total);
-    const by_brevity = s.result.items;
+    const first_pass = s.result.items;
     const by_score = s.best.allocatedSlice()[0..total];
     const scores = s.counts[0..value_count];
     const brevities = s.counts[value_count..];
-    @memset(s.counts, 0);
+    @memset(scores, 0);
+    if (!history) @memset(brevities, 0);
 
     for (0..set.chunk_count) |c| {
-        const place = s.best.items.ptr[s.chunk_starts.items[c] ..];
+        const place = s.best.items.ptr[s.chunk_starts.items[c]..];
         for (place[0..matchedIn(set, c)]) |hit| {
             scores[hit.score] += 1;
-            brevities[hit.brevity] += 1;
+            if (!history) brevities[hit.brevity] += 1;
         }
     }
     startsFromCounts(scores);
-    startsFromCounts(brevities);
+    if (!history) startsFromCounts(brevities);
+    const first_long = if (history) total else brevities[0];
     for (0..set.chunk_count) |c| {
-        const place = s.best.items.ptr[s.chunk_starts.items[c] ..];
+        const place = s.best.items.ptr[s.chunk_starts.items[c]..];
         for (place[0..matchedIn(set, c)]) |hit| {
-            by_brevity[brevities[hit.brevity]] = hit;
-            brevities[hit.brevity] += 1;
+            const at = if (history) &scores[hit.score] else &brevities[hit.brevity];
+            first_pass[at.*] = hit;
+            at.* += 1;
         }
     }
+    if (history) return;
+    std.mem.sortUnstable(Hit, first_pass[first_long..], s.store, Hit.better);
     // The chunks' places are free now, and the sorted hits go to their front.
-    for (by_brevity) |hit| {
+    for (first_pass) |hit| {
         by_score[scores[hit.score]] = hit;
         scores[hit.score] += 1;
     }
@@ -474,9 +477,9 @@ fn flush(job: *Job, w: *Worker) void {
     }
     const heap = best.items;
     for (batch) |hit| {
-        if (hit.rank() <= heap[0].rank()) continue;
+        if (!Hit.better(job.store, hit, heap[0])) continue;
         heap[0] = hit;
-        siftDown(heap, 0);
+        siftDown(job.store, heap, 0);
     }
     job.floor.store(heap[0].rank(), .monotonic);
 }
@@ -488,19 +491,19 @@ fn heapify(job: *Job) void {
     var i = heap.len / 2;
     while (i > 0) {
         i -= 1;
-        siftDown(heap, i);
+        siftDown(job.store, heap, i);
     }
     job.floor.store(heap[0].rank(), .monotonic);
 }
 
-fn siftDown(heap: []Hit, start: usize) void {
+fn siftDown(store: *const Store, heap: []Hit, start: usize) void {
     var i = start;
     const hit = heap[i];
     while (true) {
         var child = 2 * i + 1;
         if (child >= heap.len) break;
-        if (child + 1 < heap.len and heap[child + 1].rank() < heap[child].rank()) child += 1;
-        if (heap[child].rank() >= hit.rank()) break;
+        if (child + 1 < heap.len and Hit.better(store, heap[child], heap[child + 1])) child += 1;
+        if (!Hit.better(store, hit, heap[child])) break;
         heap[i] = heap[child];
         i = child;
     }
@@ -586,7 +589,6 @@ test "history ties go to the earlier line, whatever its length" {
     defer set.deinit(testing.allocator);
     var query: match.Query = .parse("ab");
     query.history = true;
-    // Every hit kept, which takes the counting sort, and the best few.
     for ([_]usize{ std.math.maxInt(usize), 10, 2 }) |limit| {
         const hits = (try bed.searcher.search(&query, null, &set, limit, false, &bed.canceled)).?;
         try testing.expectEqual(@min(limit, 3), hits.len);
@@ -728,4 +730,71 @@ test "an ordered search with a full chunk and exact limit preserves input order"
     for (hits, 0..) |hit, i| {
         try testing.expectEqual(@as(Chunk.Pos, @intCast(i)), hit.line().pos);
     }
+}
+
+test "a published empty chunk cannot carry stale matches into the first search" {
+    var bed: TestBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    const buf = try bed.store.writable();
+    const c = try testing.allocator.create(Chunk);
+    c.* = .{ .slab = buf.ptr, .offsets = undefined, .masks = undefined };
+    c.offsets[0] = 0;
+    bed.store.chunks[0] = c;
+    bed.store.open = c;
+    bed.store.chunk_count.store(1, .release);
+    var sets: [2]MatchSet = .{ .{}, .{} };
+    defer for (&sets) |*set| set.deinit(testing.allocator);
+    try sets[0].reserve(testing.allocator, 1);
+    sets[0].bits[0] = @splat(0);
+    sets[0].covered[0] = 1;
+    const q = match.Query.parse("a");
+    const first = try bed.run("a", null, &sets[0], 128);
+    try testing.expectEqual(0, first.len);
+    try testing.expectEqual(0, sets[0].chunk_count);
+    try bed.store.append("ab\n");
+    const next = (try bed.searcher.search(&q, &sets[0], &sets[1], 128, true, &bed.canceled)).?;
+    try testing.expectEqual(1, next.len);
+    try testing.expectEqual(1, sets[1].examined);
+    const extended = try bed.run("ab", &sets[0], &sets[1], 128);
+    try testing.expectEqual(1, extended.len);
+}
+
+test "equal scores compare full line lengths in the heap and counting sort" {
+    var bed: TestBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    var line: [70004]u8 = @splat('x');
+    @memcpy(line[0..3], "ab ");
+    for ([_]usize{ 70003, 66003, 65536, 65535, 65534, 65536 }) |size| {
+        try bed.store.append(line[0..size]);
+        try bed.store.append("\n");
+        for (0..64) |_| try bed.store.append("-\n");
+    }
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    const positions = [_]usize{ 260, 195, 130, 325, 65, 0 };
+    for ([_]usize{ 1, 3, 6, 1000 }) |limit| {
+        const hits = try bed.run("ab", null, &set, limit);
+        try testing.expectEqual(@min(limit, positions.len), hits.len);
+        for (hits, 0..) |hit, i| try testing.expectEqual(positions[i], hit.line().pos);
+    }
+}
+
+test "history sorting keeps equal scores in input order across chunks" {
+    var bed: TestBed = undefined;
+    try bed.init(3);
+    defer bed.deinit();
+    for (0..Chunk.max_lines + 15) |i| try bed.store.append(if (i % 2 == 0) "abc long command\n" else "abc\n");
+    try bed.store.append("unrelated\n");
+    var q = match.Query.parse("abc");
+    q.history = true;
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    const hits = (try bed.searcher.search(&q, null, &set, 10000, false, &bed.canceled)).?;
+    try testing.expectEqual(Chunk.max_lines + 15, hits.len);
+    for (hits, 0..) |hit, i| try testing.expectEqual(bed.store.nth(i).?, hit.line());
+    try testing.expectEqual(0, (try bed.run("missing", null, &set, 10000)).len);
+    const plain = try bed.run("abc", null, &set, 10000);
+    try testing.expectEqual(1, plain[0].line().pos);
 }
