@@ -10,6 +10,7 @@ const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Interface = @import("Interface.zig");
+const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
 const version = @import("build_options").version;
 
@@ -35,6 +36,9 @@ const usage =
     \\                       ties go to the earlier line whatever its
     \\                       length, and paths earn no file name bonus.
     \\  -h, --help           Print this help.
+    \\
+    \\Queries accept up to eight terms of 64 bytes each. The interactive
+    \\prompt holds up to 1024 bytes including spaces.
     \\
     \\Enter prints the line under the cursor. Tab marks a line, and Enter then
     \\prints the marked lines instead.
@@ -151,7 +155,8 @@ fn run(init: std.process.Init) !void {
         return;
     }
 
-    var query: match.Query = .parse(options.filter orelse "");
+    var query = match.Query.parseChecked(options.filter orelse options.query) catch |err|
+        fail("{s}", .{match.Query.errorMessage(err)});
     query.history = options.history;
     if (options.filter != null and query.isEmpty()) {
         const printed = copyInput(io, out) catch |err| switch (err) {
@@ -163,6 +168,7 @@ fn run(init: std.process.Init) !void {
     }
     var store: Store = try .init(gpa);
     if (options.filter == null) {
+        if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
         const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history);
         const outcome = finder catch |err| switch (err) {

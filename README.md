@@ -61,6 +61,8 @@ hay draws on the rows below the cursor, so earlier output stays in view, and it 
 - A term ignores case unless it contains an uppercase letter. Case folding covers ASCII letters only.
 - An empty query shows every line in input order.
 
+A query can contain up to eight terms of 64 bytes each. The interactive prompt holds up to 1,024 bytes including spaces. Hay rejects an oversized command-line query with exit status 2. If you exceed a limit while typing, the interface shows the limit and waits for you to edit the query before you can select a line.
+
 Matches are listed best first. A match scores higher when its characters start a word or follow each other, and when it falls in the file name of a path, which is the text after the last `/`. Between equal scores, the shorter line comes first, and then the line that came earlier in the input. With `--history`, a line gets no bonus for its file name, and between equal scores the line that came earlier in the input comes first, whatever the lengths.
 
 ### Keys

@@ -506,7 +506,7 @@ fn queryChanged(ui: *Interface) void {
     ui.top = 0;
     ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
-    ui.query = .parse(ui.prompt.text());
+    ui.query = match.Query.parseChecked(ui.prompt.text()) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
     ui.query_error = null;
     ui.startSearch();
 }
@@ -955,4 +955,19 @@ test "the chosen line survives a batch larger than the result limit" {
     try testing.expect(t.ui.limit > min_limit);
     try t.searchNow();
     try t.selected(.search_done, "ca");
+}
+
+test "an oversized interactive query cannot accept a partial result" {
+    var t: TestInterface = undefined;
+    try t.init("a b c d e f g h ");
+    defer t.deinit();
+    try t.store.append("abcdefgh\n");
+    _ = try t.ui.handleKey(input.parse("i").key[0]);
+    try testing.expect(t.ui.query_error != null);
+    try testing.expect(try t.ui.handleKey(.enter) == null);
+    _ = try t.ui.handleKey(.backspace);
+    try testing.expect(t.ui.query_error == null);
+    try t.searchNow();
+    _ = try t.ui.handle(.search_done);
+    try t.selected(.{ .key = .enter }, "abcdefgh");
 }

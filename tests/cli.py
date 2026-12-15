@@ -108,6 +108,17 @@ class Cli(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
 
+    def test_limits(self):
+        for flag in ("-f", "-q"):
+            for query in ("a b c d e f g h i", "x" * 65, "x" * 63 + "é"):
+                result = subprocess.run([hay, flag, query], input=b"abcdefgh\n", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"term", result.stderr)
+        result = subprocess.run([hay, "-q", " " * 1025], input=b"line\n", capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"1024", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

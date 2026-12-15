@@ -203,6 +203,25 @@ pub const Query = struct {
     /// search breaks ties by input order alone, whatever the lengths.
     history: bool = false,
 
+    pub const Error = error{ TooManyTerms, TermTooLong };
+
+    pub fn errorMessage(err: Error) []const u8 {
+        return switch (err) {
+            error.TooManyTerms => std.fmt.comptimePrint("A query can contain at most {d} terms.", .{max_terms}),
+            error.TermTooLong => std.fmt.comptimePrint("Each term can contain at most {d} bytes.", .{max_term_len}),
+        };
+    }
+
+    pub fn parseChecked(text: []const u8) Error!Query {
+        var tokens = std.mem.tokenizeScalar(u8, text, ' ');
+        var count: usize = 0;
+        while (tokens.next()) |token| : (count += 1) {
+            if (count == max_terms) return error.TooManyTerms;
+            if (token.len > max_term_len) return error.TermTooLong;
+        }
+        return parse(text);
+    }
+
     /// Splits `text` on spaces into terms, longest first, so that the term
     /// most likely to reject a line is tried first. Terms beyond `max_terms`
     /// are ignored.
@@ -1400,6 +1419,17 @@ test "a line mask never rejects a matching line" {
         var matcher: Matcher = .{};
         try testing.expect(matcher.score(&q, p.line()) != null);
     }
+}
+
+test "checked queries reject excess terms and bytes" {
+    const eight = try Query.parseChecked("one two 3 4   5 6 7 8 ");
+    try testing.expectEqual(8, eight.len);
+    try testing.expectError(error.TooManyTerms, Query.parseChecked("one two 3 4 5 6 7 8 nine"));
+    const x: [64]u8 = @splat('x');
+    const full = try Query.parseChecked(&x);
+    try testing.expectEqual(64, full.terms[0].len);
+    try testing.expectError(error.TermTooLong, Query.parseChecked(&x ++ "A"));
+    try testing.expectError(error.TermTooLong, Query.parseChecked(x[0..63] ++ "é"));
 }
 
 test "UTF-8 characters match only as complete sequences" {

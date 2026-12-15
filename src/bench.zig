@@ -12,7 +12,7 @@ const default_queries = [_][]const u8{
 };
 const runs = 7;
 /// What the interface asks for: enough hits to fill a screen.
-const top = 100;
+const top = @import("Interface.zig").min_limit;
 const everything = std.math.maxInt(usize);
 
 const print = std.debug.print;
@@ -106,13 +106,13 @@ pub fn main(init: std.process.Init) !void {
     matcher.* = .{};
 
     print(
-        \\Full search, fastest of {d} runs, in ms. "top" keeps the best {d} hits,
-        \\"sorted" ranks every match.
+        \\Full search in ms. "plain" runs once. Other times are the fastest of {d} runs.
+        \\"top" keeps the best {d} hits. "sorted" ranks every match.
         \\{s:<14} {s:>9} {s:>10} {s:>10} {s:>10} {s:>11}
         \\
     , .{ runs, top, "query", "matches", "plain", "1 thread", "all, top", "all, sorted" });
     for (queries) |text| {
-        const query: match.Query = .parse(text);
+        const query = try match.Query.parseChecked(text);
         if (query.isEmpty()) continue;
         const plain_time, const plain_count = plain(io, &store, &query, matcher);
         const one_time = try fastest(io, &one, &query, null, &set, top);
@@ -140,6 +140,7 @@ pub fn main(init: std.process.Init) !void {
         if (text.len < 2) continue;
         var base: ?*const MatchSet = null;
         for (1..text.len + 1) |len| {
+            if (len < text.len and text[len] & 0xc0 == 0x80) continue;
             const typed = text[0..len];
             const query: match.Query = .parse(typed);
             if (query.isEmpty() or typed[len - 1] == ' ') continue;
