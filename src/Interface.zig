@@ -53,6 +53,8 @@ closing: std.atomic.Value(bool) = .init(false),
 search: Search = .{},
 
 prompt: Prompt,
+query: match.Query = .{},
+query_error: ?[]const u8 = null,
 /// The hits on display, best first. They are those of the last search that
 /// finished, which may be for an older query than the one in the prompt.
 hits: std.ArrayList(Hit) = .empty,
@@ -64,12 +66,9 @@ generation: u64 = 0,
 limit: usize = min_limit,
 /// The search for the current query has not reported yet.
 searching: bool = false,
-/// Lines arrived during a search, so the query must be searched again.
-search_again: bool = false,
-/// Keys that act on the list, pressed during a search. They take effect when
-/// it reports, so that they never act on the hits of an older query.
-deferred: [32]input.Key = undefined,
-deferred_len: usize = 0,
+examined: u64 = 0,
+deferred: std.ArrayList(Pending) = .empty,
+deferred_start: usize = 0,
 input_done: bool = false,
 
 /// The row of the list the cursor is on, and the first row on screen.
@@ -91,6 +90,11 @@ pub const Outcome = union(enum) {
     /// Enter was pressed with no line to select.
     nothing,
     canceled,
+};
+
+const Pending = struct {
+    key: input.Key,
+    through: u64,
 };
 
 const Event = union(enum) {
@@ -125,10 +129,11 @@ const Search = struct {
     fresh: bool = false,
     hits: std.ArrayList(Hit) = .empty,
     match_count: u64 = 0,
+    examined: u64 = 0,
     hits_generation: u64 = 0,
 };
 
-const min_limit = 128;
+pub const min_limit = 128;
 /// What the prompt's row starts with, before the query.
 const prompt_lead = ">> ";
 /// How long a lone escape byte may wait for the rest of a sequence before it
@@ -316,6 +321,7 @@ fn searchLoop(ui: *Interface) !void {
         s.hits.clearRetainingCapacity();
         const copied = s.hits.appendSlice(ui.gpa, found);
         s.match_count = sets[out].count;
+        s.examined = sets[out].examined;
         s.hits_generation = generation;
         s.fresh = true;
         s.mutex.unlock(io);
@@ -331,8 +337,7 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
         .key => |key| return ui.handleKey(key),
         .resized => {
             ui.size = ui.terminal.size();
-            const window_rows = ui.size.rows;
-            ui.rows = if (ui.terminal.full_screen) window_rows else ui.height.resolve(window_rows);
+            ui.rows = ui.height.resolve(ui.size.rows);
             ui.redraw_all = true;
             ui.scrollToSelected();
         },
@@ -345,106 +350,92 @@ fn handle(ui: *Interface, event: Event) !?Outcome {
             if (current) {
                 std.mem.swap(std.ArrayList(Hit), &ui.hits, &s.hits);
                 ui.match_count = s.match_count;
+                ui.examined = s.examined;
                 s.fresh = false;
             }
             s.mutex.unlock(ui.io);
             if (!current) return null;
 
-            const again = ui.search_again;
             ui.searching = false;
             ui.followChosen();
             ui.selected = @min(ui.selected, ui.listLen() -| 1);
             ui.scrollToSelected();
-
-            if (try ui.replayDeferred()) |outcome| return outcome;
-            if (again and !ui.searching) ui.startSearch();
         },
         .lines_arrived, .input_done => {
             if (event == .input_done) ui.input_done = true;
             ui.lines_announced.store(false, .release);
-            if (ui.queryIsEmpty()) return ui.replayDeferred();
-            if (ui.searching) ui.search_again = true else ui.startSearch();
         },
+    }
+    if (try ui.replayDeferred()) |outcome| return outcome;
+    if (!ui.searching and !ui.query.isEmpty() and ui.examined < ui.store.lineCount()) {
+        ui.startSearch();
     }
     return null;
 }
 
 fn handleKey(ui: *Interface, key: input.Key) !?Outcome {
-    // Once Enter waits for a search, only cancelling can change the outcome.
-    const closing = ui.deferred_len > 0 and ui.deferred[ui.deferred_len - 1] == .enter;
-    if (closing and key != .escape and key != .cancel) return null;
-    switch (key) {
-        .text => |text| if (ui.prompt.insert(text.slice())) ui.queryChanged(),
-        .backspace => if (ui.prompt.backspace()) ui.queryChanged(),
-        .delete => if (ui.prompt.delete()) ui.queryChanged(),
-        .kill_line => if (ui.prompt.killLine()) ui.queryChanged(),
-        .kill_word => if (ui.prompt.killWord()) ui.queryChanged(),
-        .left => ui.prompt.left(),
-        .right => ui.prompt.right(),
-        .home => ui.prompt.home(),
-        .end => ui.prompt.end(),
-        // Repairs rows that something else wrote over, which the frames
-        // after do not, since they skip the rows that did not change.
-        .redraw => ui.redraw_all = true,
-        .up, .down, .page_up, .page_down, .tab, .back_tab, .enter => {
-            if (!ui.searching and (ui.input_done or ui.store.lineCount() > 0)) {
-                return ui.actOnList(key);
-            }
-            ui.deferKey(key);
-        },
-        .escape, .cancel => return .canceled,
+    if (key == .escape or key == .cancel) return .canceled;
+    if (ui.deferred.getLastOrNull()) |last| {
+        if (last.key == .enter) return null;
     }
-    return null;
+    try ui.deferred.append(ui.gpa, .{ .key = key, .through = ui.store.lineCount() });
+    return ui.replayDeferred();
 }
 
-/// Applies keys that waited for a search or for the first input, in order.
-/// A key that asks for more hits starts a search and defers itself; any keys
-/// after it wait behind it.
 fn replayDeferred(ui: *Interface) !?Outcome {
-    if (!ui.input_done and ui.store.lineCount() == 0) return null;
-    const waiting = ui.deferred;
-    const waiting_len = ui.deferred_len;
-    ui.deferred_len = 0;
-    for (waiting[0..waiting_len], 0..) |key, i| {
-        if (ui.searching) {
-            for (waiting[i..waiting_len]) |later| ui.deferKey(later);
-            break;
+    while (ui.deferred_start < ui.deferred.items.len) : (ui.deferred_start += 1) {
+        const pending = ui.deferred.items[ui.deferred_start];
+        const key = pending.key;
+        switch (key) {
+            .text => |text| {
+                if (ui.prompt.insert(text.slice())) {
+                    ui.queryChanged();
+                } else {
+                    ui.invalidQuery(std.fmt.comptimePrint("The prompt can contain at most {d} bytes.", .{Prompt.max_len}));
+                }
+            },
+            .backspace => if (ui.prompt.backspace()) ui.queryChanged(),
+            .delete => if (ui.prompt.delete()) ui.queryChanged(),
+            .kill_line => if (ui.prompt.killLine()) ui.queryChanged(),
+            .kill_word => if (ui.prompt.killWord()) ui.queryChanged(),
+            .left => ui.prompt.left(),
+            .right => ui.prompt.right(),
+            .home => ui.prompt.home(),
+            .end => ui.prompt.end(),
+            .redraw => ui.redraw_all = true,
+            .up, .down, .page_up, .page_down, .tab, .back_tab, .enter => {
+                if (ui.query_error != null) continue;
+                if (ui.searching or (!ui.input_done and ui.store.lineCount() == 0)) return null;
+                const needed = if (ui.input_done) ui.store.lineCount() else @max(1, pending.through);
+                if (!ui.query.isEmpty() and ui.examined < needed) {
+                    ui.startSearch();
+                    return null;
+                }
+                if (key == .enter) return try ui.accept();
+                if (!try ui.move(key)) return null;
+            },
+            .escape, .cancel => unreachable,
         }
-        if (try ui.actOnList(key)) |outcome| return outcome;
     }
+    ui.deferred.clearRetainingCapacity();
+    ui.deferred_start = 0;
     return null;
 }
 
-fn deferKey(ui: *Interface, key: input.Key) void {
-    if (ui.deferred_len == ui.deferred.len) {
-        // Never drop Enter when the queue is full.
-        if (key == .enter) ui.deferred[ui.deferred.len - 1] = .enter;
-        return;
-    }
-    ui.deferred[ui.deferred_len] = key;
-    ui.deferred_len += 1;
-}
-
-/// Applies a key that acts on the list: one that moves the cursor, marks the
-/// line under it, or accepts. Asserts that no search is in progress. A move
-/// past the hits on display, when there are more, asks for them and defers
-/// the key until they are in.
-fn actOnList(ui: *Interface, key: input.Key) !?Outcome {
+fn move(ui: *Interface, key: input.Key) !bool {
     std.debug.assert(!ui.searching);
     const page = ui.listRows();
     const target = switch (key) {
-        .enter => return try ui.accept(),
         .up, .back_tab => ui.selected -| 1,
         .down, .tab => ui.selected + 1,
         .page_up => ui.selected -| page,
         .page_down => ui.selected + page,
         else => unreachable,
     };
-    const more_exist = !ui.queryIsEmpty() and ui.hits.items.len < ui.match_count;
+    const more_exist = !ui.showsAllLines() and ui.hits.items.len < ui.match_count;
     if (more_exist and target >= ui.hits.items.len) {
         ui.fetchMore();
-        ui.deferKey(key);
-        return null;
+        return false;
     }
     if (key == .tab or key == .back_tab) {
         if (ui.lineAt(ui.selected)) |line| try ui.toggleMark(line);
@@ -452,9 +443,8 @@ fn actOnList(ui: *Interface, key: input.Key) !?Outcome {
     ui.selected = @min(target, ui.listLen() -| 1);
     ui.chosen = ui.lineAt(ui.selected);
     ui.scrollToSelected();
-    // Fetch the next hits a page early, so that moving down rarely waits.
     if (more_exist and ui.selected + page >= ui.hits.items.len) ui.fetchMore();
-    return null;
+    return true;
 }
 
 fn accept(ui: *Interface) !Outcome {
@@ -470,17 +460,16 @@ fn accept(ui: *Interface) !Outcome {
     return .{ .accepted = ui.marks.items };
 }
 
-/// Moves the cursor to the row of the chosen line, if it is still among the
-/// hits on display.
 fn followChosen(ui: *Interface) void {
     const line = ui.chosen orelse return;
-    if (ui.queryIsEmpty()) return;
+    if (ui.showsAllLines()) return;
     for (ui.hits.items, 0..) |hit, row| {
         if (hit.line() == line) {
             ui.selected = row;
             return;
         }
     }
+    if (ui.hits.items.len < ui.match_count) ui.fetchMore();
 }
 
 fn markIndex(ui: *const Interface, line: LineIndex) ?usize {
@@ -500,16 +489,25 @@ fn fetchMore(ui: *Interface) void {
     ui.startSearch();
 }
 
-fn queryIsEmpty(ui: *const Interface) bool {
-    return std.mem.findNone(u8, ui.prompt.text(), " ") == null;
+fn showsAllLines(ui: *const Interface) bool {
+    return ui.query.isEmpty() and ui.query_error == null;
+}
+
+fn invalidQuery(ui: *Interface, message: []const u8) void {
+    ui.query = .{};
+    ui.query_error = message;
+    ui.hits.clearRetainingCapacity();
+    ui.match_count = 0;
+    ui.startSearch();
 }
 
 fn queryChanged(ui: *Interface) void {
-    ui.deferred_len = 0;
     ui.selected = 0;
     ui.top = 0;
     ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
+    ui.query = .parse(ui.prompt.text());
+    ui.query_error = null;
     ui.startSearch();
 }
 
@@ -517,10 +515,9 @@ fn queryChanged(ui: *Interface) void {
 /// it is doing. An empty query only stops it.
 fn startSearch(ui: *Interface) void {
     const s = &ui.search;
-    const text = ui.prompt.text();
+    const text = if (ui.query_error == null) ui.prompt.text() else "";
     ui.generation += 1;
-    ui.searching = !ui.queryIsEmpty();
-    ui.search_again = false;
+    ui.searching = !ui.query.isEmpty();
 
     s.mutex.lockUncancelable(ui.io);
     s.canceled.store(true, .monotonic);
@@ -541,12 +538,12 @@ fn listRows(ui: *const Interface) usize {
 /// How many lines the list holds: every line for an empty query, and the
 /// hits on display otherwise.
 fn listLen(ui: *const Interface) usize {
-    if (!ui.queryIsEmpty()) return ui.hits.items.len;
+    if (!ui.showsAllLines()) return ui.hits.items.len;
     return std.math.cast(usize, ui.store.lineCount()) orelse std.math.maxInt(usize);
 }
 
 fn lineAt(ui: *const Interface, row: usize) ?LineIndex {
-    if (ui.queryIsEmpty()) return ui.store.nth(row);
+    if (ui.showsAllLines()) return ui.store.nth(row);
     return if (row < ui.hits.items.len) ui.hits.items[row].line() else null;
 }
 
@@ -559,7 +556,7 @@ fn scrollToSelected(ui: *Interface) void {
 fn draw(ui: *Interface) !void {
     const w = &ui.out.interface;
     const cols: usize = ui.size.cols;
-    const empty = ui.queryIsEmpty();
+    const empty = ui.showsAllLines();
     // Between frames the cursor rests on the prompt's row. Every move within
     // a frame is relative to it, since the rows may be anywhere in the window.
     try w.writeAll(style.begin_frame);
@@ -604,7 +601,6 @@ fn draw(ui: *Interface) !void {
         try w.print(format, .{ cols - counter.len + 1, counter });
     }
 
-    const query: match.Query = .parse(ui.prompt.text());
     var positions: [match.max_terms * match.max_term_len]u32 = undefined;
     // Finding a line by its place in the input walks the chunks, so only the
     // first one is found that way.
@@ -615,10 +611,12 @@ fn draw(ui: *Interface) !void {
         const item = ui.top + row;
         const found_line = if (empty) next_in_input else ui.lineAt(item);
         var shown: Row = .{};
-        if (found_line) |index| {
+        if (ui.query_error) |message| {
+            if (row == 0) shown.line = message;
+        } else if (found_line) |index| {
             if (empty) next_in_input = ui.store.after(index);
             const line = ui.store.line(index);
-            const found = if (empty) 0 else ui.matcher.positions(&query, line, &positions);
+            const found = if (empty) 0 else ui.matcher.positions(&ui.query, line, &positions);
             std.mem.sortUnstable(u32, positions[0..found], {}, std.sort.asc(u32));
             shown = .{
                 .line = line,
@@ -825,4 +823,136 @@ test "bytes that are not text are replaced" {
     // U+009B, which some terminals take as the start of a command.
     try expectClipped("a" ++ r ++ "2J", "a\xc2\x9b2J", &.{}, 0, 80);
     try testing.expectEqual(3, columns("a\xffb"));
+}
+
+const TestInterface = struct {
+    store: Store,
+    ui: Interface,
+
+    fn init(t: *TestInterface, text: []const u8) !void {
+        t.store = try .init(testing.allocator);
+        t.ui = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .store = &t.store,
+            .size = .{ .cols = 80, .rows = 30 },
+            .height = .default,
+            .rows = 12,
+            .history = false,
+            .terminal = undefined,
+            .out = undefined,
+            .events = undefined,
+            .prompt = .init(text),
+            .matcher = undefined,
+        };
+        t.ui.queryChanged();
+    }
+
+    fn deinit(t: *TestInterface) void {
+        const ui = &t.ui;
+        ui.deferred.deinit(ui.gpa);
+        ui.hits.deinit(ui.gpa);
+        ui.marks.deinit(ui.gpa);
+        ui.search.hits.deinit(ui.gpa);
+        t.store.deinit();
+    }
+
+    fn searchNow(t: *TestInterface) !void {
+        const ui = &t.ui;
+        const s = &ui.search;
+        try testing.expect(s.pending);
+        s.pending = false;
+        s.canceled.store(false, .monotonic);
+        var finder: Searcher = try .init(ui.gpa, ui.io, &t.store, 1);
+        defer finder.deinit();
+        var set: Searcher.MatchSet = .{};
+        defer set.deinit(ui.gpa);
+        const found = (try finder.search(&ui.query, null, &set, s.limit, false, &s.canceled)).?;
+        s.hits.clearRetainingCapacity();
+        try s.hits.appendSlice(ui.gpa, found);
+        s.fresh = true;
+        s.hits_generation = s.generation;
+        s.match_count = set.count;
+        s.examined = set.examined;
+    }
+
+    fn selected(t: *TestInterface, event: Event, expected: []const u8) !void {
+        const result = (try t.ui.handle(event)).?;
+        try testing.expectEqual(1, result.accepted.len);
+        try testing.expectEqualStrings(expected, t.store.line(result.accepted[0]));
+    }
+};
+
+test "Enter waits for input already received when a previous search finishes" {
+    for ([_]bool{ true, false }) |finished| {
+        var t: TestInterface = undefined;
+        try t.init("new");
+        defer t.deinit();
+        try t.store.append("old\n");
+        try t.searchNow();
+        try t.store.append("new\n");
+        _ = try t.ui.handle(.lines_arrived);
+        if (finished) _ = try t.ui.handle(.input_done);
+        try testing.expect(try t.ui.handleKey(.enter) == null);
+        try testing.expect(try t.ui.handle(.search_done) == null);
+        try testing.expect(t.ui.searching);
+        try t.searchNow();
+        if (!finished) {
+            try t.store.append("newer\n");
+            _ = try t.ui.handle(.lines_arrived);
+        }
+        try t.selected(.search_done, "new");
+    }
+}
+
+test "a mark waits for its own query before later edits and Enter" {
+    var t: TestInterface = undefined;
+    try t.init("a");
+    defer t.deinit();
+    try t.store.append("a\nab\n");
+    _ = try t.ui.handle(.input_done);
+    try t.searchNow();
+    for ([_]input.Key{ .tab, input.parse("b").key[0], .enter }) |key| {
+        try testing.expect(try t.ui.handleKey(key) == null);
+    }
+    try testing.expectEqualStrings("a", t.ui.prompt.text());
+    try testing.expect(try t.ui.handle(.search_done) == null);
+    try testing.expectEqualStrings("ab", t.ui.prompt.text());
+    try t.searchNow();
+    try t.selected(.search_done, "a");
+}
+
+test "navigation waits for first input without dropping keys or cancellation" {
+    for ([_]bool{ true, false }) |cancel| {
+        var t: TestInterface = undefined;
+        try t.init("");
+        defer t.deinit();
+        for (0..50) |_| _ = try t.ui.handleKey(.down);
+        _ = try t.ui.handleKey(.enter);
+        if (cancel) {
+            try testing.expect((try t.ui.handleKey(.cancel)).? == .canceled);
+        } else {
+            for (0..50) |_| try t.store.append("old\n");
+            try t.store.append("chosen\nlater\n");
+            try t.selected(.lines_arrived, "chosen");
+        }
+    }
+}
+
+test "the chosen line survives a batch larger than the result limit" {
+    var t: TestInterface = undefined;
+    try t.init("a");
+    defer t.deinit();
+    try t.store.append("ba\nca\n");
+    try t.searchNow();
+    _ = try t.ui.handle(.search_done);
+    _ = try t.ui.handleKey(.down);
+    for (0..min_limit + 2) |_| try t.store.append("a\n");
+    _ = try t.ui.handle(.lines_arrived);
+    try t.searchNow();
+    _ = try t.ui.handleKey(.enter);
+    try testing.expect(try t.ui.handle(.search_done) == null);
+    try testing.expect(t.ui.limit > min_limit);
+    try t.searchNow();
+    try t.selected(.search_done, "ca");
 }

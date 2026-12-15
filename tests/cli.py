@@ -58,6 +58,26 @@ class Cli(unittest.TestCase):
             self.assertTrue(chunk, screen[-400:])
             screen.extend(chunk)
 
+    def accept(self, keys, expected):
+        os.write(self.master, keys + b"\r")
+        self.wait_for(b"\x1b[?7h")
+        self.assertEqual(self.child.wait(timeout=10), 0)
+        self.assertEqual(self.child.stdout.read(), expected)
+
+    def test_burst(self):
+        self.start()
+        self.feed(b"a\nab\n")
+        self.wait_for(b"2/2")
+        self.accept(b"a\tb", b"a\n")
+
+    def test_resize(self):
+        self.start("--height", "5", rows=4)
+        self.feed(b"".join(b"line%d\n" % i for i in range(50)))
+        self.wait_for(b"line2")
+        self.resize(30)
+        self.wait_for(b"line3")
+        self.accept(b"\x1b[6~", b"line4\n")
+
     def test_blocked_output(self):
         self.start()
         self.feed(b"x" * (2 * 1024 * 1024) + b"\n")

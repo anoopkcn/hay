@@ -84,7 +84,7 @@ Matches are listed best first. A match scores higher when its characters start a
 | Ctrl-W | Delete the word before the cursor. |
 | Ctrl-L | Draw the interface again, for when other output has written over it. |
 
-Marks survive changes to the query, and marked lines are printed in input order.
+Marks survive changes to the query, and marked lines are printed in input order. When you move to a line, the cursor follows that line as more results arrive. Editing the query returns the cursor to the best match.
 
 ### Options
 
