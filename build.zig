@@ -4,7 +4,11 @@ const package = @import("build.zig.zon");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // "zig build --release" builds for speed.
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const optimize = switch (b.graph.release_mode) {
+        .safe => .safe,
+        .small => .small,
+        else => b.standardOptimizeOption(.{ .preferred_optimize_mode = .fast }),
+    };
 
     // The version is set in build.zig.zon, and "hay version" prints it.
     const options = b.addOptions();
