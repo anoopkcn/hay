@@ -151,10 +151,18 @@ fn run(init: std.process.Init) !void {
         return;
     }
 
-    // The process exits right after printing, so nothing is freed.
+    var query: match.Query = .parse(options.filter orelse "");
+    query.history = options.history;
+    if (options.filter != null and query.isEmpty()) {
+        const printed = copyInput(io, out) catch |err| switch (err) {
+            error.WriteFailed => writeFailed(&stdout),
+            else => |e| return e,
+        };
+        out.flush() catch writeFailed(&stdout);
+        std.process.exit(if (printed) 0 else exit_no_match);
+    }
     var store: Store = try .init(gpa);
-
-    const text = options.filter orelse {
+    if (options.filter == null) {
         if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
         const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history);
         const outcome = finder catch |err| switch (err) {
@@ -173,7 +181,7 @@ fn run(init: std.process.Init) !void {
             .nothing => std.process.exit(exit_no_match),
             .canceled => std.process.exit(exit_canceled),
         }
-    };
+    }
     // The store maps a regular file, and loses pages of it when another
     // process cuts the file short. Reading one of those raises this signal.
     const action: posix.Sigaction = .{
@@ -184,7 +192,7 @@ fn run(init: std.process.Init) !void {
     posix.sigaction(.BUS, &action, null);
     try store.readAll(io, .stdin());
 
-    const printed = filter(gpa, io, &store, text, options.history, out) catch |err| switch (err) {
+    const printed = filter(gpa, io, &store, &query, out) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
@@ -202,30 +210,34 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
     }
 }
 
-/// Prints the lines that match `text`, best first, or every line in input
-/// order when the query is empty. `history` ranks them as shell history.
-/// Returns how many lines it printed.
+fn copyInput(io: Io, out: *Io.Writer) !bool {
+    var last: ?u8 = null;
+    while (true) {
+        const input = out.unusedCapacitySlice();
+        const n = Io.File.stdin().readStreaming(io, &.{input}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (n == 0) continue;
+        last = input[n - 1];
+        out.advance(n);
+        try out.flush();
+    }
+    if (last == null) return false;
+    if (last.? != '\n') try out.writeByte('\n');
+    return true;
+}
+
 fn filter(
     gpa: Allocator,
     io: Io,
     store: *const Store,
-    text: []const u8,
-    history: bool,
+    query: *const match.Query,
     out: *Io.Writer,
 ) !u64 {
-    var query: match.Query = .parse(text);
-    query.history = history;
-    if (query.isEmpty()) {
-        for (store.chunkSlice()) |chunk| {
-            for (0..chunk.count.raw) |i| {
-                try out.writeAll(chunk.line(i));
-                try out.writeByte('\n');
-            }
-        }
-        return store.lineCount();
-    }
-
-    var searcher: Searcher = try .init(gpa, io, store, 0);
+    if (store.lineCount() == 0) return 0;
+    const workers = @min(store.chunkSlice().len, std.Thread.getCpuCount() catch 1);
+    var searcher: Searcher = try .init(gpa, io, store, workers);
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.
     searcher.use_masks = false;
@@ -233,7 +245,7 @@ fn filter(
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
-    const hits = (try searcher.search(&query, null, &set, everything, false, &canceled)).?;
+    const hits = (try searcher.search(query, null, &set, everything, false, &canceled)).?;
     // Ranked hits name lines all over the input, and each was a cache miss
     // that the copy had to wait for. Asking for a line this many hits ahead
     // lets the misses overlap, which nearly halved the time of the loop.

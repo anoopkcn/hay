@@ -104,6 +104,8 @@ With `--filter`, hay needs no terminal, which makes it usable in scripts:
 fd | hay --filter 'zig std mem' | head
 ```
 
+An empty or spaces-only filter copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
+
 ### Exit status
 
 | Status | Meaning |
