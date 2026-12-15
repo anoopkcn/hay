@@ -203,7 +203,7 @@ zig build bench -- <file> [query...]     # time searches over a file of lines
 zig build release                        # pack a binary for each platform in zig-out/releases
 ```
 
-The source is in `src`, and each file starts with a comment that says what it holds.
+The source is in `src`. After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
 
 To publish a release, set the version in `build.zig.zon` and push a tag of the same version, such as `v0.2.0`. The release workflow runs the tests, builds the archives and attaches them to a GitHub release, which is where `install.sh` gets them.
 

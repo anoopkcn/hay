@@ -25,3 +25,6 @@ jobs:
 
       - name: Build hay
         run: zig build
+
+      - name: Check the CLI and installer
+        run: python3 -I tests/cli.py zig-out/bin/hay
