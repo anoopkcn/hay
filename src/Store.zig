@@ -254,6 +254,29 @@ fn seek(file: Io.File, offset: u64, from: enum { start, current }) ?u64 {
     }
 }
 
+const Newlines = struct {
+    bytes: []const u8,
+    at: usize,
+    mask: u64 = 0,
+
+    inline fn next(it: *Newlines) ?usize {
+        while (it.mask == 0) {
+            if (it.at + block_len > it.bytes.len) {
+                const end = std.mem.findScalarPos(u8, it.bytes, it.at, '\n') orelse return null;
+                it.at = end + 1;
+                return end;
+            }
+            const Block = @Vector(block_len, u8);
+            const block: Block = it.bytes[it.at..][0..block_len].*;
+            it.mask = @bitCast(block == @as(Block, @splat('\n')));
+            it.at += block_len;
+        }
+        const index = it.at - block_len + @ctz(it.mask);
+        it.mask &= it.mask - 1;
+        return index;
+    }
+};
+
 /// What the tasks that split a mapped file share.
 const Split = struct {
     gpa: Allocator,
@@ -283,17 +306,15 @@ const Split = struct {
         // after the byte before the piece.
         var line_start: usize = 0;
         if (piece > 0) {
-            const newline = std.mem.findScalarPos(u8, bytes, piece_start - 1, '\n') orelse return;
+            const newline = std.mem.findScalarPos(u8, bytes[0..piece_end], piece_start - 1, '\n') orelse return;
             line_start = newline + 1;
         }
         if (line_start >= piece_end) return;
 
-        // A search for each newline is 10% slower here than the scan by
-        // blocks in `commit`, and much shorter.
         const chunks = &split.pieces[piece];
         var open: ?*Chunk = null;
-        var at = line_start;
-        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |newline| {
+        var newlines: Newlines = .{ .bytes = bytes, .at = line_start };
+        while (newlines.next()) |newline| {
             const c = open orelse c: {
                 try chunks.ensureUnusedCapacity(split.gpa, 1);
                 const c = try Chunk.create(split.gpa, bytes.ptr, line_start);
@@ -303,7 +324,6 @@ const Split = struct {
             line_start = newline + 1;
             open = if (c.addLine(line_start)) null else c;
             if (line_start >= piece_end) return;
-            at = line_start;
         }
     }
 };
@@ -347,7 +367,10 @@ fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
     s.chunk_count.store(@intCast(index), .release);
     _ = s.line_count.fetchAdd(lines, .release);
     s.used = len;
-    s.line_start = if (std.mem.findScalarLast(u8, slab[0..len], '\n')) |newline| newline + 1 else 0;
+    s.line_start = if (index == 0) 0 else last: {
+        const c = s.chunks[index - 1];
+        break :last c.offsets[c.offsets_set];
+    };
     s.open = null;
 }
 
@@ -390,20 +413,8 @@ pub fn writable(s: *Store) ![]u8 {
 pub fn commit(s: *Store, n: usize) !void {
     const slab = s.slabs.getLast();
     const end = s.used + n;
-    var at = s.used;
-    // Lines are short, so a search per line would mostly be overhead. One
-    // comparison finds every newline in a block of the input instead.
-    const Block = @Vector(block_len, u8);
-    while (at + block_len <= end) : (at += block_len) {
-        const block: Block = slab[at..][0..block_len].*;
-        var newlines: u64 = @bitCast(block == @as(Block, @splat('\n')));
-        while (newlines != 0) : (newlines &= newlines - 1) {
-            try s.addLine(slab, at + @ctz(newlines) + 1);
-        }
-    }
-    for (slab[at..end], at + 1..) |c, next_start| {
-        if (c == '\n') try s.addLine(slab, next_start);
-    }
+    var newlines: Newlines = .{ .bytes = slab[0..end], .at = s.used };
+    while (newlines.next()) |newline| try s.addLine(slab, newline + 1);
     s.used = end;
     s.publish();
 }
@@ -589,5 +600,27 @@ test "a mapped file gives the same lines as input that is read" {
         for (0..read.lineCount()) |n| {
             try testing.expectEqualStrings(read.line(read.nth(n).?), mapped.line(mapped.nth(n).?));
         }
+    }
+}
+
+test "mapped input preserves lines spanning many boundaries and the last offset" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]?usize{ null, 0, 62, 63, 64, 65, 4095, 4096 }) |boundary| {
+        var bytes: [4097]u8 = @splat('x');
+        if (boundary) |at| bytes[at] = '\n';
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "lines", .data = &bytes });
+        const file = try tmp.dir.openFile(testing.io, "lines", .{});
+        defer file.close(testing.io);
+        var mapped: Store = try .init(testing.allocator);
+        defer mapped.deinit();
+        mapped.piece_len = 64;
+        try mapped.readAll(testing.io, file);
+        const first = boundary orelse bytes.len;
+        try testing.expectEqualStrings(bytes[0..first], mapped.line(mapped.nth(0).?));
+        if (first + 1 < bytes.len) {
+            try testing.expectEqual(2, mapped.lineCount());
+            try testing.expectEqualStrings(bytes[first + 1 ..], mapped.line(mapped.nth(1).?));
+        } else try testing.expectEqual(1, mapped.lineCount());
     }
 }
