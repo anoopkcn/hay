@@ -4,14 +4,10 @@
 //! word starts and for consecutive characters, and affine gap penalties. The
 //! scoring pass is a dynamic program computed one row per term character,
 //! with the columns of a row computed in parallel, in the style of frizbee.
-//!
-//! Every function that takes a line assumes that `pad` readable bytes follow
-//! it, because the vector loops read past the end of the line.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// Readable bytes the matcher assumes after the end of every line.
 pub const pad = 64;
 pub const max_term_len = 64;
 pub const max_terms = 8;
@@ -233,20 +229,31 @@ const Span = struct {
     end: u32 = 0,
 };
 
-fn loadScan(hay: []const u8, at: usize) Scan {
-    return hay.ptr[at..][0..scan_len].*;
+fn loadBytes(comptime len: usize, bytes: []const u8) @Vector(len, u8) {
+    if (bytes.len >= len) return bytes[0..len].*;
+    var tail: [len]u8 = @splat(0);
+    @memcpy(tail[0..bytes.len], bytes);
+    return tail;
 }
 
-/// The mask of the first `n` lanes of a scan vector.
-fn firstLanes(n: usize) ScanMask {
-    return if (n >= scan_len) ~@as(ScanMask, 0) else (@as(ScanMask, 1) << @intCast(n)) - 1;
-}
+const ScanBlock = struct {
+    bytes: Scan,
+    skip: std.math.Log2Int(ScanMask),
 
-/// The lanes of `v` that match character `i` of the term.
-fn eqMask(v: Scan, t: *const Term, i: usize) ScanMask {
-    const fold: Scan = @splat(t.fold[i]);
-    const want: Scan = @splat(t.chars[i]);
-    return @bitCast((v | fold) == want);
+    fn matching(block: ScanBlock, char: u8, fold: u8) ScanMask {
+        const bytes = block.bytes | @as(Scan, @splat(fold));
+        const matched: ScanMask = @bitCast(bytes == @as(Scan, @splat(char)));
+        return matched >> block.skip;
+    }
+
+    fn eqMask(block: ScanBlock, t: *const Term, i: usize) ScanMask {
+        return block.matching(t.chars[i], t.fold[i]);
+    }
+};
+
+fn loadScan(hay: []const u8, at: usize) ScanBlock {
+    const start = @min(at, hay.len -| scan_len);
+    return .{ .bytes = loadBytes(scan_len, hay[start..]), .skip = @intCast(at - start) };
 }
 
 /// The reject scan. Finds the term's characters in order, one vector of the
@@ -256,9 +263,9 @@ fn locateTerm(t: *const Term, hay: []const u8, span: *Span) bool {
     var at: usize = 0;
     scan: while (at < hay.len) : (at += scan_len) {
         const v = loadScan(hay, at);
-        var live = firstLanes(hay.len - at);
+        var live: ScanMask = ~@as(ScanMask, 0);
         while (true) {
-            const hits = eqMask(v, t, i) & live;
+            const hits = v.eqMask(t, i) & live;
             if (hits == 0) break;
             const lane = @ctz(hits);
             span.first[i] = @intCast(at + lane);
@@ -277,7 +284,7 @@ fn findEnd(t: *const Term, hay: []const u8, span: *Span) void {
     const last = t.len - 1;
     var at: usize = (hay.len - 1) / scan_len * scan_len;
     while (true) : (at -= scan_len) {
-        const hits = eqMask(loadScan(hay, at), t, last) & firstLanes(hay.len - at);
+        const hits = loadScan(hay, at).eqMask(t, last);
         if (hits != 0) {
             span.end = @intCast(at + scan_len - @clz(hits));
             return;
@@ -292,9 +299,9 @@ fn locateLast(t: *const Term, hay: []const u8, span: *Span) void {
     var at: usize = (hay.len - 1) / scan_len * scan_len;
     while (true) : (at -= scan_len) {
         const v = loadScan(hay, at);
-        var live = firstLanes(hay.len - at);
+        var live: ScanMask = ~@as(ScanMask, 0);
         while (true) {
-            const hits = eqMask(v, t, i - 1) & live;
+            const hits = v.eqMask(t, i - 1) & live;
             if (hits == 0) break;
             const lane = scan_len - 1 - @as(usize, @clz(hits));
             span.last[i - 1] = @intCast(at + lane);
@@ -320,11 +327,16 @@ const Scored = struct {
 /// The score of a one-character term: its best-placed occurrence, the first
 /// of which is at `first`. The file name starts at `name_start`.
 fn scoreSingle(t: *const Term, hay: []const u8, first: usize, name_start: usize) Scored {
+    const single = bestSingle(t, hay, first);
+    return .{ .score = single.score, .in_name = single.at >= name_start };
+}
+
+fn bestSingle(t: *const Term, hay: []const u8, first: usize) struct { score: u32, at: usize } {
     var best: u8 = 0;
     var best_at = first;
     var at = first;
     scan: while (at < hay.len) : (at += scan_len) {
-        var hits = eqMask(loadScan(hay, at), t, 0) & firstLanes(hay.len - at);
+        var hits = loadScan(hay, at).eqMask(t, 0);
         while (hits != 0) : (hits &= hits - 1) {
             const position = at + @ctz(hits);
             const bonus = bonusAt(hay, position);
@@ -335,7 +347,7 @@ fn scoreSingle(t: *const Term, hay: []const u8, first: usize, name_start: usize)
             if (best == max_bonus) break :scan;
         }
     }
-    return .{ .score = score_match + 2 * @as(u32, best), .in_name = best_at >= name_start };
+    return .{ .score = score_match + 2 * @as(u32, best), .at = best_at };
 }
 
 /// Rows are indexed by window column plus `guard`, because a row reads the
@@ -418,12 +430,9 @@ fn fillWindow(t: *const Term, hay: []const u8, start: usize, end: usize, s: *Scr
     var j: usize = 0;
     while (j < w) : (j += native_len) {
         const at = start + j;
-        const v: Bytes = hay.ptr[at..][0..native_len].*;
+        const v = loadBytes(native_len, hay[at..]);
         // The start of the line counts as following whitespace.
-        const prev: Bytes = if (at == 0)
-            std.simd.shiftElementsRight(v, 1, ' ')
-        else
-            hay.ptr[at - 1 ..][0..native_len].*;
+        const prev = std.simd.shiftElementsRight(v, 1, if (at == 0) ' ' else hay[at - 1]);
         s.bonus[j..][0..native_len].* = bonusVec(prev, v);
         const upper = inRange(v, 'A', 26);
         const fold = if (t.case_sensitive) splat(0) else @select(u8, upper, splat(0x20), splat(0));
@@ -703,13 +712,11 @@ fn pathOf(hay: []const u8) []const u8 {
 
 /// Where the file name starts in a path: after its last "/", or at 0.
 fn nameStart(path: []const u8) usize {
-    const slash: Scan = @splat('/');
     var at = path.len;
     while (at > 0) {
         // The block that holds the last byte not looked at yet.
         at = (at - 1) / scan_len * scan_len;
-        const found: ScanMask = @bitCast(loadScan(path, at) == slash);
-        const hits = found & firstLanes(path.len - at);
+        const hits = loadScan(path, at).matching('/', 0);
         if (hits != 0) return at + scan_len - @clz(hits);
     }
     return 0;
@@ -932,16 +939,12 @@ fn fileNameBonus(
 fn termPositions(t: *const Term, hay: []const u8, s: *Scratch, positions: []u32) ?u32 {
     var span: Span = .{};
     if (!locateTerm(t, hay, &span)) return null;
-    findEnd(t, hay, &span);
     if (t.len == 1) {
-        // Any occurrence with the best bonus will do: take the first.
-        var best: usize = span.first[0];
-        for (span.first[0]..span.end) |p| {
-            if (t.eql(0, hay[p]) and bonusAt(hay, p) > bonusAt(hay, best)) best = p;
-        }
-        positions[0] = @intCast(best);
-        return score_match + 2 * @as(u32, bonusAt(hay, best));
+        const single = bestSingle(t, hay, span.first[0]);
+        positions[0] = @intCast(single.at);
+        return single.score;
     }
+    findEnd(t, hay, &span);
     if (!fitsScoringPass(t, &span)) {
         greedyPositions(t, hay, &span, positions);
         return scorePositions(hay, positions);
@@ -1010,7 +1013,6 @@ fn termPositions(t: *const Term, hay: []const u8, s: *Scratch, positions: []u32)
 
 const testing = std.testing;
 
-/// Copies a line into a buffer with the padding the matcher requires.
 const Padded = struct {
     buf: [4096 + pad]u8 = @splat(0xaa),
     len: usize = 0,
@@ -1306,5 +1308,21 @@ test "a line mask never rejects a matching line" {
         try testing.expect(q.mask & lineMask(p.line()) == q.mask);
         var matcher: Matcher = .{};
         try testing.expect(matcher.score(&q, p.line()) != null);
+    }
+}
+
+test "vector tails stop at every line boundary" {
+    var buf: [3 * scan_len]u8 = @splat('z');
+    var matcher: Matcher = .{};
+    const query = Query.parse("az");
+    const miss = Query.parse("zz");
+    for (2..buf.len) |len| {
+        const line = buf[0..len];
+        @memset(line, 'a');
+        line[len - 1] = 'z';
+        try testing.expect(matcher.locate(&query, line));
+        try testing.expectEqual(len - 1, matcher.spans[0].first[1]);
+        try testing.expect(!matcher.locate(&miss, line));
+        try testing.expectEqual(matcher.scoreReference(&query, line), matcher.score(&query, line));
     }
 }
