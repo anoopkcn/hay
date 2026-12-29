@@ -10,7 +10,69 @@ hay src/main.zig -l main
 git ls-files | hay
 ```
 
-hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone. It trades features for a small code base and fast searches, and it does not aim to be compatible with fzf's flags or ranking. It uses only Zig's standard library and runs on macOS and Linux.
+hay uses only Zig's standard library and runs on macOS and Linux. It takes inspiration from [fzf](https://github.com/junegunn/fzf) and keeps the [feature set](#what-hay-leaves-out) small. The two tools use different flags and can rank the same matches differently.
+
+## Performance
+
+Each command read the same file of 1,000,000 generated ASCII paths (81,040,519 bytes) on stdin and printed every match to `/dev/null`. Times are medians of 12 runs from process startup to exit. They exclude directory scans and interactive use.
+
+| Search | Matches | hay 0.5.1 (source) | [rg 16.0.0](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) | [fzf 0.77.0](https://github.com/junegunn/fzf/releases/tag/v0.77.0) |
+|---|---:|---:|---:|---:|
+| Literal `main` | 125,000 | 10.2 ms | 13.1 ms | 155.0 ms |
+| Literal `module-987654` | 1 | 8.1 ms | 9.4 ms | 99.3 ms |
+| Literal `main`, ignoring case | 375,000 | 14.1 ms | 28.0 ms | 351.1 ms |
+| Fuzzy `srcmain` | 375,000 | 16.6 ms | N/A | 292.4 ms |
+| Fuzzy `main zig` | 125,000 | 10.6 ms | N/A | 142.6 ms |
+| Fuzzy `987654` | 57 | 7.2 ms | N/A | 37.6 ms |
+
+Literal searches produced identical output byte for byte. For fuzzy searches, the benchmark sorted the output to verify that the same lines matched, then timed each tool with its own ranking. The table shows N/A for ripgrep because it does not rank fuzzy matches.
+
+The tests ran on 2026-12-29 on a 12-core Apple M6 running macOS 27.3. The source build used `zig build --release` with Zig 0.17.1 at commit `82cb491`. The other columns use the latest macOS arm64 release binaries available that day.
+
+<details>
+<summary>Reproduce the comparison</summary>
+
+Generate the input in an empty directory with Python 3.
+
+```sh
+python3 - <<'PY' > paths.txt
+names = ["main.zig", "utils.py", "README.md", "Main_test.txt",
+         "search.zig", "a=hello.py", "server.go", "doMAIN.rs"]
+for i in range(1_000_000):
+    print(f"project-{i % 101}/src/packages/module-{i:06d}/lib/subdirectory/"
+          f"component-{i % 27}/v1/{names[i % 8]}")
+PY
+```
+
+Replace `QUERY` with the text from the table. Quote queries that contain spaces. Clear any `FZF_*` and `RIPGREP_*` environment settings. After checking the output, run each command once to warm up, then time 12 rounds with `< paths.txt > /dev/null`. Rotate which command runs first in each round.
+
+| Tool | Literal | Literal, ignoring case | Ranked fuzzy |
+|---|---|---|---|
+| hay (source) | `hay -lp QUERY` | `hay -ilp QUERY` | `hay -p QUERY` |
+| rg | `rg --no-config -F QUERY` | `rg --no-config -Fi QUERY` | N/A |
+| fzf | `fzf -e +x +i +s -f QUERY` | `fzf -e +x -i +s -f QUERY` | `fzf -f QUERY` |
+
+</details>
+
+### How hay searches
+
+For a ranked fuzzy search, hay can map a regular input file into memory. Input from a pipe does not get that benefit. Hay searches across CPU cores and uses vector instructions to compare 32 or 64 bytes at a time. The picker keeps only the best results, so it can skip scoring lines that cannot reach the top of the list.
+
+When you extend a fuzzy query, the interface searches the previous matches and any new lines. Where many lines need scoring, hay saves partial scores for the next keystroke. It can reuse them when you append one ASCII character to a single ASCII term without changing case sensitivity.
+
+The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot reuse a score or allocate space. Caching preserves the result order. Literal searches and `--print` leave the cache off.
+
+## How hay compares with rg and fzf
+
+| Task | hay (current source) | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | [fzf](https://github.com/junegunn/fzf) |
+|---|---|---|---|
+| Pick a file under `src/` | `hay src` | `rg --files src` lists paths | `fzf --walker-root=src` |
+| Search file contents under `src/` | `hay src -g 'fn main'` opens a fuzzy picker | `rg -n 'fn main' src` prints matching lines | `rg -n 'fn main' src \| fzf` lets you pick from rg's matches |
+| Print lines containing `main` from stdin, in order | `hay -lp main` | `rg -F main` | `fzf -e +x +i +s -f main` |
+| Rank fuzzy matches from stdin | `hay -p srcmain` | No fuzzy ranking | `fzf -f srcmain` |
+| Search with a regular expression | No | `rg 'fn [a-z]+' src` | Use a command such as `rg` to supply matches |
+
+The [benchmarks](#performance) compare how quickly these tools search one million paths.
 
 ## Install
 
@@ -327,41 +389,6 @@ These features are left out on purpose, to keep hay small:
 - shell integration scripts, although a short function binds hay to Ctrl-R, as shown above
 
 The width of a character on screen comes from a short list of hand-written ranges, not from the full Unicode tables. East Asian scripts and the common emoji blocks are measured as two columns, and a wide symbol outside those blocks can be measured as one.
-
-## Performance
-
-hay is built to stay interactive on about a million lines. The fuzzy finder searches on all cores, compares 32 or 64 bytes of a line at a time with vector instructions, and scores only the lines that can still reach the best results.
-
-The table gives the time of one whole run in fuzzy filter mode, in which both tools read the input and rank every match.
-
-| Query | Matching lines | hay 0.2.1 | fzf 0.75.0 |
-|---|---|---|---|
-| `m` | 928,784 | 21 ms | 668 ms |
-| `main` | 653,567 | 24 ms | 545 ms |
-| `srcmain` | 455,897 | 22 ms | 422 ms |
-| `zig std mem` | 69,171 | 9 ms | 184 ms |
-| `README` | 5,156 | 6 ms | 45 ms |
-| `qzxjkv` | 2 | 6 ms | 40 ms |
-
-These times were measured on 2026-11-23 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
-
-Both tools read the input from a file here. For a ranked fuzzy search, hay maps the file into memory. This saved about 9 ms per run. Input from a pipe does not get that benefit.
-
-The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes at most 9 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
-
-When you extend a fuzzy query, the interface searches the previous matches and any new lines. Where many lines need scoring, hay saves partial scores for the next keystroke. It can reuse them when you append one ASCII character to a single ASCII term without changing case sensitivity.
-
-The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot reuse a score or allocate space. Caching preserves the result order. Literal searches and `--print` leave the cache off.
-
-To compare literal search with ripgrep, build hay for speed and give both tools the same text file on stdin. The `-F` flag tells ripgrep to treat the search text literally.
-
-```sh
-zig build --release
-time zig-out/bin/hay -lp main < paths.txt > /dev/null
-time rg --no-config -F main < paths.txt > /dev/null
-time zig-out/bin/hay -ilp main < paths.txt > /dev/null
-time rg --no-config -Fi main < paths.txt > /dev/null
-```
 
 ## Development
 
