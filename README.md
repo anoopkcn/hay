@@ -6,6 +6,7 @@
 hay
 hay ~/develop -q main
 hay src -g rdcfg
+hay src/main.zig -l main
 git ls-files | hay
 ```
 
@@ -45,7 +46,7 @@ hay is tested on an Apple Silicon Mac and on x86_64 Linux.
 
 ## Usage
 
-Run `hay` in a terminal to pick a file under the current directory. Put a directory path first to list its files. Add `-g` to search their contents.
+Run `hay` in a terminal to pick a file under the current directory. Put a path first to choose where to search. A directory lists file paths, and a file shows its lines. Add `-g` to search the contents of a directory.
 
 | Command | What opens in the picker |
 |---|---|
@@ -53,6 +54,7 @@ Run `hay` in a terminal to pick a file under the current directory. Put a direct
 | `hay nvim -q init` | The same paths with `init` in the prompt. |
 | `hay nvim -g` | Lines from files under `nvim/`. |
 | `hay nvim -g mytext` | Those lines with `mytext` in the prompt. |
+| `hay nvim/init.lua -g mytext` | Matches in `nvim/init.lua` only. You can also use `hay nvim/init.lua -q mytext`. |
 | `hay -g nvim` | Matches for `nvim` in files under the current directory. |
 
 For interactive searches and printed results, the text after `-g`, `-l`, `-i` or `-p` is a query, even when a file or directory has that name. Use `-q` to specify the query explicitly, as in `hay src -g -q -v` to search for `-v`. Use `./` for a path that starts with a dash.
@@ -80,7 +82,7 @@ Hay matches and prints the same paths. With `hay` or `hay .`, a result looks lik
 
 Hay skips hidden files and directories, symbolic links, special files and names containing a newline. It reads `.gitignore` files in the tree, including outside Git repositories. Inside a repository it also reads parent rules up to the repository root and the local `.git/info/exclude` file. Use `--hidden` to include dotfiles and `--no-ignore` to skip ignore rules. The two flags work independently.
 
-Hay scans directories in parallel. You can select a file as soon as it appears. Discovery order can change between runs, including the order of equally ranked paths. If hay cannot open the starting directory, it reports the error and exits with status 2. It skips subdirectories it lacks permission to open.
+Hay scans directories in parallel. You can select a file as soon as it appears. Discovery order can change between runs, including the order of equally ranked paths. If the starting path is missing or hay cannot open the starting directory, it reports the error and exits with status 2. It skips subdirectories it lacks permission to open.
 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
@@ -92,7 +94,7 @@ Hay searches each line independently. For example, `rdcfg` matches `readConfig(v
 
 Each result has the form `path:line:column:text`. The line number and the byte column of the first match both start at 1. For example, `src/main.zig:24:3:  readConfig(value)` points to the `r` after two spaces.
 
-Directory searches use the same hidden file and ignore rules as file search. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp`, each worker reads one file at a time. For repeated searches in an editor, use a [grep session](#grep-sessions).
+Directory searches use the same hidden file and ignore rules as file search. You can name a hidden or ignored file directly. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp`, each worker reads one file at a time. For repeated searches in an editor, use a [grep session](#grep-sessions).
 
 ### Literal search
 
@@ -148,7 +150,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 
 | Option | Meaning |
 |---|---|
-| `-g`, `--grep` | Search file contents in a directory. |
+| `-g`, `--grep` | Search file contents in a directory. A single file selects this mode automatically. |
 | `-q`, `--query <text>` | Set the query for the picker or for `--print`. |
 | `-l`, `--literal` | Match an exact substring and keep input order. |
 | `-i`, `--ignore-case` | Ignore ASCII case for fuzzy or literal matches. |
@@ -239,7 +241,7 @@ Keep the channel open while the picker is in use. Send the full query on each ed
 
 ### Grep sessions
 
-Start `hay . -gs` in your project. Send one JSON object per line. Use a new positive integer `id` for each request. The optional `limit` ranges from 1 to 128 and defaults to 128.
+Start `hay . -gs` for a project or `hay src/main.zig -s` for one file. Send one JSON object per line. Use a new positive integer `id` for each request. The optional `limit` ranges from 1 to 128 and defaults to 128.
 
 ```json
 {"id":1,"query":"rdcfg","limit":32}
@@ -256,6 +258,8 @@ The `line` and `column` fields start at 1. Each value in `matches` is a byte off
 Grep uses the same [query limits and error replies](#repeated-searches-from-neovim) as JSON file sessions.
 
 Send an empty query to cancel a search and get an empty page when loading finishes. Set `"refresh":true` on any request to check for saved edits, added or deleted files and changes to ignore rules. Hay reuses unchanged text and invalidates previous results when the file set or contents change.
+
+A session started with a file checks only that path on refresh. If the file disappears or a directory replaces it, the session returns no matches until a searchable file appears there again.
 
 Hay budgets 256 MiB for text and line indexes by default. File metadata, worker buffers and recent results use additional memory. Hay searches files beyond the budget from disk when needed, so a larger budget can make typing faster in a large tree. Try `hay ~/develop -gs --grep-memory 1024` for a 1 GiB budget. Use 0 to search all files from disk. Closing stdin ends the process and frees the cache.
 

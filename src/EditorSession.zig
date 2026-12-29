@@ -102,7 +102,7 @@ pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: Grep.Optio
     };
     defer reader.cancel(io);
     defer server.events.close(io);
-    try server.loop(source.prefix, source.options);
+    try server.loop(source);
 }
 
 fn invalidate(s: *EditorSession) void {
@@ -144,7 +144,7 @@ test "a path with invalid UTF-8 does not hide its neighbors in a JSON reply" {
 }
 
 fn startLoad(s: *EditorSession, source: Discovery, target: *Store) !void {
-    errdefer source.dir.close(s.io);
+    errdefer if (source.dir) |dir| dir.close(s.io);
     s.loader = try s.io.concurrent(load, .{ s, source, target });
 }
 
@@ -182,7 +182,7 @@ fn read(s: *EditorSession) void {
     }
 }
 
-fn loop(s: *EditorSession, root: []const u8, options: Discovery.Options) !void {
+fn loop(s: *EditorSession, root: Discovery) !void {
     var current: ?Command = null;
     var refresh = false;
     var eof = false;
@@ -213,7 +213,7 @@ fn loop(s: *EditorSession, root: []const u8, options: Discovery.Options) !void {
         const cmd = current orelse continue;
         if (refresh and s.loader == null) {
             if (s.grep == null) s.replacement = try .init(s.gpa);
-            const source = try Discovery.open(s.io, if (root.len == 0) "." else root, options);
+            const source = try root.reopen(s.io);
             if (s.grep) |*grep| {
                 if (try grep.refresh(source)) s.invalidate();
             } else {

@@ -35,7 +35,7 @@ const usage =
     \\Hay is a terminal fuzzy finder. Search file paths, file contents (-g)
     \\or lines from stdin as you type. Press Enter to print your selection.
     \\
-    \\Pass a directory to list its files or add -g to search their contents.
+    \\Pass a directory to list files or a file to search its lines.
     \\With no path, hay reads piped input or lists the current directory.
     \\Put the path first. You can omit -q after -g, -l, -i or -p.
     \\Combine flags as in -glp to print literal matches in files.
@@ -64,6 +64,7 @@ const usage =
     \\  -h, --help           Print this help.
     \\
     \\  hay src -g main           Search inside files under src.
+    \\  hay src/main.zig -q main  Search only src/main.zig.
     \\  hay -gilp main            Print literal matches, ignoring ASCII case.
     \\
     \\Use -q for a query starting with - and ./ for a path starting with -.
@@ -240,15 +241,16 @@ const Options = struct {
         return options;
     }
 
-    fn openFiles(options: Options, io: Io) !?Discovery {
+    fn openFiles(options: *Options, io: Io) !?Discovery {
         const path: ?[]const u8 = options.path orelse
             if (options.matching.content or options.command == .session or try Io.File.stdin().isTty(io)) "." else null;
         const source = if (path) |name| Discovery.open(io, name, options.files) catch |err|
             fail("cannot open '{s}': {t}", .{ name, err }) else null;
+        if (source != null and source.?.dir == null) options.matching.content = true;
         if (options.matching.content and options.matching.history) fail("--history cannot be used with file contents", .{});
-        if (options.max_file_size != null and !options.matching.content) fail("--max-file-size requires --grep", .{});
+        if (options.max_file_size != null and !options.matching.content) fail("--max-file-size requires a file or --grep", .{});
         if (options.grep_memory != null and (!options.matching.content or options.command != .session))
-            fail("--grep-memory requires --grep --session", .{});
+            fail("--grep-memory requires a file or --grep with --session", .{});
         return source;
     }
 };
@@ -278,7 +280,7 @@ fn run(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const options: Options = .parse(@ptrCast(args));
+    var options: Options = .parse(@ptrCast(args));
 
     var buffer: [64 * 1024]u8 = undefined;
     // Streaming, so that output goes where the file position is. A writer

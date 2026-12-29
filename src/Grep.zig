@@ -205,15 +205,21 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
     var queue: [128][]const u8 = undefined;
     var pool: Pool = .{ .gpa = gpa, .io = io, .sink = sink, .max_size = max_size, .jobs = .init(&queue), .canceled = canceled };
     var group: Io.Group = .init;
-    const n = @min(8, std.Thread.getCpuCount() catch 1);
-    try group.concurrent(io, Pool.run, .{&pool});
-    for (1..n) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    const single = switch (source) {
+        .tree => |tree| tree.dir == null,
+        .paths => |paths| paths.len == 1,
+    };
+    if (!single) {
+        const n = @min(8, std.Thread.getCpuCount() catch 1);
+        try group.concurrent(io, Pool.run, .{&pool});
+        for (1..n) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    }
     const result = switch (source) {
         .tree => |tree| tree.walk(gpa, io, &pool),
         .paths => |paths| pool.submit(paths),
     };
     pool.jobs.close(io);
-    try group.await(io);
+    if (single) pool.run() else try group.await(io);
     while (pool.jobs.getOneUncancelable(io)) |path| gpa.free(path) else |_| {}
     if (pool.failure) |err| return err;
     try result;

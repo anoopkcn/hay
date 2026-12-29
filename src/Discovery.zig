@@ -4,7 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ignore = @import("Ignore.zig");
 
-dir: Io.Dir,
+dir: ?Io.Dir,
 prefix: []const u8,
 options: Options,
 
@@ -14,6 +14,20 @@ pub const Options = struct {
 };
 
 pub fn open(io: Io, path: []const u8, options: Options) !Discovery {
+    return openDirectory(io, path, options) catch |err| {
+        if (err != error.NotDir) return err;
+        const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.NotFile;
+        return .{ .dir = null, .prefix = path, .options = options };
+    };
+}
+
+pub fn reopen(source: Discovery, io: Io) !Discovery {
+    if (source.dir == null) return source;
+    return openDirectory(io, if (source.prefix.len == 0) "." else source.prefix, source.options);
+}
+
+fn openDirectory(io: Io, path: []const u8, options: Options) !Discovery {
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     const trimmed = std.mem.trimEnd(u8, path, "/");
     return .{
@@ -49,11 +63,12 @@ fn ancestors(io: Io, arena: Allocator, path: []const u8) !?*const Ignore {
 }
 
 pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
-    defer source.dir.close(io);
+    const dir = source.dir orelse return sink.append(source.prefix);
+    defer dir.close(io);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const len = if (source.options.no_ignore) 0 else source.dir.realPath(io, &buf) catch 0;
+    const len = if (source.options.no_ignore) 0 else dir.realPath(io, &buf) catch 0;
     const root = std.mem.trimEnd(u8, buf[0..len], "/");
     const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
     const Pool = Workers(@TypeOf(sink));
@@ -71,7 +86,7 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     }
     var worker: Worker = .{};
     defer worker.deinit(gpa);
-    try pool.scan(&worker, source.dir, .{ .path = root, .ignore = ignore });
+    try pool.scan(&worker, dir, .{ .path = root, .ignore = ignore });
     if (pool.jobs.len == 0) return;
 
     var group: Io.Group = .init;
@@ -185,7 +200,7 @@ fn Workers(comptime Sink: type) type {
         }
 
         fn visit(pool: *Pool, w: *Worker, job: Job) !void {
-            const dir = pool.source.dir.openDir(pool.io, job.path[pool.root_len..], .{
+            const dir = pool.source.dir.?.openDir(pool.io, job.path[pool.root_len..], .{
                 .iterate = true,
                 .follow_symlinks = false,
             }) catch |err| switch (err) {

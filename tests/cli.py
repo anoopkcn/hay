@@ -207,6 +207,23 @@ class Cli(unittest.TestCase):
             self.wait_for(b"target:2:   readConfig")
             self.accept(b"", b"target:2:3:  readConfig(value)\n")
 
+    def test_file_picker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nvim"
+            root.mkdir()
+            (root / "init.lua").write_text("first\n  myText()\n")
+            (root / "other.lua").write_text("mytext\n")
+            self.start("nvim/init.lua", "-g", "mytext", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"nvim/init.lua:2:   myText()")
+            self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
+
+    def test_file_picker_without_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "init.lua").write_text("first\n  myText()\n")
+            self.start("init.lua", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"init.lua:1: first")
+            self.accept(b"mtxt", b"init.lua:2:3:  myText()\n")
+
     def test_directory_grep_picker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nvim"
@@ -240,6 +257,32 @@ class Cli(unittest.TestCase):
             self.wait_for(b"2/3")
             self.accept(b"", b"target:1:1:ab cd\n")
 
+    def test_print_file_and_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nvim"
+            root.mkdir()
+            (root / "init.lua").write_text("header\n  myText()\nmy-t-e-x-t\n")
+            (root / "other").write_text("mytext\n")
+            first = b"nvim/init.lua:2:3:  myText()\n"
+            second = b"nvim/init.lua:3:1:my-t-e-x-t\n"
+            for args, expected in [
+                (["nvim/init.lua", "-p", "-q", "mytext"], first + second),
+                (["nvim/init.lua", "-gp", "mytext"], first + second),
+                (["nvim/init.lua", "-ip", "MYTEXT"], first + second),
+                (["nvim/init.lua", "--literal", "--print", "myT"], first),
+                (["nvim/init.lua", "-p"], b"nvim/init.lua:1:1:header\nnvim/init.lua:2:1:  myText()\n" + second),
+                (["nvim", "-glp", "mytext"], b"nvim/other:1:1:mytext\n"),
+                (["nvim", "-gilp", "MYTEXT()"], first),
+            ]:
+                with self.subTest(args=args):
+                    out = subprocess.check_output([hay, *args], input=b"mytext\n", cwd=tmp, timeout=5)
+                    self.assertEqual(out, expected)
+            for args, code in [(["-p", "-S", "6"], 1), (["-p", "--history"], 2)]:
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, "nvim/init.lua", *args], cwd=tmp, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, code)
+                    self.assertEqual(result.stdout, b"")
+
     def test_literal_path_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("hello.txt", "HELLO.md", "H-e-l-l-o.txt"):
@@ -269,6 +312,30 @@ class Cli(unittest.TestCase):
                 self.assertIn("error", self.session_pages(child, 4, text + "a")[-1])
                 hits = self.session_pages(child, 5, "end")[-1]["results"]
                 self.assertEqual([r["path"] for r in hits], ["overflow"])
+
+    def test_single_file_session(self):
+        for memory in (0, 1):
+            with self.subTest(memory=memory), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / ".config"
+                target.write_text("a-b\n    abcd\nab\n")
+                (Path(tmp) / "other").write_text("ab\n")
+                with self.session(".config", "-ils", "-m", str(memory), cwd=tmp) as child:
+                    page = self.session_pages(child, 1, "AB")[-1]
+                    self.assertEqual([r["line"] for r in page["results"]], [2, 3])
+                    self.assertEqual(page["results"][0]["matches"], [4, 5])
+                    target.write_text("  AB\n")
+                    page = self.session_pages(child, 2, "AB", refresh=True)[-1]
+                    self.assertEqual(page["results"], [dict(path=".config", line=1, column=3,
+                                                           text="  AB", matches=[2, 3])])
+                    target.unlink()
+                    target.mkdir()
+                    (target / "new").write_text("AB\n")
+                    self.assertEqual(self.session_pages(child, 3, "AB", refresh=True)[-1]["results"], [])
+                    (target / "new").unlink()
+                    target.rmdir()
+                    target.write_text("AB again\n")
+                    page = self.session_pages(child, 4, "AB", refresh=True)[-1]
+                    self.assertEqual([r["text"] for r in page["results"]], ["AB again"])
 
     def test_grep_marks_keep_original_column(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -501,7 +568,7 @@ class Cli(unittest.TestCase):
                     result = subprocess.run([hay, *args], input=b"main\ncontent\n", cwd=tmp, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
                     self.assertEqual(result.stdout, expected)
-            for path in ["main", root / "main.zig"]:
+            for path in ["main", root / "main.zig" / "subdir"]:
                 result = subprocess.run([hay, path], input=b"main\n", cwd=tmp, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(b"cannot open", result.stderr)
