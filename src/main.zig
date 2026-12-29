@@ -27,7 +27,7 @@ pub const panic = std.debug.FullPanic(struct {
 
 const usage =
     \\Usage: hay [options] [directory]
-    \\       hay --version
+    \\       hay (-V | --version)
     \\
     \\Search file paths under the given directory. Without a directory,
     \\search piped or redirected lines. At a terminal or with -g or --session,
@@ -38,26 +38,27 @@ const usage =
     \\  -f, --filter <text>  Print fuzzy matches, best first.
     \\  -l, --literal <text> Print lines containing this text in input order.
     \\                       Matching is case-sensitive by default.
-    \\      --session        Scan once and read fuzzy queries from stdin.
+    \\  -s, --session        Scan once and read fuzzy queries from stdin.
     \\                       Print up to 128 paths per query and a blank line.
     \\                       Restart to refresh the file list.
     \\  -g, --grep           Search text inside files. Print path:line:column:text.
     \\                       With --session, exchange JSON lines with the editor.
-    \\      --max-file-size <bytes>  Skip larger files in grep (default 1048576).
-    \\      --grep-memory <MiB>      Grep session cache budget (default 256).
+    \\  -S, --max-file-size <bytes>  Skip larger files in grep (default 1048576).
+    \\  -m, --grep-memory <MiB>      Grep session cache budget (default 256).
     \\  -i, --ignore-case    Ignore ASCII case with --literal, as in -il main.
-    \\      --hidden         Include hidden files and directories.
-    \\      --no-ignore      Skip .gitignore and .git/info/exclude rules.
-    \\      --height <rows>  Draw on this many rows below the cursor, or on a
+    \\  -H, --hidden         Include hidden files and directories.
+    \\  -I, --no-ignore      Skip .gitignore and .git/info/exclude rules.
+    \\  -r, --height <rows>  Draw on this many rows below the cursor, or on a
     \\                       share of the window such as 40%, the default.
     \\                       100% takes the whole window.
-    \\      --history        Rank the lines as shell history, newest first:
+    \\  -R, --history        Rank the lines as shell history, newest first:
     \\                       ties go to the earlier line whatever its
     \\                       length, and paths earn no file name bonus.
-    \\      --version        Print the version.
+    \\  -V, --version        Print the version.
     \\  -h, --help           Print this help.
     \\
-    \\Use -- before a directory whose name starts with a dash.
+    \\Combine short options as in -gl test or -gil=test. Only one option
+    \\in a group can take a value. Use -- before a directory starting with -.
     \\Terminal matches appear in green. Set NO_COLOR or TERM=dumb to
     \\disable color.
     \\
@@ -91,39 +92,74 @@ const Options = struct {
 
     const Command = enum { interactive, query, filter, literal, session, version, help };
 
-    const Flag = enum { query, filter, literal, ignore_case, grep, max_file_size, grep_memory, session, height, history, hidden, no_ignore, help };
+    const Flag = enum { query, filter, literal, ignore_case, grep, max_file_size, grep_memory, session, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
-        .{ "-q", .query },
+        .{ "q", .query },
         .{ "--query", .query },
-        .{ "-f", .filter },
+        .{ "f", .filter },
         .{ "--filter", .filter },
-        .{ "-l", .literal },
+        .{ "l", .literal },
         .{ "--literal", .literal },
-        .{ "-i", .ignore_case },
+        .{ "i", .ignore_case },
         .{ "--ignore-case", .ignore_case },
-        .{ "-g", .grep },
+        .{ "g", .grep },
         .{ "--grep", .grep },
+        .{ "S", .max_file_size },
         .{ "--max-file-size", .max_file_size },
+        .{ "m", .grep_memory },
         .{ "--grep-memory", .grep_memory },
+        .{ "s", .session },
         .{ "--session", .session },
+        .{ "H", .hidden },
         .{ "--hidden", .hidden },
+        .{ "I", .no_ignore },
         .{ "--no-ignore", .no_ignore },
+        .{ "r", .height },
         .{ "--height", .height },
+        .{ "R", .history },
         .{ "--history", .history },
-        .{ "-h", .help },
+        .{ "V", .version },
+        .{ "--version", .version },
+        .{ "h", .help },
         .{ "--help", .help },
     });
+
+    fn setMode(options: *Options, command: Command) void {
+        if (options.command != .interactive) fail("use only one of -q, -f, -l and -s", .{});
+        options.command = command;
+    }
+
+    fn parseGroup(options: *Options, name: []const u8) ?Flag {
+        if (name.len < 2) fail("unknown option '{s}'. Try --help.", .{name});
+        const long = name[1] == '-';
+        var rest = if (long) name else name[1..];
+        var parameter: ?Flag = null;
+        var info: ?Flag = null;
+        while (rest.len != 0) {
+            const key = if (long) rest else rest[0..1];
+            rest = rest[key.len..];
+            const flag = flags.get(key) orelse fail("unknown option '{s}'. Try --help.", .{name});
+            switch (flag) {
+                .help, .version => info = flag,
+                .history => options.history = true,
+                .ignore_case => options.ignore_case = true,
+                .grep => options.grep = true,
+                .hidden => options.files.hidden = true,
+                .no_ignore => options.files.no_ignore = true,
+                .session => options.setMode(.session),
+                .query, .filter, .literal, .height, .max_file_size, .grep_memory => {
+                    if (parameter != null) fail("only one option in '{s}' can take a value", .{name});
+                    parameter = flag;
+                },
+            }
+        }
+        return info orelse parameter;
+    }
 
     /// Parses the command line, where a value follows its option or is
     /// joined to it with "=". Exits on an error.
     fn parse(args: []const []const u8) Options {
-        if (args.len <= 1) return .{};
-        const first = args[1];
-        if (std.mem.eql(u8, first, "--version")) {
-            if (args.len > 2) fail("--version takes no arguments", .{});
-            return .{ .command = .version };
-        }
         var options: Options = .{};
         var positional = false;
         var i: usize = 1;
@@ -142,38 +178,34 @@ const Options = struct {
             }
             const eq = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
-            const combined = std.mem.eql(u8, name, "-il");
-            if (combined) options.ignore_case = true;
-            const flag = if (combined) Flag.literal else flags.get(name) orelse
-                fail("unknown option '{s}'. Try --help.", .{arg});
-            const value = switch (flag) {
-                .query, .filter, .literal, .height, .max_file_size, .grep_memory => if (eq) |at| arg[at + 1 ..] else value: {
-                    i += 1;
-                    if (i == args.len) fail("{s} needs a value", .{name});
-                    break :value args[i];
-                },
-                else => if (eq != null) fail("{s} takes no value", .{name}) else "",
+            const flag = options.parseGroup(name) orelse {
+                if (eq != null) fail("{s} takes no value", .{name});
+                continue;
+            };
+            if (flag == .help or flag == .version) {
+                if (eq != null) fail("{s} takes no value", .{name});
+                if (flag == .version and args.len > 2) fail("--version takes no arguments", .{});
+                return .{ .command = if (flag == .help) .help else .version };
+            }
+            const value = if (eq) |at| arg[at + 1 ..] else value: {
+                i += 1;
+                if (i == args.len) fail("{s} needs a value", .{name});
+                break :value args[i];
             };
             switch (flag) {
-                .help => return .{ .command = .help },
-                .history => options.history = true,
-                .ignore_case => options.ignore_case = true,
-                .grep => options.grep = true,
                 inline .max_file_size, .grep_memory => |field| {
                     @field(options, @tagName(field)) = std.fmt.parseInt(u32, value, 10) catch
                         fail("{s} needs a nonnegative integer", .{name});
                 },
-                .hidden => options.files.hidden = true,
-                .no_ignore => options.files.no_ignore = true,
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                inline .query, .filter, .literal, .session => |mode| {
-                    if (options.command != .interactive) fail("use only one of -q, -f, -l and --session", .{});
+                inline .query, .filter, .literal => |mode| {
+                    options.setMode(@field(Command, @tagName(mode)));
                     if (mode == .literal and std.mem.findScalar(u8, value, '\n') != null)
                         fail("search text cannot contain a newline", .{});
-                    options.command = @field(Command, @tagName(mode));
                     options.query = value;
                 },
+                else => unreachable,
             }
         }
         if (options.ignore_case and options.command != .literal) fail("--ignore-case requires --literal", .{});
@@ -460,6 +492,34 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
     try std.testing.expect(!Options.parse(&.{"hay"}).history);
     try std.testing.expect(Options.parse(&.{ "hay", "--history", "-q", "x" }).history);
+}
+
+test "short flags combine in any order around one value" {
+    for ([_][]const u8{ "-gil", "-gli", "-igl", "-ilg", "-lgi", "-lig" }) |group| {
+        const options: Options = .parse(&.{ "hay", group, "-test", "src" });
+        try std.testing.expect(options.grep and options.ignore_case);
+        try std.testing.expectEqual(.literal, options.command);
+        try std.testing.expectEqualStrings("-test", options.query);
+        try std.testing.expectEqualStrings("src", options.directory.?);
+    }
+    const filtered: Options = .parse(&.{ "hay", "-HIf=x=y", "--", "-project" });
+    try std.testing.expect(filtered.files.hidden and filtered.files.no_ignore);
+    try std.testing.expectEqual(.filter, filtered.command);
+    try std.testing.expectEqualStrings("x=y", filtered.query);
+    try std.testing.expectEqualStrings("-project", filtered.directory.?);
+
+    const session: Options = .parse(&.{ "hay", "-gsm=512", "-S", "2048" });
+    try std.testing.expect(session.grep);
+    try std.testing.expectEqual(.session, session.command);
+    try std.testing.expectEqual(512, session.grep_memory.?);
+    try std.testing.expectEqual(2048, session.max_file_size.?);
+
+    const picker: Options = .parse(&.{ "hay", "-Rr", "60%", "-q=git" });
+    try std.testing.expect(picker.history);
+    try std.testing.expectEqual(Terminal.Height{ .percent = 60 }, picker.height);
+    try std.testing.expectEqualStrings("git", picker.query);
+    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "-V" }).command);
+    try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-gh" }).command);
 }
 
 test {

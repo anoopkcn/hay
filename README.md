@@ -79,9 +79,9 @@ Use `-g` or `--grep` to search inside files. Hay matches each line independently
 ```sh
 hay -g
 hay -g ~/develop -q rdcfg
-hay -g -f rdcfg src
-hay -g -l readConfig src
-hay -g -il readconfig src
+hay -gf rdcfg src
+hay -gl readConfig src
+hay -gil readconfig src
 ```
 
 The picker and `-f` rank fuzzy matches. Use `-l` for an exact substring or `-il` to ignore ASCII case. Each result has the form `path:line:column:text`. The line number and the byte column of the first match both start at 1. For example, `src/main.zig:24:3:  readConfig(value)` points to the `r` after two spaces.
@@ -152,17 +152,21 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-l`, `--literal <text>` | Print literal matches in input order. Matching is case-sensitive by default. |
 | `-i`, `--ignore-case` | Ignore ASCII case in literal searches. Requires `-l` or `--literal`. |
 | `-g`, `--grep` | Search file contents in the given directory or the current directory. Incompatible with `--history`. |
-| `--max-file-size <bytes>` | Skip larger files with `--grep`. The default is 1048576. |
-| `--grep-memory <MiB>` | Set the text and index budget for `--grep --session`. The default is 256. |
-| `--session` | Read fuzzy queries from stdin. File search uses blank-line separators. Grep uses one JSON object per line. |
-| `--hidden` | Include hidden files and directories in file searches. |
-| `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
-| `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
-| `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
-| `--version` | Print the version. |
+| `-S`, `--max-file-size <bytes>` | Skip larger files with `--grep`. The default is 1048576. |
+| `-m`, `--grep-memory <MiB>` | Set the text and index budget for `--grep --session`. The default is 256. |
+| `-s`, `--session` | Read fuzzy queries from stdin. File search uses blank-line separators. Grep uses one JSON object per line. |
+| `-H`, `--hidden` | Include hidden files and directories in file searches. |
+| `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
+| `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
+| `-R`, `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
+| `-V`, `--version` | Print the version. |
 | `-h`, `--help` | Print the help. |
 
-Choose at most one of `-q`, `-f`, `-l` and `--session`. Using `-i` without `-l` or `--literal` exits with status 2. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
+Combine short options in any order after one dash. For example, `hay -gl test` searches file contents for the literal text `test`. Both `hay -gil test` and `hay -gli=test` also ignore ASCII case.
+
+Only one option in a group can take a value. Put the value after a space or an equals sign. To start a grep session with a 512 MiB cache and a 2 MiB file limit, use `hay -gsm 512 -S 2097152`.
+
+Choose at most one of `-q`, `-f`, `-l` and `-s`. Using `-i` without `-l` or `--literal` exits with status 2.
 
 Both `--filter` and `--literal` work without a terminal.
 

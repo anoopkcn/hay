@@ -107,6 +107,30 @@ class Cli(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout, rb"\Ahay \d+\.\d+\.\d+\S*\n\Z")
         self.assertEqual(result.stderr, b"")
+        self.assertEqual(subprocess.check_output([hay, "-V"], timeout=5), result.stdout)
+
+    def test_short_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plain").write_text("test\nTEST\nt-e-s-t\n")
+            (root / ".hidden").write_text("test\n")
+            (root / ".gitignore").write_text("ignored\n")
+            (root / "ignored").write_text("test\n")
+            cases = [
+                (["-gl", "test"], ["plain:1:1:test"]),
+                (["-gil=test"], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-gli", "test"], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-gf", "tst"], ["plain:1:1:test", "plain:2:1:TEST", "plain:3:1:t-e-s-t"]),
+                (["-gHIS=5", "-l", "test"], [".hidden:1:1:test", "ignored:1:1:test"]),
+                (["-HI", "--literal", "hidden", "."], [".hidden"]),
+            ]
+            for args, lines in cases:
+                with self.subTest(args=args):
+                    output = subprocess.check_output([hay, *args], input=b"test\n", cwd=root, timeout=5)
+                    self.assertCountEqual(output.decode().splitlines(), lines)
+            output = subprocess.check_output([hay, "-gsm", "0"], cwd=root, timeout=5,
+                                             input=b'{"id":1,"query":"TEST"}\n')
+            self.assertEqual(json.loads(output.splitlines()[-1])["results"][0]["line"], 2)
 
     def test_terminal_stdin(self):
         master, slave = pty.openpty()
@@ -534,6 +558,9 @@ class Cli(unittest.TestCase):
             ["-i", "-f", "a"], ["-q", "a", "--ignore-case"], ["--session", "-i"],
             ["-g", "--history"], ["--max-file-size=10"], ["-g", "--max-file-size=-1"],
             ["--grep-memory", "1", "--session"], ["-g", "--grep-memory=1"],
+            ["-"], ["-gl"], ["-gZl", "test"], ["-ghZ"], ["-HI=1"], ["-s=1"], ["-V=1"],
+            ["-glf", "test"], ["-gsq", "test"], ["-gi"], ["-gR"], ["-gSm", "5"],
+            ["-gm", "1"], ["-sS=10"], ["-gr=0"], ["-gS=-1"], ["-gsm=bad"],
         ):
             with self.subTest(args=args):
                 result = subprocess.run([hay, *args], input=b"a\nb\n", capture_output=True, timeout=5)
