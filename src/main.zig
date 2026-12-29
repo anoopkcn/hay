@@ -9,6 +9,7 @@ const Highlight = @import("Highlight.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Discovery = @import("Discovery.zig");
+const Session = @import("Session.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
@@ -27,7 +28,7 @@ const usage =
     \\       hay --version
     \\
     \\Search file paths under the given directory. Without a directory,
-    \\search piped or redirected lines. At a terminal,
+    \\search piped or redirected lines. At a terminal or in --session mode,
     \\the default directory is the current one.
     \\
     \\Choose one search mode. The default is the interactive fuzzy finder.
@@ -35,6 +36,9 @@ const usage =
     \\  -f, --filter <text>  Print fuzzy matches, best first.
     \\  -l, --literal <text> Print lines containing this exact, case-sensitive
     \\                       text in input order.
+    \\      --session        Scan once and read fuzzy queries from stdin.
+    \\                       Print up to 128 paths per query and a blank line.
+    \\                       Restart to refresh the file list.
     \\      --hidden         Include hidden files and directories.
     \\      --no-ignore      Skip .gitignore and .git/info/exclude rules.
     \\      --height <rows>  Draw on this many rows below the cursor, or on a
@@ -57,7 +61,8 @@ const usage =
     \\prints the marked lines instead.
     \\
     \\Exit status: 0 when a line was printed, 1 when none matched or none was
-    \\selected, 2 on an error, 130 when cancelled.
+    \\selected, 2 on an error, 130 when cancelled. A session exits with 0
+    \\at the end of stdin.
     \\
 ;
 
@@ -73,9 +78,9 @@ const Options = struct {
     height: Terminal.Height = .default,
     history: bool = false,
 
-    const Command = enum { interactive, query, filter, literal, version, help };
+    const Command = enum { interactive, query, filter, literal, session, version, help };
 
-    const Flag = enum { query, filter, literal, height, history, hidden, no_ignore, help };
+    const Flag = enum { query, filter, literal, session, height, history, hidden, no_ignore, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
@@ -84,6 +89,7 @@ const Options = struct {
         .{ "--filter", .filter },
         .{ "-l", .literal },
         .{ "--literal", .literal },
+        .{ "--session", .session },
         .{ "--hidden", .hidden },
         .{ "--no-ignore", .no_ignore },
         .{ "--height", .height },
@@ -135,8 +141,8 @@ const Options = struct {
                 .no_ignore => options.files.no_ignore = true,
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                inline .query, .filter, .literal => |mode| {
-                    if (options.command != .interactive) fail("use only one of -q, -f and -l", .{});
+                inline .query, .filter, .literal, .session => |mode| {
+                    if (options.command != .interactive) fail("use only one of -q, -f, -l and --session", .{});
                     if (mode == .literal and std.mem.findScalar(u8, value, '\n') != null)
                         fail("search text cannot contain a newline", .{});
                     options.command = @field(Command, @tagName(mode));
@@ -149,7 +155,7 @@ const Options = struct {
 
     fn openFiles(options: Options, io: Io) !?Discovery {
         const path = options.directory orelse
-            if (try Io.File.stdin().isTty(io)) "." else return null;
+            if (options.command == .session or try Io.File.stdin().isTty(io)) "." else return null;
         return Discovery.open(io, path, options.files) catch |err|
             fail("cannot open directory '{s}': {t}", .{ path, err });
     }
@@ -199,6 +205,21 @@ fn run(init: std.process.Init) !void {
     }
 
     const files = try options.openFiles(io);
+    if (options.command == .session) {
+        var store: Store = try .init(gpa);
+        defer store.deinit();
+        try files.?.walk(gpa, io, &store);
+        var session: Session = try .init(gpa, io, &store);
+        defer session.deinit();
+        var input_buffer: [8192]u8 = undefined;
+        var stdin = Io.File.stdin().readerStreaming(io, &input_buffer);
+        session.serve(&stdin.interface, out, options.history) catch |err| switch (err) {
+            error.WriteFailed => writeFailed(&stdout),
+            error.ReadFailed => return stdin.err.?,
+            else => |e| return e,
+        };
+        return;
+    }
     const allow_color = !init.environ_map.contains("NO_COLOR") and
         !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);

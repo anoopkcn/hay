@@ -53,7 +53,7 @@ hay --hidden --no-ignore
 vim -- "$(hay)"
 ```
 
-An explicit directory takes precedence over stdin. Without one, hay searches the lines you pipe in or redirect from a file. Use `hay .` to search the current directory even with redirected input and `hay -- -project` for a directory whose name starts with a dash.
+An explicit directory takes precedence over stdin. Without one, hay searches the lines you pipe in or redirect from a file, except in `--session` mode. Use `hay .` to search the current directory even with redirected input and `hay -- -project` for a directory whose name starts with a dash.
 
 ```sh
 cd "$(fd --type d | hay)"
@@ -129,6 +129,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-q`, `--query <text>` | Start the fuzzy finder with this query. |
 | `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
 | `-l`, `--literal <text>` | Print exact, case-sensitive matches in input order. |
+| `--session` | Scan once and answer fuzzy queries from stdin. Each response ends with a blank line. |
 | `--hidden` | Include hidden files and directories in file searches. |
 | `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
@@ -136,7 +137,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `--version` | Print the version. |
 | `-h`, `--help` | Print the help. |
 
-Choose at most one of `-q`, `-f` and `-l`. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
+Choose at most one of `-q`, `-f`, `-l` and `--session`. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
 
 Both `--filter` and `--literal` work without a terminal.
 
@@ -146,11 +147,49 @@ hay . --filter 'zig std mem' | head
 
 An empty or spaces-only `--filter` copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
 
+### Repeated searches from Neovim
+
+Start `hay --session ~/develop` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new fuzzy query.
+
+```sh
+printf 'main\nREADME\n' | hay --session ~/develop
+```
+
+Hay replies in order. Each reply contains up to 128 ranked paths, one per line without color, followed by a blank line. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query produces an empty reply and a diagnostic on stderr. The next query still works.
+
+The list stays fixed for the life of the process. Restart it to see created, renamed or deleted files and changes to ignore rules. Closing stdin ends the session. Hay saves nothing to disk. Ordinary file searches still scan on every launch.
+
+This Lua example sends two queries to one job. Neovim can split a line across callbacks, so the example keeps the unfinished part until the next callback.
+
+```lua
+local paths, tail = {}, ""
+local job = vim.fn.jobstart({ "hay", "--session", vim.fn.expand("~/develop") }, {
+  on_stdout = function(_, data)
+    data[1] = tail .. data[1]
+    tail = table.remove(data)
+    for _, line in ipairs(data) do
+      if line == "" then
+        vim.print(paths)
+        paths = {}
+      else
+        table.insert(paths, line)
+      end
+    end
+  end,
+})
+assert(job > 0)
+vim.fn.chansend(job, "main\n")
+vim.fn.chansend(job, "README\n")
+vim.fn.chanclose(job, "stdin")
+```
+
+Keep the channel open while the picker is in use. Send the full query on each edit. Hay narrows the previous matches as you type and retains eight recent result pages for queries you revisit.
+
 ### Exit status
 
 | Status | Meaning |
 |---|---|
-| 0 | A line was selected or a search printed a match. |
+| 0 | A line was selected, a search printed a match, or a session reached the end of stdin. |
 | 1 | No line matched, or none was selected. |
 | 2 | An error occurred. |
 | 130 | The user cancelled with Esc or Ctrl-C. |
@@ -254,6 +293,15 @@ zig build release                        # pack a binary for each platform in zi
 ```
 
 The source is in `src`. After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
+
+To compare launching a fresh process with keeping one open, run the session benchmark on a directory and queries you use.
+
+```sh
+zig build --release
+python3 -I tests/bench_session.py zig-out/bin/hay ~/develop main README haysrcmain
+```
+
+The benchmark times each query through the blank line that ends its reply. The launch column includes startup and a directory scan. The in-memory column measures each query once after the scan, and the repeat column measures the same query again. All three include pipe traffic. The benchmark excludes editor rendering.
 
 The typing table from `zig build bench` shows the search time for each keystroke. Compare `adaptive` with `narrowed` to see the effect of caching scores. Both search the previous matches. The `full` column starts each search from all lines.
 

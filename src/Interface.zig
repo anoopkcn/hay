@@ -17,6 +17,7 @@ const match = @import("match.zig");
 const Highlight = @import("Highlight.zig");
 const Prompt = @import("Prompt.zig");
 const Searcher = @import("Searcher.zig");
+const Session = @import("Session.zig");
 const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
 const Terminal = @import("Terminal.zig");
@@ -137,7 +138,7 @@ const Search = struct {
     hits_generation: u64 = 0,
 };
 
-pub const min_limit = 128;
+pub const min_limit = Session.page_size;
 /// What the prompt's row starts with, before the query.
 const prompt_lead = ">> ";
 /// How long a lone escape byte may wait for the rest of a sequence before it
@@ -298,14 +299,8 @@ fn runSearches(ui: *Interface) void {
 fn searchLoop(ui: *Interface) !void {
     const io = ui.io;
     const s = &ui.search;
-    var searcher: Searcher = try .init(ui.gpa, io, ui.store, 0);
-    searcher.cache = .{};
-    // The set of the last search that finished, and where the next one goes.
-    var sets: [2]Searcher.MatchSet = .{ .{}, .{} };
-    var done: ?u1 = null;
-    var done_text: [Prompt.max_len]u8 = undefined;
-    var done_len: usize = 0;
-    var done_limit: usize = 0;
+    var session: Session = try .init(ui.gpa, io, ui.store);
+    defer session.deinit();
     var text_buffer: [Prompt.max_len]u8 = undefined;
 
     while (true) {
@@ -322,28 +317,16 @@ fn searchLoop(ui: *Interface) !void {
         var query: match.Query = .parse(text);
         query.history = ui.history;
         if (query.isEmpty()) {
-            done = null;
+            session.reset();
             continue;
         }
-        // A query that extends the last one can only match what that one did.
-        const extends = done != null and std.mem.startsWith(u8, text, done_text[0..done_len]);
-        const base: ?*const Searcher.MatchSet = if (extends) &sets[done.?] else null;
-        const out: u1 = if (done) |d| ~d else 0;
-        // The same query again, for the lines that arrived since: only they
-        // are searched.
-        const same = extends and text.len == done_len and limit == done_limit;
-        const found = try searcher.search(&query, base, &sets[out], limit, same, &s.canceled) orelse
-            continue;
-        done = out;
-        done_limit = limit;
-        done_len = text.len;
-        @memcpy(done_text[0..text.len], text);
+        const found = try session.search(text, &query, limit, &s.canceled) orelse continue;
 
         s.mutex.lockUncancelable(io);
         s.hits.clearRetainingCapacity();
-        const copied = s.hits.appendSlice(ui.gpa, found);
-        s.match_count = sets[out].count;
-        s.examined = sets[out].examined;
+        const copied = s.hits.appendSlice(ui.gpa, found.hits);
+        s.match_count = found.count;
+        s.examined = found.examined;
         s.hits_generation = generation;
         s.fresh = true;
         s.mutex.unlock(io);

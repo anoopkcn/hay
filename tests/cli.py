@@ -142,6 +142,67 @@ class Cli(unittest.TestCase):
             self.wait_for(b"proj/main.zig")
             self.accept(b"", b"proj/main.zig\n")
 
+    def test_session_ranks_each_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("main.zig", "m-a-i-n.txt", "README.md", "main test", "mail", "Maine", "maîn", "café", ".hidden"):
+                (root / name).touch()
+            queries = [b"", b"m", b"ma", b"main", b"main", b"main z", b"m", b"M", b"xyz", b"  ", "é".encode()]
+            result = subprocess.run([hay, "--session"], cwd=root, input=b"\n".join(queries),
+                                    capture_output=True, timeout=5, check=True, env=color_env())
+            self.assertEqual(result.stderr, b"")
+            lines = result.stdout.split(b"\n")
+            paths = lines[:lines.index(b"")]
+            self.assertEqual(len(paths), 8)
+            self.assertNotIn(b".hidden", paths)
+            snapshot = b"".join(path + b"\n" for path in paths)
+            expected = bytearray()
+            for query in queries:
+                ranked = subprocess.run([hay, "-f", query], input=snapshot, capture_output=True, timeout=5)
+                self.assertIn(ranked.returncode, (0, 1))
+                expected.extend(ranked.stdout + b"\n")
+            self.assertEqual(result.stdout, expected)
+
+    def test_session_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "old").touch()
+            with subprocess.Popen([hay, "--session", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                try:
+                    for query in (b"o", b"ol"):
+                        child.stdin.write(query + b"\n")
+                        child.stdin.flush()
+                        self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                        self.assertEqual(os.read(child.stdout.fileno(), 1024), b"old\n\n")
+                        if query == b"o":
+                            (root / "old").rename(root / "other")
+                    self.assertEqual(subprocess.check_output([hay, ".", "-f", "o"], cwd=root, timeout=5), b"other\n")
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertEqual(subprocess.check_output([hay, ".", "--session"], cwd=root, input=b"o\n", timeout=5), b"other\n\n")
+
+    def test_session_pages_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").write_text("*.log\n")
+            (root / ".hidden.log").touch()
+            for i in range(175):
+                (root / f"item{i}").touch()
+            data = b"item\r\n" + b"x" * 65 + b"\na b c d e f g h i\n" + b" " * 1025 + b"\n" + b"x" * 20000 + b"\nhidden\n"
+            result = subprocess.run([hay, "--hidden", "--session", ".", "--no-ignore"], cwd=root,
+                                    input=data, capture_output=True, timeout=5, check=True)
+            page, rest = result.stdout.split(b"\n\n", 1)
+            paths = page.splitlines()
+            self.assertEqual(len(paths), 128)
+            self.assertEqual(len(set(paths)), 128)
+            self.assertTrue(all(path.startswith(b"item") for path in paths))
+            self.assertEqual(rest, b"\n\n\n\n.hidden.log\n\n")
+            self.assertEqual(len(result.stderr.splitlines()), 4)
+            self.assertIn(b"1024", result.stderr)
+
     def test_directory_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "-project"
@@ -329,6 +390,7 @@ class Cli(unittest.TestCase):
     def test_invalid_arguments(self):
         for args in (
             ["a", "b"], ["--"], ["--unknown"], ["-l"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
+            ["--session", "-q", "a"], ["-f", "x", "--session"], ["--session", "-l", "y"], ["--session=1"],
             ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
         ):
             with self.subTest(args=args):
