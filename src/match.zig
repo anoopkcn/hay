@@ -451,6 +451,7 @@ const Cell = struct {
 };
 
 const Scratch = struct {
+    scoring_passes: usize = 0,
     /// The window's bytes, lowercased for a case-insensitive term.
     folded: [window_len]u8 = undefined,
     bonus: [window_len]u8 = undefined,
@@ -540,6 +541,76 @@ fn decayScan(
     return @max(max, @as(V, @splat(carry)) -| ramp);
 }
 
+pub const PrefixScores = struct {
+    const Endpoint = packed struct(u16) {
+        score: u12,
+        run: u4,
+    };
+    const capacity = 5;
+    const invalid = capacity + 1;
+
+    comptime {
+        assert(maxTermScore(max_term_len, max_bonus) <= std.math.maxInt(u12));
+        assert(max_bonus <= std.math.maxInt(u4));
+        assert(gap_extend == 1);
+    }
+
+    points: [capacity]Endpoint = undefined,
+    positions: [capacity]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn usable(row: *const PrefixScores) bool {
+        return row.len != 0 and row.len <= capacity;
+    }
+
+    fn push(row: *PrefixScores, pos: usize, score: u32, run: u8) void {
+        if (row.len >= capacity or pos > std.math.maxInt(u8)) {
+            row.len = invalid;
+            return;
+        }
+        row.positions[row.len] = @intCast(pos);
+        row.points[row.len] = .{ .score = @intCast(score), .run = @intCast(run) };
+        row.len += 1;
+    }
+
+    fn extend(row: *const PrefixScores, dest: *PrefixScores, t: *const Term, hay: []const u8, span: *const Span, name_start: usize) Scored {
+        assert(row.usable() and t.len >= 3);
+        const last = t.len - 1;
+        const origin = span.first[0];
+        var best: Scored = .{ .score = 0, .in_name = false };
+        var k: usize = 0;
+        var gap_source: u32 = 0;
+        var at: usize = span.first[last];
+        while (at < span.end) : (at += scan_len) {
+            var bits = loadScan(hay, at).eqMask(t, last);
+            while (bits != 0) : (bits &= bits - 1) {
+                const pos = at + @ctz(bits);
+                const j: u32 = @intCast(pos - origin);
+                const bonus = bonusAt(hay, pos);
+                while (k < row.len and row.positions[k] < j - 1) : (k += 1) {
+                    gap_source = @max(gap_source, @as(u32, row.points[k].score) + row.positions[k]);
+                }
+                var score: u32 = (gap_source -| (j - 2 + gap_start)) + score_match + bonus;
+                var run: u8 = bonus;
+                if (k < row.len and row.positions[k] == j - 1) {
+                    const prev = row.points[k];
+                    const fresh = bonus >= bonus_boundary and bonus > prev.run;
+                    const carried = if (fresh) bonus else @as(u8, prev.run);
+                    const consecutive = @as(u32, prev.score) + score_match + @max(bonus, prev.run, bonus_consecutive);
+                    if (consecutive >= score) {
+                        if (carried < bonus) dest.len = invalid;
+                        run = carried;
+                        score = consecutive;
+                    } else if (carried > bonus) dest.len = invalid;
+                }
+                dest.push(j, score, run);
+                if (score > best.score) best = .{ .score = score, .in_name = pos >= name_start };
+            }
+        }
+        return best;
+    }
+};
+
 /// The scoring pass. Row `i` holds, for each column, the best score of an
 /// alignment of the first `i + 1` term characters that ends with a match in
 /// that column, or 0 when there is none. A cell extends either the match
@@ -553,25 +624,27 @@ fn scoreDp(
     span: *const Span,
     name_start: usize,
     s: *Scratch,
+    dest: ?*PrefixScores,
 ) ?Scored {
     assert(t.len >= 2);
     const rows = if (T == u8) &s.narrow else &s.wide;
     const start = span.first[0];
     const w = span.end - start;
     const last = t.len - 1;
-    _ = scoreRow(T, .first, t.chars[0], 0, w, 0, &rows[0], &rows[1], &s.folded, &s.bonus);
+    _ = scoreRow(T, .first, t.chars[0], 0, w, 0, &rows[0], &rows[1], &s.folded, &s.bonus, null);
     for (1..last) |i| {
         const from = span.first[i] - start;
         const cur, const prev = .{ &rows[i & 1], &rows[~i & 1] };
-        _ = scoreRow(T, .middle, t.chars[i], from, w, 0, cur, prev, &s.folded, &s.bonus) orelse return null;
+        _ = scoreRow(T, .middle, t.chars[i], from, w, 0, cur, prev, &s.folded, &s.bonus, null) orelse return null;
     }
     const from = span.first[last] - start;
     const split = name_start -| start;
     const cur, const prev = .{ &rows[last & 1], &rows[~last & 1] };
-    return scoreRow(T, .last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus);
+    if (dest) |d| return scoreRow(T, .save_last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus, d);
+    return scoreRow(T, .last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus, null);
 }
 
-const RowKind = enum { first, middle, last };
+const RowKind = enum { first, middle, last, save_last };
 
 /// Computes one row of the scoring pass from column `from` to `w`, reading
 /// the row above from `prev`. The row's kind is known at compile time, so
@@ -592,6 +665,7 @@ fn scoreRow(
     noalias prev: *const Row(T),
     noalias folded: *const [window_len]u8,
     noalias bonuses: *const [window_len]u8,
+    dest: ?*PrefixScores,
 ) ?Scored {
     const lanes = comptime (std.simd.suggestVectorLength(T) orelse 16 / @sizeOf(T));
     const V = @Vector(lanes, T);
@@ -600,19 +674,20 @@ fn scoreRow(
     const matched: V = @splat(score_match);
     const ramp = std.simd.iota(T, lanes) + @as(V, @splat(1));
     const want: Chars = @splat(char);
+    const is_last = kind == .last or kind == .save_last;
 
     var before: V = zero;
     var after: V = zero;
     var carry: T = 0;
     // The next row reads `decayed` one column before this row's first.
-    if (kind != .last) cur.decayed[guard + from - 1] = 0;
+    if (!is_last) cur.decayed[guard + from - 1] = 0;
     var j = from;
     while (j < w) : (j += lanes) {
         const eq = @as(Chars, folded[j..][0..lanes].*) == want;
         if (!@reduce(.Or, eq)) {
             // No match in this vector: the row is empty here, and the gap
             // scores only decay.
-            if (kind != .last) {
+            if (!is_last) {
                 cur.score[guard + j ..][0..lanes].* = zero;
                 cur.decayed[guard + j ..][0..lanes].* = @as(V, @splat(carry)) -| ramp;
                 carry -|= lanes;
@@ -639,13 +714,24 @@ fn scoreRow(
             const gapped = (gap_source -| @as(V, @splat(gap_start))) +% matched +% bonus;
             score = @select(T, eq, @max(consec, gapped), zero);
             const carried = @select(T, fresh, bonus, up_run);
-            if (kind == .middle) {
+            if (kind == .middle or kind == .save_last) {
                 const competing = ((consec >= gapped) & (carried < bonus)) | ((consec < gapped) & (carried > bonus));
-                if (@reduce(.Or, eq & (up != zero) & competing)) return null;
+                if (@reduce(.Or, eq & (up != zero) & competing)) {
+                    if (kind == .middle) return null;
+                    dest.?.len = PrefixScores.invalid;
+                }
             }
             run = @select(T, consec >= gapped, carried, bonus);
+            if (kind == .save_last) {
+                const d = dest.?;
+                var bits: @Int(.unsigned, lanes) = @bitCast(eq);
+                while (bits != 0 and d.len != PrefixScores.invalid) : (bits &= bits - 1) {
+                    const lane = @ctz(bits);
+                    d.push(j + lane, @as([lanes]T, score)[lane], @intCast(@as([lanes]T, run)[lane]));
+                }
+            }
         }
-        if (kind == .last) {
+        if (is_last) {
             if (j >= split) {
                 after = @max(after, score);
             } else if (j + lanes <= split) {
@@ -771,7 +857,10 @@ fn scoreTerm(
     end_known: bool,
     name_start: usize,
     s: *Scratch,
+    prefix: ?*PrefixScores,
 ) Scored {
+    const previous = if (prefix) |row| row.* else PrefixScores{};
+    if (prefix) |row| row.len = 0;
     if (t.len == 1) return scoreSingle(t, hay, span.first[0], name_start);
     if (!end_known) findEnd(t, hay, span);
     if (span.end - span.first[0] == t.len) {
@@ -789,12 +878,14 @@ fn scoreTerm(
             .in_name = positions[t.len - 1] >= name_start,
         };
     }
+    s.scoring_passes +%= 1;
+    if (previous.usable()) return previous.extend(prefix.?, t, hay, span, name_start);
     fillWindow(t, hay, span.first[0], span.end, s);
     if (t.continuations == 0) {
         const score = if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8))
-            scoreDp(u8, t, span, name_start, s)
+            scoreDp(u8, t, span, name_start, s, prefix)
         else
-            scoreDp(u16, t, span, name_start, s);
+            scoreDp(u16, t, span, name_start, s, prefix);
         if (score) |result| return result;
     }
     return scoreRuns(t, span, name_start, s, null);
@@ -829,6 +920,12 @@ fn nameStartFor(q: *const Query, path: []const u8) usize {
 pub const Matcher = struct {
     scratch: Scratch = .{},
     spans: [max_terms]Span = undefined,
+
+    pub fn takeScoringPassCount(self: *Matcher) usize {
+        const passes = self.scratch.scoring_passes;
+        self.scratch.scoring_passes = 0;
+        return passes;
+    }
 
     /// The reject scan: whether every term of the query matches the line.
     /// The caller checks the query's mask against the line's first, since
@@ -865,6 +962,17 @@ pub const Matcher = struct {
         return base + if (exact) nameBonus(base, true) else nameBonus(in_name, false);
     }
 
+    pub fn scoreCached(self: *Matcher, q: *const Query, hay: []const u8, bounded: bool, row: *PrefixScores, reuse: bool) u32 {
+        assert(q.len == 1 and q.terms[0].len >= 2 and q.terms[0].continuations == 0);
+        const path = pathOf(hay);
+        const name_start = nameStartFor(q, path);
+        var scores = if (reuse) row.* else PrefixScores{};
+        const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, &self.scratch, &scores);
+        row.* = scores;
+        if (q.history) return value.score;
+        return value.score + fileNameBonus(q, path, name_start, &.{value}, value.score);
+    }
+
     /// Scores a line. Assumes that `locate` just returned true for the same
     /// query and line. `bounded` says that `boundLocated` ran in between,
     /// which spares this the part of the work that it did.
@@ -874,7 +982,7 @@ pub const Matcher = struct {
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
-            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch);
+            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch, null);
             base += term_scored.score;
         }
         if (q.history) return base;
@@ -1352,7 +1460,7 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         var span: Span = .{};
         const split = rand.uintLessThan(usize, len + 1);
         const got: ?Scored = if (locateTerm(t, p.line(), &span))
-            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch)
+            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch, null)
         else
             null;
         try testing.expectEqual(want, if (got) |scored| scored.score else null);
@@ -1521,4 +1629,57 @@ test "vector tails stop at every line boundary" {
         try testing.expect(!matcher.locate(&miss, line));
         try testing.expectEqual(matcher.scoreReference(&query, line), matcher.score(&query, line));
     }
+}
+
+test "ambiguous or incomplete rows cannot be reused" {
+    var matcher: Matcher = .{};
+    var row: PrefixScores = .{};
+    const gap: [255]u8 = @splat('x');
+    const lines = [_][]const u8{ "baaAab", "a_bbbbbb", "a" ++ &gap ++ "b" };
+    for (lines, [_][]const u8{ "aa", "ab", "ab" }) |line, text| {
+        const query = Query.parse(text);
+        try testing.expect(matcher.locate(&query, line));
+        const score = matcher.scoreCached(&query, line, false, &row, false);
+        try testing.expectEqual(matcher.scoreReference(&query, line).?, score);
+        try testing.expect(!row.usable());
+    }
+}
+
+test "stored endpoints agree with the reference scorer on growing queries" {
+    var prng: std.Random.DefaultPrng = .init(472291);
+    const rng = prng.random();
+    const chars = "abcABC/x-_.12z";
+    var reused: usize = 0;
+    var m: Matcher = .{};
+    var line: [2600]u8 = undefined;
+    var query: [64]u8 = undefined;
+    for (0..4000) |i| {
+        const len = if (i % 200 == 0) line.len else rng.intRangeAtMost(usize, 5, 160);
+        const hay = line[0..len];
+        for (hay) |*c| c.* = chars[rng.uintLessThan(usize, chars.len)];
+        const n = rng.intRangeAtMost(usize, 3, @min(query.len, len, if (i % 100 == 0) @as(usize, 64) else 18));
+        var at: usize = 0;
+        for (0..n) |j| {
+            const next = rng.intRangeAtMost(usize, at, @min(at + 8, len - (n - j)));
+            query[j] = if (i % 2 == 0) std.ascii.toLower(hay[next]) else hay[next];
+            at = next + 1;
+        }
+        var state: PrefixScores = .{};
+        var sensitive = false;
+        for (2..n + 1) |z| {
+            var q = Query.parse(query[0..z]);
+            q.history = (i % 3 == 0);
+            const ref = m.scoreReference(&q, hay) orelse return error.Missing;
+            try testing.expect(m.locate(&q, hay));
+            const bounded = rng.boolean();
+            if (bounded) _ = m.boundLocated(&q, hay, lineMask(hay));
+            const use = state.usable() and sensitive == q.terms[0].case_sensitive;
+            if (use) reused += 1;
+            const score = m.scoreCached(&q, hay, bounded, &state, use);
+            if (score != ref) std.debug.print("line={s}, query={s}, reused={}\n", .{ hay, q.terms[0].slice(), use });
+            try testing.expectEqual(ref, score);
+            sensitive = q.terms[0].case_sensitive;
+        }
+    }
+    try testing.expect(reused > 0);
 }
