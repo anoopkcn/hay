@@ -132,25 +132,49 @@ pub fn main(init: std.process.Init) !void {
     print(
         \\
         \\Typing a query one character at a time, in ms. "narrowed" searches only
-        \\the previous step's matches.
-        \\{s:<14} {s:>9} {s:>10} {s:>10}
+        \\the previous step's matches. "adaptive" also reuses scoring work.
+        \\{s:<14} {s:>9} {s:>10} {s:>10} {s:>10}
         \\
-    , .{ "typed", "matches", "narrowed", "full" });
+    , .{ "typed", "matches", "adaptive", "narrowed", "full" });
+    var interactive: Searcher = try .init(gpa, io, &store, 0);
+    defer interactive.deinit();
+    interactive.cache = .{};
+    var canceled = std.atomic.Value(bool).init(false);
+    const Step = struct {
+        count: u64 = 0,
+        adaptive: i96 = std.math.maxInt(i96),
+        narrowed: i96 = std.math.maxInt(i96),
+        full: i96 = std.math.maxInt(i96),
+    };
     for (queries) |text| {
         if (text.len < 2) continue;
-        var base: ?*const MatchSet = null;
-        for (1..text.len + 1) |len| {
-            if (len < text.len and text[len] & 0xc0 == 0x80) continue;
-            const typed = text[0..len];
-            const query: match.Query = .parse(typed);
-            if (query.isEmpty() or typed[len - 1] == ' ') continue;
-            const full_time = try fastest(io, &all, &query, null, &set, top);
-            const narrowed_time = try fastest(io, &all, &query, base, &set, top);
-            print("{s:<14} {d:>9} {d:>10.2} {d:>10.2}\n", .{
-                typed, set.count, ms(narrowed_time), ms(full_time),
+        const steps = try gpa.alloc(Step, text.len);
+        defer gpa.free(steps);
+        @memset(steps, .{});
+        for (0..runs) |run| {
+            var base: ?*const MatchSet = null;
+            for (steps, 1..) |*step, len| {
+                if (len < text.len and text[len] & 0xc0 == 0x80) continue;
+                const query: match.Query = .parse(text[0..len]);
+                if (query.isEmpty() or text[len - 1] == ' ') continue;
+                if (run == 0) {
+                    step.full = try fastest(io, &all, &query, null, &set, top);
+                    step.count = set.count;
+                    step.narrowed = try fastest(io, &all, &query, base, &set, top);
+                }
+                const start = now(io);
+                _ = try interactive.search(&query, base, &set, top, false, &canceled);
+                step.adaptive = @min(step.adaptive, now(io) - start);
+                if (set.count != step.count) return error.MatchCountMismatch;
+                std.mem.swap(MatchSet, &prev, &set);
+                base = &prev;
+            }
+        }
+        for (steps, 1..) |step, len| {
+            if (step.full == std.math.maxInt(i96)) continue;
+            print("{s:<14} {d:>9} {d:>10.2} {d:>10.2} {d:>10.2}\n", .{
+                text[0..len], step.count, ms(step.adaptive), ms(step.narrowed), ms(step.full),
             });
-            std.mem.swap(MatchSet, &prev, &set);
-            base = &prev;
         }
         print("\n", .{});
     }
