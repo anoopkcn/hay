@@ -73,11 +73,15 @@ On a terminal, hay highlights matches in green. Literal search highlights every 
 
 ### Literal search
 
-Use `-l` or `--literal` to print paths or input lines that contain the exact search text. For example, `hay -l main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`. Matching is case-sensitive and treats spaces and punctuation literally.
+Use `-l` or `--literal` to print paths or input lines that contain the search text. Matching is case-sensitive by default. For example, `hay -l main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`.
+
+Add `-i` or `--ignore-case` to ignore ASCII case. For example, `hay -il main` is short for `hay -i -l main`. Both match `main`, `Main` and `MAIN` and preserve the original spelling. Spaces, punctuation and non-ASCII bytes still match exactly.
 
 ```sh
 hay ~/develop -l .zig
+hay ~/develop -il readme
 git ls-files | hay -l main
+git ls-files | hay --ignore-case --literal main
 hay --literal "hello world" < messages.txt
 hay -l -f < commands.txt
 ```
@@ -128,7 +132,8 @@ Marks survive changes to the query, and marked lines are printed in input order.
 |---|---|
 | `-q`, `--query <text>` | Start the fuzzy finder with this query. |
 | `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
-| `-l`, `--literal <text>` | Print exact, case-sensitive matches in input order. |
+| `-l`, `--literal <text>` | Print literal matches in input order. Matching is case-sensitive by default. |
+| `-i`, `--ignore-case` | Ignore ASCII case in literal searches. Requires `-l` or `--literal`. |
 | `--session` | Scan once and answer fuzzy queries from stdin. Each response ends with a blank line. |
 | `--hidden` | Include hidden files and directories in file searches. |
 | `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
@@ -137,7 +142,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `--version` | Print the version. |
 | `-h`, `--help` | Print the help. |
 
-Choose at most one of `-q`, `-f`, `-l` and `--session`. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
+Choose at most one of `-q`, `-f`, `-l` and `--session`. Using `-i` without `-l` or `--literal` exits with status 2. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
 
 Both `--filter` and `--literal` work without a terminal.
 
@@ -281,6 +286,8 @@ To compare literal search with ripgrep, build hay for speed and give both tools 
 zig build --release
 time zig-out/bin/hay -l main < paths.txt > /dev/null
 time rg --no-config -F main < paths.txt > /dev/null
+time zig-out/bin/hay -il main < paths.txt > /dev/null
+time rg --no-config -Fi main < paths.txt > /dev/null
 ```
 
 ## Development

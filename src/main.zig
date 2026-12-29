@@ -34,11 +34,12 @@ const usage =
     \\Choose one search mode. The default is the interactive fuzzy finder.
     \\  -q, --query <text>   Start the fuzzy finder with this query.
     \\  -f, --filter <text>  Print fuzzy matches, best first.
-    \\  -l, --literal <text> Print lines containing this exact, case-sensitive
-    \\                       text in input order.
+    \\  -l, --literal <text> Print lines containing this text in input order.
+    \\                       Matching is case-sensitive by default.
     \\      --session        Scan once and read fuzzy queries from stdin.
     \\                       Print up to 128 paths per query and a blank line.
     \\                       Restart to refresh the file list.
+    \\  -i, --ignore-case    Ignore ASCII case with --literal, as in -il main.
     \\      --hidden         Include hidden files and directories.
     \\      --no-ignore      Skip .gitignore and .git/info/exclude rules.
     \\      --height <rows>  Draw on this many rows below the cursor, or on a
@@ -77,10 +78,11 @@ const Options = struct {
     files: Discovery.Options = .{},
     height: Terminal.Height = .default,
     history: bool = false,
+    ignore_case: bool = false,
 
     const Command = enum { interactive, query, filter, literal, session, version, help };
 
-    const Flag = enum { query, filter, literal, session, height, history, hidden, no_ignore, help };
+    const Flag = enum { query, filter, literal, ignore_case, session, height, history, hidden, no_ignore, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
@@ -89,6 +91,8 @@ const Options = struct {
         .{ "--filter", .filter },
         .{ "-l", .literal },
         .{ "--literal", .literal },
+        .{ "-i", .ignore_case },
+        .{ "--ignore-case", .ignore_case },
         .{ "--session", .session },
         .{ "--hidden", .hidden },
         .{ "--no-ignore", .no_ignore },
@@ -125,7 +129,10 @@ const Options = struct {
             }
             const eq = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
-            const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
+            const combined = std.mem.eql(u8, name, "-il");
+            if (combined) options.ignore_case = true;
+            const flag = if (combined) Flag.literal else flags.get(name) orelse
+                fail("unknown option '{s}'. Try --help.", .{arg});
             const value = switch (flag) {
                 .query, .filter, .literal, .height => if (eq) |at| arg[at + 1 ..] else value: {
                     i += 1;
@@ -137,6 +144,7 @@ const Options = struct {
             switch (flag) {
                 .help => return .{ .command = .help },
                 .history => options.history = true,
+                .ignore_case => options.ignore_case = true,
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .height => options.height = Terminal.Height.parse(value) orelse
@@ -150,6 +158,7 @@ const Options = struct {
                 },
             }
         }
+        if (options.ignore_case and options.command != .literal) fail("--ignore-case requires --literal", .{});
         return options;
     }
 
@@ -223,11 +232,14 @@ fn run(init: std.process.Init) !void {
     const allow_color = !init.environ_map.contains("NO_COLOR") and
         !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);
-    if (options.command == .literal) return streamFilter(gpa, io, files, options.query, &stdout, color_stdout);
+    if (options.command == .literal) return streamFilter(gpa, io, files, options.query, &stdout, .{
+        .color = color_stdout,
+        .ignore_case = options.ignore_case,
+    });
     var query = match.Query.parseChecked(options.query) catch |err|
         fail("{s}", .{match.Query.errorMessage(err)});
     query.history = options.history;
-    if (options.command == .filter and query.isEmpty()) return streamFilter(gpa, io, files, "", &stdout, false);
+    if (options.command == .filter and query.isEmpty()) return streamFilter(gpa, io, files, "", &stdout, .{});
     var store: Store = try .init(gpa);
     if (options.command != .filter) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
@@ -284,7 +296,7 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
 const FileOutput = struct {
     out: *Io.Writer,
     text: []const u8,
-    color: bool,
+    options: literal.Options,
     printed: bool = false,
 
     fn print(self: *FileOutput, gpa: Allocator, io: Io, source: Discovery) !bool {
@@ -295,27 +307,23 @@ const FileOutput = struct {
     pub fn append(self: *FileOutput, paths: []const u8) !void {
         if (self.text.len == 0) {
             try self.out.writeAll(paths);
-        } else {
-            const matched = switch (self.color) {
-                inline else => |enabled| try literal.printMatches(paths, self.text, self.out, enabled),
-            };
-            if (!matched) return;
+        } else if (!try literal.printMatches(paths, self.text, self.out, self.options)) {
+            return;
         }
         self.printed = true;
         try self.out.flush();
     }
 };
 
-fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, text: []const u8, stdout: *Io.File.Writer, color: bool) !void {
+fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, text: []const u8, stdout: *Io.File.Writer, options: literal.Options) !void {
     const out = &stdout.interface;
-    var output: FileOutput = .{ .out = out, .text = text, .color = color };
+    var output: FileOutput = .{ .out = out, .text = text, .options = options };
     const result = if (files) |source|
         output.print(gpa, io, source)
     else if (text.len == 0)
         copyInput(io, out)
-    else switch (color) {
-        inline else => |enabled| literal.filter(gpa, io, text, out, enabled),
-    };
+    else
+        literal.filter(gpa, io, text, out, options);
     const printed = result catch |err| switch (err) {
         error.WriteFailed => writeFailed(stdout),
         else => |e| return e,

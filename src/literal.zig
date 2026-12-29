@@ -4,7 +4,12 @@ const Io = std.Io;
 const width = std.simd.suggestVectorLength(u8) orelse 16;
 const Block = @Vector(width, u8);
 
-pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
+pub const Options = struct {
+    color: bool = false,
+    ignore_case: bool = false,
+};
+
+pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer, options: Options) !bool {
     std.debug.assert(text.len > 0);
     const read_size = 64 * 1024;
     var input: std.ArrayList(u8) = .empty;
@@ -22,7 +27,7 @@ pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer,
         const complete = afterLastNewline(buffer[0..n]);
         if (complete == 0) continue;
         const end = carried + complete;
-        if (try printMatches(input.items[0..end], text, out, color)) {
+        if (try printMatches(input.items[0..end], text, out, options)) {
             printed = true;
             try out.flush();
         }
@@ -30,22 +35,30 @@ pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer,
     }
     if (input.items.len == 0) return printed;
     input.appendAssumeCapacity('\n');
-    return try printMatches(input.items, text, out, color) or printed;
+    return try printMatches(input.items, text, out, options) or printed;
 }
 
-pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
+pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, options: Options) !bool {
+    return switch (options.ignore_case) {
+        inline else => |ignore_case| switch (options.color) {
+            inline else => |color| printLines(lines, text, out, .{ .color = color, .ignore_case = ignore_case }),
+        },
+    };
+}
+
+fn printLines(lines: []const u8, text: []const u8, out: *Io.Writer, comptime options: Options) !bool {
     var rest = lines;
-    while (find(rest, text)) |at| {
+    while (find(rest, text, options.ignore_case)) |at| {
         const start = afterLastNewline(rest[0..at]);
         const end = std.mem.findScalarPos(u8, rest, at + text.len, '\n').? + 1;
         const line = rest[start..end];
-        if (color) {
+        if (options.color) {
             var highlight: Highlight = .{ .out = out, .line = line };
             var pos = at - start;
             while (true) {
                 try highlight.add(pos, text.len);
                 pos += 1;
-                pos += find(line[pos..], text) orelse break;
+                pos += find(line[pos..], text, options.ignore_case) orelse break;
             }
             try highlight.finish();
         } else {
@@ -67,24 +80,32 @@ fn afterLastNewline(bytes: []const u8) usize {
     return if (std.mem.findScalarLast(u8, bytes[0..end], '\n')) |i| i + 1 else 0;
 }
 
-inline fn find(bytes: []const u8, text: []const u8) ?usize {
-    if (text.len == 1) return std.mem.findScalar(u8, bytes, text[0]);
+inline fn matchesByte(block: Block, byte: u8, comptime ignore_case: bool) @Vector(width, bool) {
+    const mask: u8 = if (ignore_case and std.ascii.isAlphabetic(byte)) 0x20 else 0;
+    return (block | @as(Block, @splat(mask))) == @as(Block, @splat(byte | mask));
+}
+
+inline fn find(bytes: []const u8, text: []const u8, comptime ignore_case: bool) ?usize {
+    if (!ignore_case and text.len == 1) return std.mem.findScalar(u8, bytes, text[0]);
     if (text.len > bytes.len) return null;
     const last = text.len - 1;
     var pos: usize = 0;
     while (pos + width <= bytes.len - last) : (pos += width) {
         const first_bytes: Block = bytes[pos..][0..width].*;
         const last_bytes: Block = bytes[pos + last ..][0..width].*;
-        const starts = first_bytes == @as(Block, @splat(text[0]));
-        const ends = last_bytes == @as(Block, @splat(text[last]));
+        const starts = matchesByte(first_bytes, text[0], ignore_case);
+        const ends = matchesByte(last_bytes, text[last], ignore_case);
         const candidates = starts & ends;
         if (!@reduce(.Or, candidates)) continue;
         var mask: @Int(.unsigned, width) = @bitCast(candidates);
         while (mask != 0) : (mask &= mask - 1) {
             const at = pos + @ctz(mask);
-            if (std.mem.eql(u8, bytes[at..][0..text.len], text)) return at;
+            if (ignore_case) {
+                if (last < 2 or std.ascii.eqlIgnoreCase(bytes[at..][1..last], text[1..last])) return at;
+            } else if (std.mem.eql(u8, bytes[at..][0..text.len], text)) return at;
         }
     }
+    if (ignore_case) return std.ascii.findIgnoreCasePosLinear(bytes, pos, text);
     return std.mem.findPosLinear(u8, bytes, pos, text);
 }
 
@@ -112,9 +133,22 @@ test "searching blocks agrees with searching each line separately" {
             try reference.writeAll(line);
             try reference.writeByte('\n');
         }
-        var output: Io.Writer = .fixed(&actual);
-        const printed = try printMatches(&input, text, &output, false);
-        try std.testing.expectEqual(reference.end != 0, printed);
-        try std.testing.expectEqualSlices(u8, reference.buffered(), output.buffered());
+        var uppercase: [pattern.len]u8 = undefined;
+        for ([_]bool{ false, true }) |ignore_case| {
+            const query = if (ignore_case) std.ascii.upperString(&uppercase, text) else text;
+            var output: Io.Writer = .fixed(&actual);
+            const printed = try printMatches(&input, query, &output, .{ .ignore_case = ignore_case });
+            try std.testing.expectEqual(reference.end != 0, printed);
+            try std.testing.expectEqualSlices(u8, reference.buffered(), output.buffered());
+        }
+    }
+}
+
+test "ignoring case only folds ASCII letters" {
+    for (0..256) |i| {
+        const byte: u8 = @intCast(i);
+        const other = byte ^ 0x20;
+        const block: Block = @splat(other);
+        try std.testing.expectEqual(std.ascii.isAlphabetic(byte), @reduce(.And, matchesByte(block, byte, true)));
     }
 }

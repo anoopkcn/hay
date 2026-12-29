@@ -212,6 +212,7 @@ class Cli(unittest.TestCase):
             cases = [
                 (["-f", "main", "--", "-project"], b"-project/main.zig\n-project/m-a-i-n.zig\n"),
                 (["./-project/", "--literal=main"], b"./-project/main.zig\n"),
+                (["-il", "MaIn", "--", "-project"], b"-project/main.zig\n"),
                 (["-l", "main", root], os.fsencode(root / "main.zig") + b"\n"),
                 ([root, "-l", "content"], b""),
                 (["-f", "absent", root], b""),
@@ -309,6 +310,7 @@ class Cli(unittest.TestCase):
         cases = [
             (["-l", "main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
             (["--literal", "aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
+            (["-il", "aba"], b"AbAbA abA", b"\x1b[32mAbAbA\x1b[39m \x1b[32mabA\x1b[39m\n"),
             (["-f", "ab"], b"a-b\nab\n", b"\x1b[32mab\x1b[39m\n\x1b[32ma\x1b[39m-\x1b[32mb\x1b[39m\n"),
             (["-f", "cd ab bc"], b"xabcdy\n", b"x\x1b[32mabcd\x1b[39my\n"),
             (["-f", "éx"], "aé x\n".encode(), "a\x1b[32mé\x1b[39m \x1b[32mx\x1b[39m\n".encode()),
@@ -321,7 +323,7 @@ class Cli(unittest.TestCase):
 
     def test_plain_output(self):
         data = b"before main after\n"
-        for args in (["-l", "main"], ["-f", "main"]):
+        for args in (["-l", "main"], ["-il", "MAIN"], ["-f", "main"]):
             with self.subTest(args=args):
                 self.assertEqual(self.terminal_output(args, data, NO_COLOR="1"), data)
                 self.assertEqual(self.terminal_output(args, data, TERM="dumb"), data)
@@ -351,6 +353,12 @@ class Cli(unittest.TestCase):
             (["-l", "x=y"], b"before x=y after\n", b"before x=y after\n"),
             (["-l", "abc"], b"ABC\na b c\na\nbc", b""),
             (["-l", "abc"], b"", b""),
+            (["-i", "-l", "MaIn"], b"src/MAIN.zig\nmain\nm-a-i-n\nmaIn MAIN", b"src/MAIN.zig\nmain\nmaIn MAIN\n"),
+            (["--literal=a.b c", "--ignore-case"], b"a-b C\nA.B  C\nA.b C\r\n", b"A.b C\r\n"),
+            (["-il=x"], b"\xff\0X\nx\nY\n", b"\xff\0X\nx\n"),
+            (["-il", "éX"], "Éx\néx\nÉX".encode(), "éx\n".encode()),
+            (["--ignore-case", "-l", "ab"], b"a-b\nA\nB\n", b""),
+            (["-l", "-i"], b"-I\n-i\n", b"-i\n"),
         ]
         for args, data, expected in cases:
             with self.subTest(args=args, data=data):
@@ -383,15 +391,18 @@ class Cli(unittest.TestCase):
         text = b"a b c d e f g h i " + b"x" * 2048
         line = b"z" * 65530 + text + b"z" * 131072
         data = line + b"\n" + b"y" * 131072 + b"\n" + line
-        result = subprocess.run([hay, "-l", text], input=data, capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, (line + b"\n") * 2)
+        for args in (["-l", text], ["-il", text.upper()]):
+            result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, (line + b"\n") * 2)
 
     def test_invalid_arguments(self):
         for args in (
             ["a", "b"], ["--"], ["--unknown"], ["-l"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
             ["--session", "-q", "a"], ["-f", "x", "--session"], ["--session", "-l", "y"], ["--session=1"],
             ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
+            ["-i"], ["-il"], ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-f", "b"],
+            ["-i", "-f", "a"], ["-q", "a", "--ignore-case"], ["--session", "-i"],
         ):
             with self.subTest(args=args):
                 result = subprocess.run([hay, *args], input=b"a\nb\n", capture_output=True, timeout=5)
@@ -400,7 +411,7 @@ class Cli(unittest.TestCase):
                 self.assertTrue(result.stderr)
 
     def test_empty_filter(self):
-        for args in (["-l", ""], ["-f", ""], ["-f", "   "]):
+        for args in (["-l", ""], ["-il", ""], ["-f", ""], ["-f", "   "]):
             for data in (b"", b"\n", b"a\n\n", b"a\0\xff\r", b"x" * 65536, b"y" * 1048577):
                 result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if data else 1)
