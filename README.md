@@ -12,7 +12,7 @@ hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone
 
 ## Install
 
-The install script downloads the latest release for your system and installs it as `~/.local/bin/hay`. It checks the archive against the published SHA-256 checksum and runs `hay version` on the new binary before replacing an existing installation. Run the same command again later to update.
+The install script downloads the latest release for your system and installs it as `~/.local/bin/hay`. It checks the archive against the published SHA-256 checksum and verifies that the new binary can print its version before replacing an existing installation. Run the same command again later to update.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anoopkcn/hay/HEAD/install.sh | sh
@@ -64,7 +64,7 @@ hay "hello world" < messages.txt
 hay -- -f < commands.txt
 ```
 
-Quote a phrase so the shell passes it as one argument. Use `--` before text that starts with a dash. To search for `version`, run `hay -- version`. The search text must fit on one line. `hay ""` matches every line.
+Quote a phrase so the shell passes it as one argument. Use `--` before text that starts with a dash. The search text must fit on one line. `hay ""` matches every line.
 
 Hay prints each matching line once as input arrives. It adds a newline if the last matching line lacks one. If a later read fails, some output may already have been written.
 
@@ -112,9 +112,10 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
 | `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
+| `--version` | Print the version. `hay version` searches for the text `version`. |
 | `-h`, `--help` | Print the help. |
 
-A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`. `hay version` prints the version.
+A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
 
 With `--filter`, hay needs no terminal, which makes it usable in scripts:
 

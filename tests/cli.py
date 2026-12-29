@@ -91,6 +91,12 @@ class Cli(unittest.TestCase):
         self.child.terminate()
         self.assertEqual(self.child.wait(timeout=5), -signal.SIGTERM)
 
+    def test_version(self):
+        result = subprocess.run([hay, "--version"], input=b"--version\n", capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, rb"\Ahay \d+\.\d+\.\d+\S*\n\Z")
+        self.assertEqual(result.stderr, b"")
+
     def test_literal_search(self):
         cases = [
             (["main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
@@ -98,7 +104,8 @@ class Cli(unittest.TestCase):
             (["  "], b"\n \na  b\n", b"a  b\n"),
             (["x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
             (["é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
-            (["--", "version"], b"hay version\n", b"hay version\n"),
+            (["version"], b"skip\nversion info\nversions\n", b"version info\nversions\n"),
+            (["--", "--version"], b"version\nhay --version\n", b"hay --version\n"),
             (["--", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
             (["x=y"], b"before x=y after\n", b"before x=y after\n"),
             (["abc"], b"ABC\na b c\na\nbc", b""),

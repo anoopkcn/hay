@@ -26,11 +26,10 @@ pub const panic = std.debug.FullPanic(struct {
 const usage =
     \\Usage: hay [options] < lines
     \\       hay [--] <text> < lines
-    \\       hay version
+    \\       hay --version
     \\
     \\hay <text> prints lines containing the literal text in input order.
-    \\Matching is case-sensitive. Use -- before version or text that starts
-    \\with a dash.
+    \\Matching is case-sensitive. Use -- before text that starts with a dash.
     \\
     \\  -q, --query <text>   Start the fuzzy finder with this query.
     \\  -f, --filter <text>  Print fuzzy matches, best first, without
@@ -41,6 +40,7 @@ const usage =
     \\      --history        Rank the lines as shell history, newest first:
     \\                       ties go to the earlier line whatever its
     \\                       length, and paths earn no file name bonus.
+    \\      --version        Print the version.
     \\  -h, --help           Print this help.
     \\
     \\Fuzzy queries accept up to eight terms of 64 bytes each. The interactive
@@ -85,8 +85,8 @@ const Options = struct {
     fn parse(args: []const []const u8) Options {
         if (args.len <= 1) return .{};
         const first = args[1];
-        if (std.mem.eql(u8, first, "version")) {
-            if (args.len > 2) fail("version takes no arguments", .{});
+        if (std.mem.eql(u8, first, "--version")) {
+            if (args.len > 2) fail("--version takes no arguments", .{});
             return .{ .command = .version };
         }
         const escaped = std.mem.eql(u8, first, "--");
@@ -295,7 +295,8 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqualStrings("x=y", options.filter.?);
     try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
     try std.testing.expectEqual(.fuzzy, Options.parse(&.{"hay"}).command);
-    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "version" }).command);
+    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "--version" }).command);
+    try std.testing.expectEqual(.literal, Options.parse(&.{ "hay", "version" }).command);
     try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-q", "x", "--help" }).command);
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
     const tall: Options = .parse(&.{ "hay", "--height=100%" });

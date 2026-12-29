@@ -51,7 +51,9 @@ main() {
     fi
     [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $archive"
     tar -xzf "$tmp/$archive" -C "$tmp" hay || fail "cannot unpack $archive"
-    version=$("$tmp/hay" version) || fail "the downloaded binary does not run on this system"
+    version=$("$tmp/hay" --version 2>/dev/null) ||
+        version=$("$tmp/hay" version </dev/null) ||
+        fail "the downloaded binary does not run on this system"
     case "$version" in
         "hay "[0-9]*) ;;
         *) fail "unexpected version output" ;;

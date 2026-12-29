@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
         else => b.standardOptimizeOption(.{ .preferred_optimize_mode = .fast }),
     };
 
-    // The version is set in build.zig.zon, and "hay version" prints it.
+    // The version is set in build.zig.zon, and "hay --version" prints it.
     const options = b.addOptions();
     options.addOption([]const u8, "version", package.version);
 
