@@ -97,6 +97,22 @@ class Cli(unittest.TestCase):
         self.assertRegex(result.stdout, rb"\Ahay \d+\.\d+\.\d+\S*\n\Z")
         self.assertEqual(result.stderr, b"")
 
+    def test_terminal_stdin(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for args in ([], ["hello"], [""], ["-q", "hello"], ["-f", "hello"], ["-f", ""]):
+            with self.subTest(args=args):
+                result = subprocess.run([hay, *args], stdin=slave, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"hay: no input. See 'hay --help'.\n")
+        for flag in ("--help", "--version"):
+            result = subprocess.run([hay, flag], stdin=slave, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout)
+            self.assertEqual(result.stderr, b"")
+
     def test_literal_search(self):
         cases = [
             (["main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),

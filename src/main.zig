@@ -28,6 +28,7 @@ const usage =
     \\       hay [--] <text> < lines
     \\       hay --version
     \\
+    \\Pipe lines to hay or redirect a file to stdin.
     \\hay <text> prints lines containing the literal text in input order.
     \\Matching is case-sensitive. Use -- before text that starts with a dash.
     \\
@@ -160,26 +161,25 @@ fn run(init: std.process.Init) !void {
     // earlier command put in the same file.
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
-    var query = switch (options.command) {
-        .help, .version => {
-            const printed = if (options.command == .version)
-                out.print("hay {s}\n", .{version})
-            else
-                out.writeAll(usage);
-            printed catch writeFailed(&stdout);
-            out.flush() catch writeFailed(&stdout);
-            return;
-        },
-        .literal => return streamFilter(gpa, io, options.query, &stdout),
-        .fuzzy => match.Query.parseChecked(options.filter orelse options.query) catch |err|
-            fail("{s}", .{match.Query.errorMessage(err)}),
-    };
+    if (options.command == .help or options.command == .version) {
+        const printed = if (options.command == .version)
+            out.print("hay {s}\n", .{version})
+        else
+            out.writeAll(usage);
+        printed catch writeFailed(&stdout);
+        out.flush() catch writeFailed(&stdout);
+        return;
+    }
+
+    if (try Io.File.stdin().isTty(io)) fail("no input. See 'hay --help'.", .{});
+    if (options.command == .literal) return streamFilter(gpa, io, options.query, &stdout);
+    var query = match.Query.parseChecked(options.filter orelse options.query) catch |err|
+        fail("{s}", .{match.Query.errorMessage(err)});
     query.history = options.history;
     if (options.filter != null and query.isEmpty()) return streamFilter(gpa, io, "", &stdout);
     var store: Store = try .init(gpa);
     if (options.filter == null) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
-        if (try Io.File.stdin().isTty(io)) fail("no input. Pipe lines to it, as in: fd | hay", .{});
         const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),

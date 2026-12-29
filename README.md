@@ -44,7 +44,7 @@ hay is tested on an Apple Silicon Mac and on x86_64 Linux.
 
 ## Usage
 
-Pipe lines into hay, and use what it prints. The lines can be file paths, shell history, branch names or anything else.
+Pipe lines into hay or redirect a file to stdin. If you start a search with stdin connected to a terminal, hay exits with status 2 and directs you to `hay --help`.
 
 ```sh
 vim "$(fd --type f | hay)"
