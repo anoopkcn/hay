@@ -32,13 +32,13 @@ def color_env(**overrides):
 
 
 class Cli(unittest.TestCase):
-    def start(self, *args, rows=12, env=None):
+    def start(self, *args, rows=12, env=None, cwd=None, terminal_stdin=False):
         self.master, slave = pty.openpty()
         self.resize(rows)
         try:
             self.child = subprocess.Popen(
-                [hay, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=slave, preexec_fn=attach_terminal, env=env,
+                [hay, *args], stdin=slave if terminal_stdin else subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=slave, preexec_fn=attach_terminal, env=env, cwd=cwd,
             )
         finally:
             os.close(slave)
@@ -52,7 +52,8 @@ class Cli(unittest.TestCase):
             self.child.kill()
         os.close(self.master)
         self.child.wait(timeout=5)
-        self.child.stdin.close()
+        if self.child.stdin:
+            self.child.stdin.close()
         self.child.stdout.close()
 
     def feed(self, data):
@@ -110,17 +111,127 @@ class Cli(unittest.TestCase):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        for args in ([], ["hello"], [""], ["-q", "hello"], ["-f", "hello"], ["-f", ""]):
-            with self.subTest(args=args):
-                result = subprocess.run([hay, *args], stdin=slave, capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stdout, b"")
-                self.assertEqual(result.stderr, b"hay: no input. See 'hay --help'.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "hello.txt").touch()
+            for args in (["-l", "hello"], ["-f", "hlo"], ["-f", ""]):
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, *args], cwd=tmp, stdin=slave, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b"hello.txt\n")
+                    self.assertEqual(result.stderr, b"")
         for flag in ("--help", "--version"):
             result = subprocess.run([hay, flag], stdin=slave, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(result.stdout)
             self.assertEqual(result.stderr, b"")
+
+    def test_finder_in_current_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "hello.txt").touch()
+            self.start(cwd=tmp, terminal_stdin=True, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"hello.txt")
+            self.accept(b"", b"hello.txt\n")
+
+    def test_finder_in_explicit_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            (root / "main.zig").touch()
+            (root / "readme").touch()
+            self.start("proj", "-q", "mnz", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"proj/main.zig")
+            self.accept(b"", b"proj/main.zig\n")
+
+    def test_directory_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "-project"
+            root.mkdir()
+            for name in ("main.zig", "m-a-i-n.zig", "other"):
+                (root / name).write_bytes(b"content")
+            cases = [
+                (["-f", "main", "--", "-project"], b"-project/main.zig\n-project/m-a-i-n.zig\n"),
+                (["./-project/", "--literal=main"], b"./-project/main.zig\n"),
+                (["-l", "main", root], os.fsencode(root / "main.zig") + b"\n"),
+                ([root, "-l", "content"], b""),
+                (["-f", "absent", root], b""),
+            ]
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, *args], input=b"main\ncontent\n", cwd=tmp, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+            for path in ["main", root / "main.zig"]:
+                result = subprocess.run([hay, path], input=b"main\n", cwd=tmp, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"cannot open directory", result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / ".gitignore").write_bytes(
+                b"# ignore\n*.log\r\n!keep.log\n/build/\n**/cache/\nsrc/*.bin\n"
+                b"temp?\n\\#literal\n\\!bang\nlogs/[ab].txt\n"
+            )
+            visible = {"keep.log", "src/a.txt", "src/build/ok", "src/sub/x.bin", "src/ok.log", "logs/c.txt", "temp"}
+            hidden = {".gitignore", ".env", ".config/app", "src/.gitignore"}
+            ignored = {"build/out", "src/cache/junk", "cache/file", "a.log", "src/n.bin", "src/drop.log",
+                       "temp1", "#literal", "!bang", "logs/a.txt", "src/drop.txt"}
+            for name in visible | hidden | ignored | {".private.log", "bad\nname", "dir\nname/skip"}:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            (root / "src/.gitignore").write_text("!ok.log\ndrop.txt\n")
+            (root / "src/loop").symlink_to(root)
+            (root / "link").symlink_to(root / "temp")
+            os.mkfifo(root / "fifo")
+            for flags, expected in [
+                ([], visible), (["--hidden"], visible | hidden), (["--no-ignore"], visible | ignored),
+                (["--hidden", "--no-ignore"], visible | hidden | ignored | {".private.log"}),
+            ]:
+                with self.subTest(flags=flags):
+                    out = subprocess.check_output([hay, ".", "-f", "", *flags], cwd=root, input=b"unrelated\n", timeout=5)
+                    self.assertCountEqual(out.decode().splitlines(), expected)
+            out = subprocess.check_output([hay, "-l", "", "src"], cwd=root, timeout=5)
+            self.assertCountEqual(out.decode().splitlines(), [s for s in visible if s.startswith("src/")])
+
+    def test_ignore_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git/info").mkdir(parents=True)
+            (root / ".git/info/exclude").write_text("*.tmp\n/only-here.txt\n")
+            (root / ".gitignore").write_text("!keep.tmp\n")
+            (root / "sub").mkdir()
+            (root / "sub/.gitignore").write_text("!other.tmp\n")
+            for name in ("only-here.txt", "sub/only-here.txt", "sub/other.tmp", "sub/keep.tmp", "sub/drop.tmp"):
+                (root / name).touch()
+            expected = ["sub/only-here.txt", "sub/other.tmp", "sub/keep.tmp"]
+            for arg in (".", "sub"):
+                out = subprocess.check_output([hay, arg, "-f", ""], cwd=root, timeout=5)
+                self.assertCountEqual(out.decode().splitlines(), expected)
+
+    def test_large_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [f"file{i:04}.zig" for i in range(1100)]
+            for name in paths:
+                (root / name).touch()
+            (root / ".gitignore").write_text("file*7.zig\n")
+            out = subprocess.check_output([hay, ".", "-l", "file"], cwd=root, timeout=5)
+            self.assertCountEqual(out.decode().splitlines(), [s for s in paths if not s.endswith("7.zig")])
+
+    def test_parallel_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = {f"d{i}/s{j}/file{k}.zig" for i in range(12) for j in range(4) for k in range(3)}
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            for flag, text in [("-l", ".zig"), ("-f", "flzg"), ("-f", "")]:
+                out = subprocess.check_output([hay, ".", flag, text], cwd=root, timeout=5)
+                self.assertCountEqual(out.decode().splitlines(), paths)
 
     def terminal_output(self, args, data, **env):
         master, slave = pty.openpty()
@@ -135,12 +246,12 @@ class Cli(unittest.TestCase):
 
     def test_terminal_matches(self):
         cases = [
-            (["main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
-            (["aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
+            (["-l", "main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
+            (["--literal", "aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
             (["-f", "ab"], b"a-b\nab\n", b"\x1b[32mab\x1b[39m\n\x1b[32ma\x1b[39m-\x1b[32mb\x1b[39m\n"),
             (["-f", "cd ab bc"], b"xabcdy\n", b"x\x1b[32mabcd\x1b[39my\n"),
             (["-f", "éx"], "aé x\n".encode(), "a\x1b[32mé\x1b[39m \x1b[32mx\x1b[39m\n".encode()),
-            ([""], b"plain\n", b"plain\n"),
+            (["-l", ""], b"plain\n", b"plain\n"),
             (["-f", " "], b"plain\n", b"plain\n"),
         ]
         for args, data, expected in cases:
@@ -149,7 +260,7 @@ class Cli(unittest.TestCase):
 
     def test_plain_output(self):
         data = b"before main after\n"
-        for args in (["main"], ["-f", "main"]):
+        for args in (["-l", "main"], ["-f", "main"]):
             with self.subTest(args=args):
                 self.assertEqual(self.terminal_output(args, data, NO_COLOR="1"), data)
                 self.assertEqual(self.terminal_output(args, data, TERM="dumb"), data)
@@ -168,17 +279,17 @@ class Cli(unittest.TestCase):
 
     def test_literal_search(self):
         cases = [
-            (["main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
-            (["a.b c"], b"a-b c\nc a.b\na.b  c\na.b c\r\n", b"a.b c\r\n"),
-            (["  "], b"\n \na  b\n", b"a  b\n"),
-            (["x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
-            (["é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
-            (["version"], b"skip\nversion info\nversions\n", b"version info\nversions\n"),
-            (["--", "--version"], b"version\nhay --version\n", b"hay --version\n"),
-            (["--", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
-            (["x=y"], b"before x=y after\n", b"before x=y after\n"),
-            (["abc"], b"ABC\na b c\na\nbc", b""),
-            (["abc"], b"", b""),
+            (["-l", "main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
+            (["-l", "a.b c"], b"a-b c\nc a.b\na.b  c\na.b c\r\n", b"a.b c\r\n"),
+            (["-l", "  "], b"\n \na  b\n", b"a  b\n"),
+            (["-l", "x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
+            (["-l", "é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
+            (["-l", "version"], b"skip\nversion info\nversions\n", b"version info\nversions\n"),
+            (["--literal=--version"], b"version\nhay --version\n", b"hay --version\n"),
+            (["-l", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
+            (["-l", "x=y"], b"before x=y after\n", b"before x=y after\n"),
+            (["-l", "abc"], b"ABC\na b c\na\nbc", b""),
+            (["-l", "abc"], b"", b""),
         ]
         for args, data, expected in cases:
             with self.subTest(args=args, data=data):
@@ -198,7 +309,7 @@ class Cli(unittest.TestCase):
         self.accept(b"", b"m-a-i-n\n")
 
     def test_literal_streams_complete_lines(self):
-        self.start("hello")
+        self.start("-l", "hello")
         self.feed(b"skip\nhello one\ntwo hel")
         self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
         self.assertEqual(os.read(self.child.stdout.fileno(), 1024), b"hello one\n")
@@ -211,12 +322,15 @@ class Cli(unittest.TestCase):
         text = b"a b c d e f g h i " + b"x" * 2048
         line = b"z" * 65530 + text + b"z" * 131072
         data = line + b"\n" + b"y" * 131072 + b"\n" + line
-        result = subprocess.run([hay, text], input=data, capture_output=True, timeout=5)
+        result = subprocess.run([hay, "-l", text], input=data, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, (line + b"\n") * 2)
 
-    def test_literal_arguments(self):
-        for args in (["a", "b"], ["--"], ["--unknown"], ["a", "-f", "b"], ["-q", "a", "b"], ["a\nb"]):
+    def test_invalid_arguments(self):
+        for args in (
+            ["a", "b"], ["--"], ["--unknown"], ["-l"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
+            ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
+        ):
             with self.subTest(args=args):
                 result = subprocess.run([hay, *args], input=b"a\nb\n", capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)
@@ -224,7 +338,7 @@ class Cli(unittest.TestCase):
                 self.assertTrue(result.stderr)
 
     def test_empty_filter(self):
-        for args in ([""], ["-f", ""], ["-f", "   "]):
+        for args in (["-l", ""], ["-f", ""], ["-f", "   "]):
             for data in (b"", b"\n", b"a\n\n", b"a\0\xff\r", b"x" * 65536, b"y" * 1048577):
                 result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if data else 1)

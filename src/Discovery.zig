@@ -1,0 +1,258 @@
+const Discovery = @This();
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Ignore = @import("Ignore.zig");
+
+dir: Io.Dir,
+prefix: []const u8,
+options: Options,
+
+pub const Options = struct {
+    hidden: bool = false,
+    no_ignore: bool = false,
+};
+
+pub fn open(io: Io, path: []const u8, options: Options) !Discovery {
+    const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    return .{
+        .dir = dir,
+        .prefix = if (std.mem.eql(u8, trimmed, ".")) "" else if (trimmed.len == 0) "/" else trimmed,
+        .options = options,
+    };
+}
+
+const Job = struct {
+    path: []const u8,
+    ignore: ?*const Ignore,
+};
+
+fn ancestors(io: Io, arena: Allocator, path: []const u8) !?*const Ignore {
+    var current = path;
+    var parents: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const git = try std.fs.path.join(arena, &.{ current, ".git" });
+        if (Io.Dir.cwd().access(io, git, .{})) |_| break else |_| {}
+        current = std.fs.path.dirname(current) orelse return null;
+        try parents.append(arena, current);
+    }
+    var ignore: ?*const Ignore = null;
+    while (parents.pop()) |parent| {
+        const dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch continue;
+        defer dir.close(io);
+        const base = if (parent.len == 1) 1 else parent.len + 1;
+        if (parent.len == current.len) ignore = try Ignore.excludeFile(arena, io, dir, base, ignore);
+        ignore = try Ignore.load(arena, io, dir, base, ignore);
+    }
+    return ignore;
+}
+
+pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
+    defer source.dir.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = if (source.options.no_ignore) 0 else source.dir.realPath(io, &buf) catch 0;
+    const root = std.mem.trimEnd(u8, buf[0..len], "/");
+    const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
+    const Pool = Workers(@TypeOf(sink));
+    var pool: Pool = .{
+        .io = io,
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .source = source,
+        .root_len = root.len + 1,
+        .sink = sink,
+    };
+    defer {
+        while (pool.jobs.popFront()) |job| gpa.free(job.path);
+        pool.jobs.deinit(gpa);
+    }
+    var worker: Worker = .{};
+    defer worker.deinit(gpa);
+    try pool.scan(&worker, source.dir, .{ .path = root, .ignore = ignore });
+    if (pool.jobs.len == 0) return;
+
+    var group: Io.Group = .init;
+    const max_workers = if (@import("builtin").os.tag == .macos) 6 else 12;
+    const count = @min(max_workers, std.Thread.getCpuCount() catch 1);
+    for (1..count) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    pool.work(&worker);
+    try group.await(io);
+    if (pool.failure) |err| return err;
+}
+
+const Worker = struct {
+    names: std.ArrayList(u8) = .empty,
+    entries: std.ArrayList(struct { end: usize, directory: bool }) = .empty,
+    path: std.ArrayList(u8) = .empty,
+    output: std.ArrayList(u8) = .empty,
+
+    fn deinit(w: *Worker, gpa: Allocator) void {
+        w.names.deinit(gpa);
+        w.entries.deinit(gpa);
+        w.path.deinit(gpa);
+        w.output.deinit(gpa);
+    }
+
+    const RuleFiles = struct { git: bool, ignore: bool };
+
+    fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, options: Options) !RuleFiles {
+        var entries: [128]Io.Dir.Entry = undefined;
+        w.names.clearRetainingCapacity();
+        w.entries.clearRetainingCapacity();
+        var has_ignore = false;
+        var has_git = false;
+        while (reader.state != .finished and w.entries.items.len < 512) {
+            const n = try reader.read(io, &entries);
+            for (entries[0..n]) |entry| {
+                const name = entry.name;
+                if (name[0] == '.') {
+                    if (std.mem.eql(u8, name, ".gitignore")) has_ignore = true;
+                    if (std.mem.eql(u8, name, ".git")) has_git = true;
+                    if (!options.hidden) continue;
+                }
+                if (std.mem.findScalar(u8, name, '\n') != null) continue;
+                const kind = if (entry.kind == .unknown)
+                    (reader.dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue).kind
+                else
+                    entry.kind;
+                if (kind != .directory and kind != .file) continue;
+                try w.names.appendSlice(gpa, name);
+                try w.entries.append(gpa, .{ .end = w.names.items.len, .directory = kind == .directory });
+            }
+        }
+        const more = reader.state != .finished;
+        return .{ .git = has_git or more, .ignore = has_ignore or more };
+    }
+};
+
+fn Workers(comptime Sink: type) type {
+    return struct {
+        const Pool = @This();
+
+        io: Io,
+        gpa: Allocator,
+        arena: Allocator,
+        source: Discovery,
+        root_len: usize,
+        sink: Sink,
+        jobs: std.Deque(Job) = .empty,
+        mutex: Io.Mutex = .init,
+        ready: Io.Condition = .init,
+        active: usize = 0,
+        failure: ?anyerror = null,
+        output_mutex: Io.Mutex = .init,
+        output_error: ?anyerror = null,
+
+        fn run(pool: *Pool) void {
+            var worker: Worker = .{};
+            defer worker.deinit(pool.gpa);
+            pool.work(&worker);
+        }
+
+        fn work(pool: *Pool, worker: *Worker) void {
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            while (pool.failure == null) {
+                if (pool.jobs.popFront()) |job| {
+                    pool.active += 1;
+                    pool.mutex.unlock(pool.io);
+                    const result = pool.visit(worker, job);
+                    pool.gpa.free(job.path);
+                    pool.mutex.lockUncancelable(pool.io);
+                    pool.active -= 1;
+                    result catch |err| {
+                        pool.failure = err;
+                    };
+                } else if (pool.active == 0) {
+                    break;
+                } else {
+                    pool.ready.waitUncancelable(pool.io, &pool.mutex);
+                }
+            }
+            pool.ready.broadcast(pool.io);
+        }
+
+        fn enqueue(pool: *Pool, path: []const u8, ignore: ?*const Ignore) !void {
+            const copy = try pool.gpa.dupe(u8, path);
+            errdefer pool.gpa.free(copy);
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            try pool.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = ignore });
+            pool.ready.signal(pool.io);
+        }
+
+        fn visit(pool: *Pool, w: *Worker, job: Job) !void {
+            const dir = pool.source.dir.openDir(pool.io, job.path[pool.root_len..], .{
+                .iterate = true,
+                .follow_symlinks = false,
+            }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => return,
+                else => |e| return e,
+            };
+            defer dir.close(pool.io);
+            try pool.scan(w, dir, job);
+        }
+
+        fn scan(pool: *Pool, w: *Worker, dir: Io.Dir, job: Job) !void {
+            const options = pool.source.options;
+            const base = job.path.len + 1;
+            w.path.clearRetainingCapacity();
+            try w.path.appendSlice(pool.gpa, job.path);
+            try w.path.append(pool.gpa, '/');
+            var buf: [32768]u8 align(@alignOf(usize)) = undefined;
+            var reader: Io.Dir.Reader = .init(dir, &buf);
+            reader.state = .reading;
+            var ignore = job.ignore;
+            var first = true;
+            while (reader.state != .finished) {
+                const found = try w.readBatch(pool.gpa, pool.io, &reader, options);
+                if (first and !options.no_ignore) {
+                    if (found.git) ignore = try Ignore.excludeFile(pool.arena, pool.io, dir, base, ignore);
+                    if (found.ignore) ignore = try Ignore.load(pool.arena, pool.io, dir, base, ignore);
+                    first = false;
+                }
+                var start: usize = 0;
+                for (w.entries.items) |entry| {
+                    const name = w.names.items[start..entry.end];
+                    start = entry.end;
+                    w.path.items.len = base;
+                    try w.path.appendSlice(pool.gpa, name);
+                    const path = w.path.items;
+                    if (ignore) |rules| {
+                        if (rules.excludes(path, name, entry.directory)) continue;
+                    }
+                    if (entry.directory) {
+                        try pool.enqueue(path, ignore);
+                        continue;
+                    }
+                    const prefix = pool.source.prefix;
+                    try w.output.appendSlice(pool.gpa, prefix);
+                    if (prefix.len > 0 and prefix[prefix.len - 1] != '/') try w.output.append(pool.gpa, '/');
+                    try w.output.appendSlice(pool.gpa, path[pool.root_len..]);
+                    try w.output.append(pool.gpa, '\n');
+                    if (w.output.items.len >= 32768) try pool.flush(w);
+                }
+                try pool.flush(w);
+            }
+        }
+
+        fn flush(pool: *Pool, w: *Worker) !void {
+            if (w.output.items.len == 0) return;
+            pool.output_mutex.lockUncancelable(pool.io);
+            defer pool.output_mutex.unlock(pool.io);
+            if (pool.output_error) |err| return err;
+            pool.sink.append(w.output.items) catch |err| {
+                pool.output_error = err;
+                return err;
+            };
+            w.output.clearRetainingCapacity();
+        }
+    };
+}
+
+test {
+    _ = Ignore;
+}

@@ -1,6 +1,3 @@
-//! hay: a minimal fuzzy finder. Reads lines from stdin and prints the ones
-//! the user selects.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -11,6 +8,7 @@ const literal = @import("literal.zig");
 const Highlight = @import("Highlight.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
+const Discovery = @import("Discovery.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
@@ -25,19 +23,20 @@ pub const panic = std.debug.FullPanic(struct {
 }.panic);
 
 const usage =
-    \\Usage: hay [options] < lines
-    \\       hay [--] <text> < lines
+    \\Usage: hay [options] [directory]
     \\       hay --version
     \\
-    \\Pipe lines to hay or redirect a file to stdin.
-    \\hay <text> prints lines containing the literal text in input order.
-    \\Matching is case-sensitive. Use -- before text that starts with a dash.
-    \\Terminal matches appear in green. Set NO_COLOR or TERM=dumb to
-    \\disable color.
+    \\Search file paths under the given directory. Without a directory,
+    \\search piped or redirected lines. At a terminal,
+    \\the default directory is the current one.
     \\
+    \\Choose one search mode. The default is the interactive fuzzy finder.
     \\  -q, --query <text>   Start the fuzzy finder with this query.
-    \\  -f, --filter <text>  Print fuzzy matches, best first, without
-    \\                       opening the interface.
+    \\  -f, --filter <text>  Print fuzzy matches, best first.
+    \\  -l, --literal <text> Print lines containing this exact, case-sensitive
+    \\                       text in input order.
+    \\      --hidden         Include hidden files and directories.
+    \\      --no-ignore      Skip .gitignore and .git/info/exclude rules.
     \\      --height <rows>  Draw on this many rows below the cursor, or on a
     \\                       share of the window such as 40%, the default.
     \\                       100% takes the whole window.
@@ -46,6 +45,10 @@ const usage =
     \\                       length, and paths earn no file name bonus.
     \\      --version        Print the version.
     \\  -h, --help           Print this help.
+    \\
+    \\Use -- before a directory whose name starts with a dash.
+    \\Terminal matches appear in green. Set NO_COLOR or TERM=dumb to
+    \\disable color.
     \\
     \\Fuzzy queries accept up to eight terms of 64 bytes each. The interactive
     \\prompt holds up to 1024 bytes including spaces.
@@ -63,21 +66,26 @@ const exit_error = 2;
 const exit_canceled = 130;
 
 const Options = struct {
-    command: Command = .fuzzy,
+    command: Command = .interactive,
     query: []const u8 = "",
-    filter: ?[]const u8 = null,
+    directory: ?[]const u8 = null,
+    files: Discovery.Options = .{},
     height: Terminal.Height = .default,
     history: bool = false,
 
-    const Command = enum { fuzzy, literal, version, help };
+    const Command = enum { interactive, query, filter, literal, version, help };
 
-    const Flag = enum { query, filter, height, history, help };
+    const Flag = enum { query, filter, literal, height, history, hidden, no_ignore, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
         .{ "--query", .query },
         .{ "-f", .filter },
         .{ "--filter", .filter },
+        .{ "-l", .literal },
+        .{ "--literal", .literal },
+        .{ "--hidden", .hidden },
+        .{ "--no-ignore", .no_ignore },
         .{ "--height", .height },
         .{ "--history", .history },
         .{ "-h", .help },
@@ -93,41 +101,57 @@ const Options = struct {
             if (args.len > 2) fail("--version takes no arguments", .{});
             return .{ .command = .version };
         }
-        const escaped = std.mem.eql(u8, first, "--");
-        if (escaped or !std.mem.startsWith(u8, first, "-")) {
-            const values = if (escaped) args[2..] else args[1..];
-            if (values.len != 1) fail("literal search takes one argument. Quote text containing spaces.", .{});
-            const text = values[0];
-            if (std.mem.findScalar(u8, text, '\n') != null) fail("search text cannot contain a newline", .{});
-            return .{ .command = .literal, .query = text };
-        }
         var options: Options = .{};
+        var positional = false;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (!positional and std.mem.eql(u8, arg, "--")) {
+                positional = true;
+                if (i + 1 == args.len) fail("-- needs a directory", .{});
+                continue;
+            }
+            if (positional or !std.mem.startsWith(u8, arg, "-")) {
+                if (options.directory != null) fail("expected one directory", .{});
+                if (arg.len == 0 or std.mem.findScalar(u8, arg, '\n') != null) fail("invalid directory name", .{});
+                options.directory = arg;
+                continue;
+            }
             const eq = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
             const flag = flags.get(name) orelse fail("unknown option '{s}'. Try --help.", .{arg});
-            if (flag == .help or flag == .history) {
-                if (eq != null) fail("{s} takes no value", .{name});
-                if (flag == .help) return .{ .command = .help };
-                options.history = true;
-                continue;
-            }
-            const value = if (eq) |at| arg[at + 1 ..] else value: {
-                i += 1;
-                if (i == args.len) fail("{s} needs a value", .{name});
-                break :value args[i];
+            const value = switch (flag) {
+                .query, .filter, .literal, .height => if (eq) |at| arg[at + 1 ..] else value: {
+                    i += 1;
+                    if (i == args.len) fail("{s} needs a value", .{name});
+                    break :value args[i];
+                },
+                else => if (eq != null) fail("{s} takes no value", .{name}) else "",
             };
             switch (flag) {
-                .query => options.query = value,
-                .filter => options.filter = value,
+                .help => return .{ .command = .help },
+                .history => options.history = true,
+                .hidden => options.files.hidden = true,
+                .no_ignore => options.files.no_ignore = true,
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                .history, .help => unreachable,
+                inline .query, .filter, .literal => |mode| {
+                    if (options.command != .interactive) fail("use only one of -q, -f and -l", .{});
+                    if (mode == .literal and std.mem.findScalar(u8, value, '\n') != null)
+                        fail("search text cannot contain a newline", .{});
+                    options.command = @field(Command, @tagName(mode));
+                    options.query = value;
+                },
             }
         }
         return options;
+    }
+
+    fn openFiles(options: Options, io: Io) !?Discovery {
+        const path = options.directory orelse
+            if (try Io.File.stdin().isTty(io)) "." else return null;
+        return Discovery.open(io, path, options.files) catch |err|
+            fail("cannot open directory '{s}': {t}", .{ path, err });
     }
 };
 
@@ -174,19 +198,19 @@ fn run(init: std.process.Init) !void {
         return;
     }
 
-    if (try Io.File.stdin().isTty(io)) fail("no input. See 'hay --help'.", .{});
+    const files = try options.openFiles(io);
     const allow_color = !init.environ_map.contains("NO_COLOR") and
         !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);
-    if (options.command == .literal) return streamFilter(gpa, io, options.query, &stdout, color_stdout);
-    var query = match.Query.parseChecked(options.filter orelse options.query) catch |err|
+    if (options.command == .literal) return streamFilter(gpa, io, files, options.query, &stdout, color_stdout);
+    var query = match.Query.parseChecked(options.query) catch |err|
         fail("{s}", .{match.Query.errorMessage(err)});
     query.history = options.history;
-    if (options.filter != null and query.isEmpty()) return streamFilter(gpa, io, "", &stdout, false);
+    if (options.command == .filter and query.isEmpty()) return streamFilter(gpa, io, files, "", &stdout, false);
     var store: Store = try .init(gpa);
-    if (options.filter == null) {
+    if (options.command != .filter) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
-        const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history, allow_color);
+        const finder = Interface.run(gpa, io, &store, files, options.query, options.height, options.history, allow_color);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
             else => |e| return e,
@@ -204,15 +228,19 @@ fn run(init: std.process.Init) !void {
             .canceled => std.process.exit(exit_canceled),
         }
     }
-    // The store maps a regular file, and loses pages of it when another
-    // process cuts the file short. Reading one of those raises this signal.
-    const action: posix.Sigaction = .{
-        .handler = .{ .handler = onLostInput },
-        .mask = posix.sigemptyset(),
-        .flags = 0,
-    };
-    posix.sigaction(.BUS, &action, null);
-    try store.readAll(io, .stdin());
+    if (files) |source| {
+        try source.walk(gpa, io, &store);
+    } else {
+        // The store maps a regular file, and loses pages of it when another
+        // process cuts the file short. Reading one of those raises this signal.
+        const action: posix.Sigaction = .{
+            .handler = .{ .handler = onLostInput },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(.BUS, &action, null);
+        try store.readAll(io, .stdin());
+    }
 
     const printed = filter(gpa, io, &store, &query, out, color_stdout) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
@@ -232,9 +260,39 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
     }
 }
 
-fn streamFilter(gpa: Allocator, io: Io, text: []const u8, stdout: *Io.File.Writer, color: bool) !void {
+const FileOutput = struct {
+    out: *Io.Writer,
+    text: []const u8,
+    color: bool,
+    printed: bool = false,
+
+    fn print(self: *FileOutput, gpa: Allocator, io: Io, source: Discovery) !bool {
+        try source.walk(gpa, io, self);
+        return self.printed;
+    }
+
+    pub fn append(self: *FileOutput, paths: []const u8) !void {
+        if (self.text.len == 0) {
+            try self.out.writeAll(paths);
+        } else {
+            const matched = switch (self.color) {
+                inline else => |enabled| try literal.printMatches(paths, self.text, self.out, enabled),
+            };
+            if (!matched) return;
+        }
+        self.printed = true;
+        try self.out.flush();
+    }
+};
+
+fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, text: []const u8, stdout: *Io.File.Writer, color: bool) !void {
     const out = &stdout.interface;
-    const result = if (text.len == 0) copyInput(io, out) else switch (color) {
+    var output: FileOutput = .{ .out = out, .text = text, .color = color };
+    const result = if (files) |source|
+        output.print(gpa, io, source)
+    else if (text.len == 0)
+        copyInput(io, out)
+    else switch (color) {
         inline else => |enabled| literal.filter(gpa, io, text, out, enabled),
     };
     const printed = result catch |err| switch (err) {
@@ -311,13 +369,14 @@ fn filter(
 }
 
 test "options take a value after a space or an equals sign" {
-    const options: Options = .parse(&.{ "hay", "--query", "a b", "-f=x=y" });
+    const options: Options = .parse(&.{ "hay", "--query", "a b", "src", "--hidden" });
     try std.testing.expectEqualStrings("a b", options.query);
-    try std.testing.expectEqualStrings("x=y", options.filter.?);
-    try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
-    try std.testing.expectEqual(.fuzzy, Options.parse(&.{"hay"}).command);
+    try std.testing.expectEqualStrings("src", options.directory.?);
+    try std.testing.expect(options.files.hidden);
+    try std.testing.expectEqualStrings("x=y", Options.parse(&.{ "hay", "-f=x=y" }).query);
+    try std.testing.expectEqual(.interactive, Options.parse(&.{"hay"}).command);
     try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "--version" }).command);
-    try std.testing.expectEqual(.literal, Options.parse(&.{ "hay", "version" }).command);
+    try std.testing.expectEqual(.literal, Options.parse(&.{ "hay", "-l", "version" }).command);
     try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-q", "x", "--help" }).command);
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
     const tall: Options = .parse(&.{ "hay", "--height=100%" });
@@ -331,6 +390,7 @@ test {
     _ = literal;
     _ = Store;
     _ = Searcher;
+    _ = Discovery;
     _ = Interface;
     _ = Terminal;
     _ = @import("input.zig");

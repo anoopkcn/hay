@@ -33,7 +33,7 @@ pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer,
     return try printMatches(input.items, text, out, color) or printed;
 }
 
-fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
+pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
     var rest = lines;
     while (find(rest, text)) |at| {
         const start = afterLastNewline(rest[0..at]);

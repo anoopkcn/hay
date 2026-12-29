@@ -1,9 +1,9 @@
 //! The interface: a prompt on its first row and the matching lines below it,
 //! best first. It takes the whole window or a few rows below the cursor.
 //!
-//! Four threads take part. The one that calls `run` owns the screen and all
+//! Several threads take part. The one that calls `run` owns the screen and all
 //! the state in this struct that is not marked as shared. The others read
-//! stdin, read the keyboard, and run the searches, and they report to the
+//! input, read the keyboard, and run the searches, and they report to the
 //! first through a queue of events.
 
 const Interface = @This();
@@ -17,6 +17,7 @@ const match = @import("match.zig");
 const Highlight = @import("Highlight.zig");
 const Prompt = @import("Prompt.zig");
 const Searcher = @import("Searcher.zig");
+const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
 const Terminal = @import("Terminal.zig");
 const width = @import("width.zig");
@@ -49,6 +50,7 @@ events: Io.Queue(Event),
 /// Shared: set while a `lines_arrived` event is queued, so that the reader
 /// queues one at a time.
 lines_announced: std.atomic.Value(bool) = .init(false),
+next_file_update: i96 = 0,
 /// Shared: set when the interface is leaving, so `readKeys` stops reading
 /// `/dev/tty` before the terminal returns to cooked mode.
 closing: std.atomic.Value(bool) = .init(false),
@@ -156,11 +158,12 @@ const style = struct {
 
 /// Opens the interface and returns when the user accepts a line or cancels.
 /// The terminal is restored before it returns. `store` must be empty: the
-/// interface reads stdin into it.
+/// interface reads input into it.
 pub fn run(
     gpa: Allocator,
     io: Io,
     store: *Store,
+    files: ?Discovery,
     query: []const u8,
     height: Terminal.Height,
     history: bool,
@@ -192,7 +195,7 @@ pub fn run(
     ui.events = .init(&ui.event_buffer);
     ui.matcher.* = .{};
 
-    _ = try io.concurrent(readLines, .{ui});
+    _ = try io.concurrent(readLines, .{ ui, files });
     _ = try io.concurrent(readKeys, .{ui});
     _ = try io.concurrent(runSearches, .{ui});
     defer ui.closing.store(true, .release);
@@ -215,7 +218,11 @@ fn post(ui: *Interface, event: Event) void {
 
 // The reader thread.
 
-fn readLines(ui: *Interface) void {
+fn readLines(ui: *Interface, files: ?Discovery) void {
+    if (files) |source| {
+        source.walk(ui.gpa, ui.io, ui) catch |err| return ui.post(.{ .failed = err });
+        return ui.post(.input_done);
+    }
     const stdin: Io.File = .stdin();
     while (true) {
         const buffer = ui.store.writable() catch |err| return ui.post(.{ .failed = err });
@@ -224,10 +231,22 @@ fn readLines(ui: *Interface) void {
             else => return ui.post(.{ .failed = err }),
         };
         ui.store.commit(n) catch |err| return ui.post(.{ .failed = err });
-        if (!ui.lines_announced.swap(true, .acq_rel)) ui.post(.lines_arrived);
+        ui.announce();
     }
     ui.store.finish() catch |err| return ui.post(.{ .failed = err });
     ui.post(.input_done);
+}
+
+pub fn append(ui: *Interface, paths: []const u8) !void {
+    try ui.store.append(paths);
+    const now = Io.Timestamp.now(ui.io, .awake).nanoseconds;
+    if (now < ui.next_file_update) return;
+    ui.next_file_update = now + std.time.ns_per_ms / 2;
+    ui.announce();
+}
+
+fn announce(ui: *Interface) void {
+    if (!ui.lines_announced.swap(true, .acq_rel)) ui.post(.lines_arrived);
 }
 
 // The keyboard thread.

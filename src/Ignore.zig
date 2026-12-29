@@ -1,0 +1,250 @@
+const Ignore = @This();
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const mem = std.mem;
+
+parent: ?*const Ignore,
+base: usize,
+rules: []const Rule,
+
+const Rule = struct {
+    pattern: []const u8,
+    negated: bool,
+    directory: bool,
+    anchored: bool,
+    kind: enum { exact, suffix, glob },
+
+    fn parse(raw: []const u8) ?Rule {
+        var line = mem.trimEnd(u8, raw, "\r");
+        while (line.len > 0 and line[line.len - 1] == ' ') {
+            var start = line.len - 1;
+            while (start > 0 and line[start - 1] == '\\') start -= 1;
+            if ((line.len - 1 - start) % 2 != 0) break;
+            line = line[0 .. line.len - 1];
+        }
+        if (line.len == 0 or line[0] == '#') return null;
+        const negated = line[0] == '!';
+        if (negated) line = line[1..];
+        const directory = mem.endsWith(u8, line, "/");
+        if (directory) line = line[0 .. line.len - 1];
+        const anchored = mem.findScalar(u8, line, '/') != null;
+        if (mem.startsWith(u8, line, "/")) line = line[1..];
+        if (line.len == 0) return null;
+        const wild = "*?[\\";
+        return .{
+            .pattern = line,
+            .negated = negated,
+            .directory = directory,
+            .anchored = anchored,
+            .kind = if (mem.findAny(u8, line, wild) == null)
+                .exact
+            else if (!anchored and line[0] == '*' and mem.findAny(u8, line[1..], wild) == null)
+                .suffix
+            else
+                .glob,
+        };
+    }
+
+    fn matches(rule: Rule, value: []const u8) bool {
+        return switch (rule.kind) {
+            .exact => mem.eql(u8, value, rule.pattern),
+            .suffix => mem.endsWith(u8, value, rule.pattern[1..]),
+            .glob => if (rule.anchored) pathMatch(rule.pattern, value) else componentMatch(rule.pattern, value),
+        };
+    }
+};
+
+pub fn load(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
+    return readRules(arena, io, dir, ".gitignore", base, parent);
+}
+
+pub fn excludeFile(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
+    const git = dir.openDir(io, ".git", .{ .follow_symlinks = false }) catch return parent;
+    defer git.close(io);
+    const info = git.openDir(io, "info", .{ .follow_symlinks = false }) catch return parent;
+    defer info.close(io);
+    return readRules(arena, io, info, "exclude", base, parent);
+}
+
+fn readRules(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, base: usize, parent: ?*const Ignore) !?*const Ignore {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return parent;
+    if (stat.kind != .file or stat.size == 0) return parent;
+    const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch return parent;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const bytes = reader.interface.allocRemaining(arena, .limited(16 << 20)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => |e| return e,
+    };
+    var rules: std.ArrayList(Rule) = .empty;
+    const start: usize = if (mem.startsWith(u8, bytes, "\xef\xbb\xbf")) 3 else 0;
+    var lines = mem.splitScalar(u8, bytes[start..], '\n');
+    while (lines.next()) |line| {
+        if (Rule.parse(line)) |rule| try rules.append(arena, rule);
+    }
+    if (rules.items.len == 0) return parent;
+    const scope = try arena.create(Ignore);
+    scope.* = .{ .parent = parent, .base = base, .rules = rules.items };
+    return scope;
+}
+
+pub fn excludes(self: *const Ignore, path: []const u8, name: []const u8, directory: bool) bool {
+    var scope: ?*const Ignore = self;
+    while (scope) |current| : (scope = current.parent) {
+        var i = current.rules.len;
+        while (i != 0) {
+            i -= 1;
+            const rule = current.rules[i];
+            if (rule.directory and !directory) continue;
+            if (rule.matches(if (rule.anchored) path[current.base..] else name)) return !rule.negated;
+        }
+    }
+    return false;
+}
+
+fn pathMatch(pattern: []const u8, path: []const u8) bool {
+    var rest = path;
+    var pat = pattern;
+    var retry: ?struct { pattern: []const u8, path: []const u8 } = null;
+    while (true) {
+        const p = mem.findScalar(u8, pat, '/') orelse pat.len;
+        const n = mem.findScalar(u8, rest, '/') orelse rest.len;
+        if (mem.eql(u8, pat[0..p], "**")) {
+            if (p == pat.len) return true;
+            pat = pat[p + 1 ..];
+            retry = .{ .pattern = pat, .path = rest };
+            continue;
+        }
+        if (componentMatch(pat[0..p], rest[0..n])) {
+            if (n == rest.len and p == pat.len) return true;
+            if (n != rest.len and p != pat.len) {
+                rest = rest[n + 1 ..];
+                pat = pat[p + 1 ..];
+                continue;
+            }
+        }
+        const previous = retry orelse return false;
+        const slash = mem.findScalar(u8, previous.path, '/') orelse return false;
+        rest = previous.path[slash + 1 ..];
+        pat = previous.pattern;
+        retry.?.path = rest;
+    }
+}
+
+fn componentMatch(pattern: []const u8, name: []const u8) bool {
+    var p: usize = 0;
+    var n: usize = 0;
+    var star: ?usize = null;
+    var next: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len) {
+            const c = pattern[p];
+            p += 1;
+            if (c == '*') {
+                star = p;
+                next = n;
+                continue;
+            }
+            const ok = switch (c) {
+                '?' => true,
+                '\\' => escaped: {
+                    if (p == pattern.len) return false;
+                    p += 1;
+                    break :escaped pattern[p - 1] == name[n];
+                },
+                '[' => matchClass(pattern, &p, name[n]),
+                else => c == name[n],
+            };
+            if (ok) {
+                n += 1;
+                continue;
+            }
+        }
+        p = star orelse return false;
+        next += 1;
+        n = next;
+    }
+    return mem.trimStart(u8, pattern[p..], "*").len == 0;
+}
+
+const Class = enum {
+    alnum,
+    alpha,
+    blank,
+    cntrl,
+    digit,
+    graph,
+    lower,
+    print,
+    punct,
+    space,
+    upper,
+    xdigit,
+
+    fn matches(class: Class, byte: u8) bool {
+        return switch (class) {
+            .alnum => std.ascii.isAlphanumeric(byte),
+            .alpha => std.ascii.isAlphabetic(byte),
+            .blank => byte == ' ' or byte == '\t',
+            .cntrl => std.ascii.isControl(byte),
+            .digit => std.ascii.isDigit(byte),
+            .graph => std.ascii.isGraphical(byte),
+            .lower => std.ascii.isLower(byte),
+            .print => std.ascii.isPrint(byte),
+            .punct => std.ascii.isPunctuation(byte),
+            .space => std.ascii.isWhitespace(byte),
+            .upper => std.ascii.isUpper(byte),
+            .xdigit => std.ascii.isHex(byte),
+        };
+    }
+};
+
+fn matchClass(pattern: []const u8, offset: *usize, byte: u8) bool {
+    var i = offset.*;
+    const invert = i < pattern.len and (pattern[i] == '!' or pattern[i] == '^');
+    if (invert) i += 1;
+    const first = i;
+    var hit = false;
+    while (i < pattern.len) {
+        if (pattern[i] == ']' and i > first) {
+            offset.* = i + 1;
+            return hit != invert;
+        }
+        if (mem.startsWith(u8, pattern[i..], "[:")) {
+            const end = mem.findPos(u8, pattern, i + 2, ":]") orelse return false;
+            const class = std.meta.stringToEnum(Class, pattern[i + 2 .. end]) orelse return false;
+            if (class.matches(byte)) hit = true;
+            i = end + 2;
+            continue;
+        }
+        if (pattern[i] == '\\' and i + 1 < pattern.len) i += 1;
+        const low = pattern[i];
+        i += 1;
+        if (i + 1 < pattern.len and pattern[i] == '-' and pattern[i + 1] != ']') {
+            i += 1;
+            if (pattern[i] == '\\' and i + 1 < pattern.len) i += 1;
+            if (low <= byte and byte <= pattern[i]) hit = true;
+            i += 1;
+        } else if (low == byte) hit = true;
+    }
+    return false;
+}
+
+test "patterns match directory components and whole paths" {
+    const expect = std.testing.expect;
+    try expect(pathMatch("**/a/**/b", "a/b"));
+    try expect(pathMatch("**/a/**/b", "x/y/a/z/b"));
+    try expect(pathMatch("a/**/c", "a/c/c"));
+    try expect(!pathMatch("a/**", "a"));
+    try expect(pathMatch("a/**", "a/b/c"));
+    try expect(!pathMatch("a/*", "a/b/c"));
+    try expect(pathMatch("a/?[0-9][!a-z]", "a/b2Z"));
+    try expect(!pathMatch("a/?[0-9][!a-z]", "a/b2z"));
+    try expect(componentMatch("[[:digit:]a-z]*[[:upper:]]", "3ftA"));
+    try expect(!componentMatch("[![:digit:]]", "3"));
+    try expect(componentMatch("a*b*c", "abxbzc"));
+    try expect(!componentMatch("*.zig", "main.zig.bak"));
+    try expect(Rule.parse("\\!a\\*\\  \r").?.matches("!a* "));
+    try expect(Rule.parse("# comment") == null);
+}

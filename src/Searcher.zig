@@ -262,7 +262,8 @@ pub fn search(
         s.best.appendSliceAssumeCapacity(s.result.items);
         if (s.best.items.len == limit) heapify(&job);
     }
-    const workers = s.workers[0..@max(1, @min(s.workers.len, chunks.len))];
+    const work_items = if (same_query) 1 + (total_lines -| base.?.examined) / Chunk.max_lines else chunks.len;
+    const workers = s.workers[0..@min(s.workers.len, work_items)];
     for (workers) |*w| {
         w.batch_len = 0;
         w.count = 0;

@@ -1,11 +1,11 @@
 # hay
 
-`hay` is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout. Give it a search string to print lines that contain that exact text.
-
-Example:
+`hay` is a terminal fuzzy finder written in Zig. It searches file paths or lines from stdin as you type and prints your selections to stdout.
 
 ```sh
-find * -type f | hay
+hay
+hay ~/develop -q main
+git ls-files | hay
 ```
 
 hay is inspired by [fzf](https://github.com/junegunn/fzf), but it is not a clone. It trades features for a small code base and fast searches, and it does not aim to be compatible with fzf's flags or ranking. It uses only Zig's standard library and runs on macOS and Linux.
@@ -44,13 +44,28 @@ hay is tested on an Apple Silicon Mac and on x86_64 Linux.
 
 ## Usage
 
-Pipe lines into hay or redirect a file to stdin. If you start a search with stdin connected to a terminal, hay exits with status 2 and directs you to `hay --help`.
+Run `hay` in a terminal to search file paths recursively from the current directory. Supply a directory to start somewhere else.
 
 ```sh
-vim "$(fd --type f | hay)"
+hay ~/develop
+hay src -f main
+hay --hidden --no-ignore
+vim -- "$(hay)"
+```
+
+An explicit directory takes precedence over stdin. Without one, hay searches the lines you pipe in or redirect from a file. Use `hay .` to search the current directory even with redirected input and `hay -- -project` for a directory whose name starts with a dash.
+
+```sh
 cd "$(fd --type d | hay)"
 git switch "$(git branch --format='%(refname:short)' | hay)"
+hay < paths.txt
 ```
+
+Hay matches and prints the same paths. With `hay` or `hay .`, a result looks like `src/main.zig`. With `hay src`, the result still includes `src/`. An absolute directory gives absolute paths.
+
+Hay skips hidden files and directories, symbolic links, special files and names containing a newline. It reads `.gitignore` files in the tree, including outside Git repositories. Inside a repository it also reads parent rules up to the repository root and the local `.git/info/exclude` file. Use `--hidden` to include dotfiles and `--no-ignore` to skip ignore rules. The two flags work independently.
+
+Hay scans directories in parallel. You can select a file as soon as it appears. Discovery order can change between runs, including the order of equally ranked paths. If hay cannot open the starting directory, it reports the error and exits with status 2. It skips subdirectories it lacks permission to open.
 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
@@ -58,15 +73,16 @@ On a terminal, hay highlights matches in green. Literal search highlights every 
 
 ### Literal search
 
-Give hay one argument to print matching lines in input order. For example, `hay main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`. Matching is case-sensitive and treats spaces and punctuation literally.
+Use `-l` or `--literal` to print paths or input lines that contain the exact search text. For example, `hay -l main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`. Matching is case-sensitive and treats spaces and punctuation literally.
 
 ```sh
-git ls-files | hay main
-hay "hello world" < messages.txt
-hay -- -f < commands.txt
+hay ~/develop -l .zig
+git ls-files | hay -l main
+hay --literal "hello world" < messages.txt
+hay -l -f < commands.txt
 ```
 
-Quote a phrase so the shell passes it as one argument. Use `--` before text that starts with a dash. The search text must fit on one line. `hay ""` matches every line.
+A positional argument always names a directory. Update scripts that used `hay main` for literal search to use `hay -l main`. The search text must fit on one line. `hay -l ""` matches every line.
 
 Hay prints each matching line once as input arrives. It adds a newline if the last matching line lacks one. If a later read fails, some output may already have been written.
 
@@ -112,17 +128,20 @@ Marks survive changes to the query, and marked lines are printed in input order.
 |---|---|
 | `-q`, `--query <text>` | Start the fuzzy finder with this query. |
 | `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
+| `-l`, `--literal <text>` | Print exact, case-sensitive matches in input order. |
+| `--hidden` | Include hidden files and directories in file searches. |
+| `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
 | `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
-| `--version` | Print the version. `hay version` searches for the text `version`. |
+| `--version` | Print the version. |
 | `-h`, `--help` | Print the help. |
 
-A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
+Choose at most one of `-q`, `-f` and `-l`. A value follows its option after a space or an equals sign, as in `--height 15` or `--height=15`.
 
-With `--filter`, hay needs no terminal, which makes it usable in scripts:
+Both `--filter` and `--literal` work without a terminal.
 
 ```sh
-fd | hay --filter 'zig std mem' | head
+hay . --filter 'zig std mem' | head
 ```
 
 An empty or spaces-only `--filter` copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
@@ -221,7 +240,7 @@ To compare literal search with ripgrep, build hay for speed and give both tools 
 
 ```sh
 zig build --release
-time zig-out/bin/hay main < paths.txt > /dev/null
+time zig-out/bin/hay -l main < paths.txt > /dev/null
 time rg --no-config -F main < paths.txt > /dev/null
 ```
 
