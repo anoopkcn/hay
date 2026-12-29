@@ -53,20 +53,30 @@ fn printLines(lines: []const u8, text: []const u8, out: *Io.Writer, comptime opt
         const end = std.mem.findScalarPos(u8, rest, at + text.len, '\n').? + 1;
         const line = rest[start..end];
         if (options.color) {
-            var highlight: Highlight = .{ .out = out, .line = line };
-            var pos = at - start;
-            while (true) {
-                try highlight.add(pos, text.len);
-                pos += 1;
-                pos += find(line[pos..], text, options.ignore_case) orelse break;
-            }
-            try highlight.finish();
+            try highlightLine(line, text, out, at - start, options.ignore_case);
         } else {
             try out.writeAll(line);
         }
         rest = rest[end..];
     }
     return rest.len != lines.len;
+}
+
+pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
+    return switch (ignore_case) {
+        inline else => |fold| find(line, text, fold),
+    };
+}
+
+pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: usize, ignore_case: bool) !void {
+    var highlight: Highlight = .{ .out = out, .line = line };
+    var pos = at;
+    while (true) {
+        try highlight.add(pos, text.len);
+        pos += 1;
+        pos += first(line[pos..], text, ignore_case) orelse break;
+    }
+    try highlight.finish();
 }
 
 fn afterLastNewline(bytes: []const u8) usize {

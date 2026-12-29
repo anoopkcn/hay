@@ -71,6 +71,33 @@ pub const Chunk = struct {
     /// `masks`, so that the reader thread does not pay for them.
     masked: u32 = 0,
     masks: [max_lines]u64,
+    first_line: u64 = 0,
+    retired: [max_lines / 64]u64 = @splat(0),
+    index: ?*Index = null,
+
+    pub const Index = struct {
+        bits: [64][max_lines / 64]u64 = undefined,
+        ready: u64 = 0,
+
+        pub fn intersect(index: *Index, chunk: *const Chunk, wanted: u64) [max_lines / 64]u64 {
+            var result: [max_lines / 64]u64 = @splat(~@as(u64, 0));
+            var remaining = wanted;
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const bit = remaining & (0 -% remaining);
+                const words = &index.bits[@ctz(remaining)];
+                if (index.ready & bit == 0) {
+                    const mask: @Vector(64, u64) = @splat(bit);
+                    for (words, 0..) |*word, i| {
+                        const values: @Vector(64, u64) = chunk.masks[i * 64 ..][0..64].*;
+                        word.* = @bitCast((values & mask) == mask);
+                    }
+                    index.ready |= bit;
+                }
+                for (&result, words) |*r, matches| r.* &= matches;
+            }
+            return result;
+        }
+    };
 
     /// The position of a line in its chunk.
     pub const Pos = u12;
@@ -127,7 +154,10 @@ pub fn init(gpa: Allocator) Allocator.Error!Store {
 }
 
 pub fn deinit(s: *Store) void {
-    for (s.chunks[0..s.chunk_count.raw]) |c| s.gpa.destroy(c);
+    for (s.chunks[0..s.chunk_count.raw]) |c| {
+        if (c.index) |index| s.gpa.destroy(index);
+        s.gpa.destroy(c);
+    }
     for (s.slabs.items) |slab| page_allocator.free(slab);
     s.slabs.deinit(s.gpa);
     page_allocator.free(s.chunks);
@@ -386,6 +416,35 @@ pub fn append(s: *Store, bytes: []const u8) !void {
     }
 }
 
+pub fn appendFile(s: *Store, bytes: []const u8) ![]const u8 {
+    assert(bytes.len != 0 and bytes[bytes.len - 1] == '\n');
+    var slab = s.slabs.getLastOrNull() orelse try s.addSlab(bytes.len);
+    if (s.used + bytes.len + match.pad > slab.len) {
+        slab = try s.addSlab(bytes.len);
+        s.open = null;
+        s.used = 0;
+        s.line_start = 0;
+    }
+    const data = slab[s.used..][0..bytes.len];
+    @memcpy(data, bytes);
+    try s.commit(data.len);
+    return data;
+}
+
+pub fn retire(s: *Store, first: u64, len: u64) void {
+    const start = s.nth(first).?;
+    var remaining = len;
+    var pos: usize = start.pos;
+    for (s.chunkSlice()[start.chunk..]) |chunk| {
+        const n = @min(remaining, chunk.count.raw - pos);
+        for (pos..pos + n) |i| chunk.retired[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        remaining -= n;
+        if (remaining == 0) return;
+        pos = 0;
+    }
+    unreachable;
+}
+
 /// Free space to read input into. Follow with `commit`.
 pub fn writable(s: *Store) ![]u8 {
     var slab = s.slabs.getLastOrNull() orelse try s.addSlab(0);
@@ -453,6 +512,7 @@ fn addChunk(s: *Store, slab: Slab) !*Chunk {
     const index = s.chunk_count.raw;
     if (index == max_chunks) return error.TooManyLines;
     const c = try Chunk.create(s.gpa, slab.ptr, s.line_start);
+    c.first_line = s.line_count.raw;
     s.chunks[index] = c;
     s.open = c;
     s.chunk_count.store(index + 1, .release);
@@ -500,6 +560,25 @@ test "lines are split and indexed" {
     try testing.expectEqual(match.lineMask("last"), s.chunks[0].masks[4]);
     try testing.expectEqual(0, s.chunks[0].masks[5]);
     try testing.expectEqual(0, s.chunks[0].masks[63]);
+}
+
+test "the grep index intersects character masks like a scan of all lines" {
+    var s: Store = try .init(testing.allocator);
+    defer s.deinit();
+    const data: [Chunk.max_lines]u8 = @splat('\n');
+    _ = try s.appendFile(&data);
+    const chunk = s.chunks[0];
+    var random: std.Random.DefaultPrng = .init(91);
+    var index: Chunk.Index = .{};
+    for (&chunk.masks) |*mask| mask.* = random.random().int(u64);
+    for (0..66) |n| {
+        const wanted = if (n < 64) @as(u64, 1) << @intCast(n) else if (n == 64) @as(u64, 0) else @as(u64, 0x8000000000400002);
+        const words = index.intersect(chunk, wanted);
+        for (chunk.masks, 0..) |mask, i| {
+            const found = words[i / 64] >> @intCast(i % 64) & 1 != 0;
+            try testing.expectEqual(mask & wanted == wanted, found);
+        }
+    }
 }
 
 test "a chunk fills with lines and the next one continues in the slab" {

@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -141,6 +142,134 @@ class Cli(unittest.TestCase):
             self.start("proj", "-q", "mnz", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"proj/main.zig")
             self.accept(b"", b"proj/main.zig\n")
+
+    def test_grep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = "café: file"
+            (root / path).write_bytes("head\r\né readConfig(x)\r\nrdcfg".encode())
+            (root / ".hidden").write_text("rdcfg")
+            (root / ".gitignore").write_text("ignore\n")
+            (root / "ignore").write_text("rdcfg")
+            (root / "rdcfg").write_text("name only")
+            (root / "link").symlink_to(path)
+            (root / "binary").write_bytes(b"rdcfg\n\0")
+            (root / "invalid").write_bytes(b"rdcfg\n\xff")
+            (root / "large").write_bytes(b"rdcfg" + b"x" * (1 << 20))
+
+            def grep(*args, code=0):
+                result = subprocess.run([hay, "-g", *args], cwd=root, input=b"rdcfg\n", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                return result.stdout.decode().splitlines()
+
+            exact = f"{path}:3:1:rdcfg"
+            fuzzy = f"{path}:2:4:é readConfig(x)"
+            self.assertEqual(grep("-f", "rdcfg"), [exact, fuzzy])
+            self.assertEqual(grep("-l", "readconfig", code=1), [])
+            self.assertEqual(grep("-il", "readconfig"), [fuzzy])
+            self.assertEqual(grep("-l", "rdcfg"), [exact])
+            self.assertEqual(grep("-f", "rdcfg", "--max-file-size=6", code=1), [])
+            self.assertCountEqual(grep("--hidden", "--no-ignore", "-l", "rdcfg"),
+                                  [exact, ".hidden:1:1:rdcfg", "ignore:1:1:rdcfg"])
+            self.assertCountEqual(grep("-f", ""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
+                                                  exact, "rdcfg:1:1:name only"])
+
+    def test_grep_picker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "target").write_text("first\n  readConfig(value)\n")
+            self.start("-g", "-q", "rdcfg", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"target:2:   readConfig")
+            self.accept(b"", b"target:2:3:  readConfig(value)\n")
+
+    def test_grep_marks_keep_original_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "target").write_text("   alpha\n  beta\n")
+            self.start("-g", "-q", "alp", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"target:1:    alpha")
+            self.accept(b"\t\x15bet\t", b"target:1:4:   alpha\ntarget:2:3:  beta\n")
+
+    def test_grep_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = "猫" * 2500 + "target" + "é" * 2500
+            (Path(tmp) / "long").write_text(text)
+            output = subprocess.check_output([hay, "-g", "--session"], cwd=tmp, timeout=5,
+                                             input=b'{"id":1,"query":"target"}\n')
+            hit = json.loads(output.splitlines()[-1])["results"][0]
+            self.assertEqual(hit["column"], 7501)
+            self.assertEqual(hit["matches"], list(range(7500, 7506)))
+            preview = hit["text"].encode()
+            self.assertLessEqual(len(preview), 4096)
+            self.assertEqual(hit["offset"] + preview.index(b"target"), 7500)
+
+    def test_grep_session(self):
+        for memory in (0, 1, 2):
+            with self.subTest(memory=memory), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                main = root / "café:file"
+                main.write_text("test\n" * 45000 + '  readConfig("x")\r\n\n')
+                (root / "extra").write_text("rdcfg\n")
+                with subprocess.Popen([hay, "--session", "--grep", "--grep-memory", str(memory)],
+                                      cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                    seq = 0
+                    pending = b""
+
+                    def send(query, **options):
+                        nonlocal seq, pending
+                        seq += 1
+                        child.stdin.write(json.dumps(dict(id=seq, query=query, **options)).encode() + b"\n")
+                        child.stdin.flush()
+                        while True:
+                            while b"\n" not in pending:
+                                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                                data = os.read(child.stdout.fileno(), 65536)
+                                self.assertTrue(data)
+                                pending += data
+                            line, pending = pending.split(b"\n", 1)
+                            page = json.loads(line)
+                            self.assertEqual(page["id"], seq)
+                            if page["done"]:
+                                return page
+
+                    try:
+                        full = send("rdcfg")["results"]
+                        self.assertEqual(len(full), 2)
+                        self.assertEqual(full[0]["path"], "extra")
+                        self.assertEqual(full[1], dict(path=main.name, line=45001, column=3,
+                                                       text='  readConfig("x")', matches=[2, 5, 6, 9, 11]))
+                        self.assertEqual(send("rdcfg", limit=1)["results"], full[:1])
+                        self.assertEqual(send("rdcfg")["results"], full)
+                        self.assertEqual(len(send("t")["results"]), 128)
+                        self.assertEqual(send("rdcfg x")["results"][0]["line"], 45001)
+                        self.assertIn("error", send("x" * 65))
+                        self.assertIn("error", send("x", limit=129))
+                        self.assertEqual(send("")["results"], [])
+                        (root / "extra").write_text("replaced")
+                        self.assertEqual(send("rdcfg", refresh=True)["results"], full[1:])
+                        self.assertEqual(send("replaced")["results"][0]["path"], "extra")
+                        main.unlink()
+                        (root / "new").write_text("rdcfg")
+                        self.assertEqual([r["path"] for r in send("rdcfg", refresh=True)["results"]], ["new"])
+                        (root / ".gitignore").write_text("new\n")
+                        self.assertEqual(send("rdcfg", refresh=True)["results"], [])
+                        child.stdin.close()
+                        self.assertEqual(child.wait(timeout=5), 0)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
+    def test_grep_burst(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "data").write_text("read file\n" * 20000 + "last result")
+            requests = [dict(id=i, query="rdfl"[:i % 4 + 1]) for i in range(1, 200)]
+            requests.append(dict(id=200, query="lst rslt"))
+            result = subprocess.run([hay, "-g", "--session"], cwd=tmp, timeout=10, capture_output=True, check=True,
+                                    input=b"".join(json.dumps(r).encode() + b"\n" for r in requests))
+            self.assertEqual(result.stderr, b"")
+            last = json.loads(result.stdout.splitlines()[-1])
+            self.assertTrue(last["done"])
+            self.assertEqual(last["id"], 200)
+            self.assertEqual(last["results"][0]["line"], 20001)
 
     def test_session_ranks_each_query(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +532,8 @@ class Cli(unittest.TestCase):
             ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
             ["-i"], ["-il"], ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-f", "b"],
             ["-i", "-f", "a"], ["-q", "a", "--ignore-case"], ["--session", "-i"],
+            ["-g", "--history"], ["--max-file-size=10"], ["-g", "--max-file-size=-1"],
+            ["--grep-memory", "1", "--session"], ["-g", "--grep-memory=1"],
         ):
             with self.subTest(args=args):
                 result = subprocess.run([hay, *args], input=b"a\nb\n", capture_output=True, timeout=5)

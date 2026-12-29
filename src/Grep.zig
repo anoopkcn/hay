@@ -1,0 +1,365 @@
+const Grep = @This();
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Discovery = @import("Discovery.zig");
+const Store = @import("Store.zig");
+const match = @import("match.zig");
+const literal = @import("literal.zig");
+const Highlight = @import("Highlight.zig");
+
+pub const Options = struct {
+    max_file_size: usize = 1 << 20,
+    memory: usize = 256 << 20,
+};
+
+pub const Location = struct {
+    path: []const u8,
+    line: u64,
+};
+
+const Stamp = struct {
+    size: u64,
+    modified: i96,
+    changed: i96,
+    inode: Io.File.INode,
+
+    fn from(stat: Io.File.Stat) Stamp {
+        return .{ .size = stat.size, .modified = stat.mtime.nanoseconds, .changed = stat.ctime.nanoseconds, .inode = stat.inode };
+    }
+};
+
+const File = struct {
+    path: []const u8,
+    stamp: Stamp,
+    data: []const u8,
+    first: u64,
+    count: u64,
+    seen: bool = true,
+    live: bool = true,
+};
+
+const Uncached = struct {
+    stamp: Stamp,
+    cost: usize,
+    seen: bool = true,
+};
+
+store: *Store,
+io: Io,
+options: Options,
+files: std.ArrayList(File) = .empty,
+by_path: std.StringHashMapUnmanaged(usize) = .empty,
+overflow: std.StringArrayHashMapUnmanaged(Uncached) = .empty,
+overflow_changed: bool = false,
+used: usize = 0,
+garbage: usize = 0,
+mutex: Io.Mutex = .init,
+progress: ?struct {
+    ctx: *anyopaque,
+    notify: *const fn (*anyopaque) void,
+} = null,
+next_update: i96 = 0,
+refreshing: bool = false,
+
+pub fn deinit(g: *Grep) void {
+    const gpa = g.store.gpa;
+    for (g.files.items) |file| gpa.free(file.path);
+    for (g.overflow.keys()) |path| gpa.free(path);
+    g.files.deinit(gpa);
+    g.by_path.deinit(gpa);
+    g.overflow.deinit(gpa);
+}
+
+pub fn location(g: *Grep, index: Store.LineIndex) Location {
+    g.mutex.lockUncancelable(g.io);
+    defer g.mutex.unlock(g.io);
+    const ordinal = g.store.chunks[index.chunk].first_line + index.pos;
+    var start: usize = 0;
+    var end = g.files.items.len;
+    while (start + 1 < end) {
+        const mid = start + (end - start) / 2;
+        if (g.files.items[mid].first <= ordinal) start = mid else end = mid;
+    }
+    const file = g.files.items[start];
+    return .{ .path = file.path, .line = ordinal - file.first + 1 };
+}
+
+fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
+    g.mutex.lockUncancelable(g.io);
+    defer g.mutex.unlock(g.io);
+    if (g.overflow.getPtr(path)) |file| {
+        if (file.cost <= g.options.memory -| g.used or !std.meta.eql(file.stamp, stamp)) return false;
+        file.seen = true;
+        return true;
+    }
+    const i = g.by_path.get(path) orelse return false;
+    const file = &g.files.items[i];
+    if (!std.meta.eql(file.stamp, stamp)) return false;
+    file.seen = true;
+    return true;
+}
+
+fn cacheCost(data: []const u8, count: u64) usize {
+    const bytes_per_line = @sizeOf(u32) + 2 * @sizeOf(u64);
+    return data.len + bytes_per_line * count;
+}
+
+fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8) !void {
+    const count = std.mem.countScalar(u8, data, '\n');
+    var announce = false;
+    defer if (announce) g.progress.?.notify(g.progress.?.ctx);
+    g.mutex.lockUncancelable(g.io);
+    defer g.mutex.unlock(g.io);
+    const cost = cacheCost(data, count);
+    if (cost > g.options.memory -| g.used) {
+        g.overflow_changed = true;
+        const uncached: Uncached = .{ .stamp = stamp, .cost = cost };
+        if (g.overflow.getPtr(path)) |file| {
+            file.* = uncached;
+            return;
+        }
+        const name = try g.store.gpa.dupe(u8, path);
+        errdefer g.store.gpa.free(name);
+        try g.overflow.put(g.store.gpa, name, uncached);
+        return;
+    }
+    try g.add(path, stamp, data, count);
+    if (g.progress != null) {
+        const now = Io.Timestamp.now(g.io, .awake).nanoseconds;
+        if (now >= g.next_update) {
+            g.next_update = now + 8 * std.time.ns_per_ms;
+            announce = true;
+        }
+    }
+}
+
+fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64) !void {
+    const gpa = g.store.gpa;
+    const name = try gpa.dupe(u8, path);
+    errdefer gpa.free(name);
+    try g.files.ensureUnusedCapacity(gpa, 1);
+    try g.by_path.ensureUnusedCapacity(gpa, 1);
+    const first = g.store.lineCount();
+    const stored = try g.store.appendFile(data);
+    g.by_path.putAssumeCapacity(name, g.files.items.len);
+    g.files.appendAssumeCapacity(.{ .path = name, .stamp = stamp, .data = stored, .first = first, .count = count });
+    g.used += cacheCost(data, count);
+}
+
+pub fn load(g: *Grep, source: Discovery) !void {
+    try scan(g.store.gpa, g.io, .{ .tree = source }, g.options.max_file_size, g, null);
+}
+
+pub fn refresh(g: *Grep, source: Discovery) !bool {
+    const gpa = g.store.gpa;
+    const before = g.files.items.len;
+    g.overflow_changed = false;
+    for (g.overflow.values()) |*file| file.seen = false;
+    for (g.files.items) |*file| file.seen = false;
+    g.refreshing = true;
+    defer g.refreshing = false;
+    try g.load(source);
+    var changed = g.overflow_changed or before != g.files.items.len;
+    var remaining = g.overflow.count();
+    while (remaining > 0) {
+        remaining -= 1;
+        if (g.overflow.values()[remaining].seen) continue;
+        const path = g.overflow.keys()[remaining];
+        g.overflow.swapRemoveAt(remaining);
+        gpa.free(path);
+        changed = true;
+    }
+    for (g.files.items[0..before], 0..) |*file, i| {
+        if (!file.live or file.seen) continue;
+        file.live = false;
+        if (g.by_path.get(file.path) == i) _ = g.by_path.remove(file.path);
+        g.store.retire(file.first, file.count);
+        g.garbage += cacheCost(file.data, file.count);
+        changed = true;
+    }
+    if (g.garbage != 0 and (g.garbage > g.used / 4 or g.overflow.count() != 0)) {
+        var store: Store = try .init(gpa);
+        errdefer store.deinit();
+        var fresh: Grep = .{ .store = &store, .io = g.io, .options = g.options };
+        errdefer fresh.deinit();
+        for (g.files.items) |file| {
+            if (file.live) try fresh.add(file.path, file.stamp, file.data, file.count);
+        }
+        fresh.overflow = g.overflow;
+        g.overflow = .empty;
+        const dest = g.store;
+        g.deinit();
+        dest.deinit();
+        dest.* = store;
+        fresh.store = dest;
+        g.* = fresh;
+    }
+    return changed;
+}
+
+pub const Source = union(enum) { tree: Discovery, paths: []const []const u8 };
+
+pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
+    const Pool = Readers(@TypeOf(sink));
+    var queue: [128][]const u8 = undefined;
+    var pool: Pool = .{ .gpa = gpa, .io = io, .sink = sink, .max_size = max_size, .jobs = .init(&queue), .canceled = canceled };
+    var group: Io.Group = .init;
+    const n = @min(8, std.Thread.getCpuCount() catch 1);
+    try group.concurrent(io, Pool.run, .{&pool});
+    for (1..n) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    const result = switch (source) {
+        .tree => |tree| tree.walk(gpa, io, &pool),
+        .paths => |paths| pool.submit(paths),
+    };
+    pool.jobs.close(io);
+    try group.await(io);
+    while (pool.jobs.getOneUncancelable(io)) |path| gpa.free(path) else |_| {}
+    if (pool.failure) |err| return err;
+    try result;
+}
+
+fn Readers(comptime Sink: type) type {
+    return struct {
+        const Pool = @This();
+        const scoring = @hasDecl(@typeInfo(Sink).pointer.child, "scoreFile");
+
+        gpa: Allocator,
+        io: Io,
+        sink: Sink,
+        max_size: usize,
+        jobs: Io.Queue([]const u8),
+        canceled: ?*const std.atomic.Value(bool),
+        mutex: Io.Mutex = .init,
+        failure: ?anyerror = null,
+
+        fn stopped(pool: *Pool) bool {
+            return if (pool.canceled) |flag| flag.load(.monotonic) else false;
+        }
+
+        fn submit(pool: *Pool, paths: []const []const u8) !void {
+            for (paths) |path| {
+                if (pool.stopped()) break;
+                try pool.enqueue(path);
+            }
+        }
+
+        pub fn append(pool: *Pool, paths: []const u8) !void {
+            var names = std.mem.tokenizeScalar(u8, paths, '\n');
+            while (names.next()) |path| {
+                if (std.unicode.utf8ValidateSlice(path)) try pool.enqueue(path);
+            }
+        }
+
+        fn enqueue(pool: *Pool, path: []const u8) !void {
+            const copy = try pool.gpa.dupe(u8, path);
+            errdefer pool.gpa.free(copy);
+            try pool.jobs.putOne(pool.io, copy);
+        }
+
+        fn run(pool: *Pool) void {
+            var buffer: std.ArrayList(u8) = .empty;
+            defer buffer.deinit(pool.gpa);
+            const matcher: ?*match.Matcher = if (scoring) pool.gpa.create(match.Matcher) catch |err| return pool.fail(err) else null;
+            defer if (matcher) |m| pool.gpa.destroy(m);
+            if (matcher) |m| m.* = .{};
+            while (pool.jobs.getOneUncancelable(pool.io)) |path| {
+                defer pool.gpa.free(path);
+                if (pool.stopped()) continue;
+                pool.read(path, &buffer, matcher) catch |err| return pool.fail(err);
+            } else |_| {}
+        }
+
+        fn fail(pool: *Pool, err: anyerror) void {
+            pool.mutex.lockUncancelable(pool.io);
+            pool.failure = err;
+            pool.mutex.unlock(pool.io);
+            pool.jobs.close(pool.io);
+        }
+
+        fn read(pool: *Pool, path: []const u8, buffer: *std.ArrayList(u8), matcher: ?*match.Matcher) !void {
+            const io = pool.io;
+            if (Sink == *Grep and pool.sink.refreshing) {
+                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return;
+                if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+                if (pool.sink.keep(path, .from(stat))) return;
+            }
+            const file = Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false }) catch return;
+            defer file.close(io);
+            const stat = file.stat(io) catch return;
+            if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+            const stamp = Stamp.from(stat);
+            try buffer.resize(pool.gpa, stat.size + 1);
+            const bytes = buffer.items;
+            const n = file.readPositionalAll(io, bytes[0..stat.size], 0) catch return;
+            if (n != stat.size or std.mem.findScalar(u8, bytes[0..n], 0) != null or !std.unicode.utf8ValidateSlice(bytes[0..n])) return;
+            var len = n;
+            if (bytes[n - 1] != '\n') {
+                bytes[n] = '\n';
+                len += 1;
+            }
+            if (std.mem.findScalar(u8, bytes[0..len], '\r') != null) {
+                var j: usize = 0;
+                for (bytes[0..len]) |c| {
+                    if (c == '\n' and j > 0 and bytes[j - 1] == '\r') j -= 1;
+                    bytes[j] = c;
+                    j += 1;
+                }
+                len = j;
+            }
+            if (scoring) return pool.sink.scoreFile(matcher.?, path, bytes[0..len]);
+            try pool.sink.consume(path, stamp, bytes[0..len]);
+        }
+    };
+}
+
+pub const Literal = struct {
+    io: Io,
+    out: *Io.Writer,
+    text: []const u8,
+    options: literal.Options,
+    mutex: Io.Mutex = .init,
+    printed: bool = false,
+    failed: bool = false,
+
+    fn consume(s: *Literal, path: []const u8, _: Stamp, data: []const u8) !void {
+        var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+        var number: usize = 0;
+        var locked = false;
+        defer if (locked) s.mutex.unlock(s.io);
+        while (lines.next()) |line| {
+            number += 1;
+            const at = if (s.text.len == 0) 0 else literal.first(line, s.text, s.options.ignore_case) orelse continue;
+            if (!locked) {
+                s.mutex.lockUncancelable(s.io);
+                locked = true;
+                if (s.failed) return error.WriteFailed;
+            }
+            errdefer s.failed = true;
+            try s.out.print("{s}:{d}:{d}:", .{ path, number, at + 1 });
+            if (s.options.color and s.text.len != 0) {
+                try literal.highlightLine(line, s.text, s.out, at, s.options.ignore_case);
+            } else try s.out.writeAll(line);
+            try s.out.writeByte('\n');
+            s.printed = true;
+        }
+    }
+};
+
+pub fn writeLocation(g: *Grep, index: Store.LineIndex, column: u32, out: *Io.Writer) !void {
+    const loc = g.location(index);
+    try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, column });
+}
+
+pub fn writeHit(g: *Grep, index: Store.LineIndex, query: *const match.Query, matcher: *match.Matcher, out: *Io.Writer, color: bool) !void {
+    const line = g.store.line(index);
+    var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
+    const positions = matcher.sortedPositions(query, line, &buffer);
+    try g.writeLocation(index, positions[0] + 1, out);
+    if (color) {
+        var highlight: Highlight = .{ .out = out, .line = line };
+        for (positions) |pos| try highlight.add(pos, 1);
+        try highlight.finish();
+    } else try out.writeAll(line);
+    try out.writeByte('\n');
+}

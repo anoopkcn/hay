@@ -19,6 +19,7 @@ const Prompt = @import("Prompt.zig");
 const Searcher = @import("Searcher.zig");
 const Session = @import("Session.zig");
 const Discovery = @import("Discovery.zig");
+const Grep = @import("Grep.zig");
 const Store = @import("Store.zig");
 const Terminal = @import("Terminal.zig");
 const width = @import("width.zig");
@@ -28,6 +29,7 @@ const LineIndex = Store.LineIndex;
 gpa: Allocator,
 io: Io,
 store: *Store,
+grep: ?*Grep = null,
 terminal: Terminal,
 /// The size of the window, and how many of its rows hay draws on.
 size: Terminal.Size,
@@ -84,14 +86,23 @@ top: usize = 0,
 chosen: ?LineIndex = null,
 /// The lines marked with Tab, in the order they were marked. There are few
 /// enough that a list searched from the front does.
-marks: std.ArrayList(LineIndex) = .empty,
+marks: std.ArrayList(Selection) = .empty,
 /// Finds the characters to highlight in the lines on screen.
 matcher: *match.Matcher,
+
+const Selection = struct {
+    line: LineIndex,
+    column: u32 = 1,
+
+    fn earlier(_: void, a: Selection, b: Selection) bool {
+        return @as(u32, @bitCast(a.line)) < @as(u32, @bitCast(b.line));
+    }
+};
 
 pub const Outcome = union(enum) {
     /// The marked lines, or the line under the cursor when none is marked,
     /// in the order of the input.
-    accepted: []const LineIndex,
+    accepted: []const Selection,
     /// Enter was pressed with no line to select.
     nothing,
     canceled,
@@ -165,6 +176,7 @@ pub fn run(
     io: Io,
     store: *Store,
     files: ?Discovery,
+    grep: ?*Grep,
     query: []const u8,
     height: Terminal.Height,
     history: bool,
@@ -181,6 +193,7 @@ pub fn run(
         .gpa = gpa,
         .io = io,
         .store = store,
+        .grep = grep,
         .terminal = terminal,
         .size = size,
         .height = height,
@@ -221,7 +234,12 @@ fn post(ui: *Interface, event: Event) void {
 
 fn readLines(ui: *Interface, files: ?Discovery) void {
     if (files) |source| {
-        source.walk(ui.gpa, ui.io, ui) catch |err| return ui.post(.{ .failed = err });
+        if (ui.grep) |grep| {
+            grep.progress = .{ .ctx = ui, .notify = grepProgress };
+            grep.load(source) catch |err| return ui.post(.{ .failed = err });
+        } else {
+            source.walk(ui.gpa, ui.io, ui) catch |err| return ui.post(.{ .failed = err });
+        }
         return ui.post(.input_done);
     }
     const stdin: Io.File = .stdin();
@@ -236,6 +254,11 @@ fn readLines(ui: *Interface, files: ?Discovery) void {
     }
     ui.store.finish() catch |err| return ui.post(.{ .failed = err });
     ui.post(.input_done);
+}
+
+fn grepProgress(ctx: *anyopaque) void {
+    const ui: *Interface = @ptrCast(@alignCast(ctx));
+    ui.announce();
 }
 
 pub fn append(ui: *Interface, paths: []const u8) !void {
@@ -316,6 +339,7 @@ fn searchLoop(ui: *Interface) !void {
 
         var query: match.Query = .parse(text);
         query.history = ui.history;
+        query.content = ui.grep != null;
         if (query.isEmpty()) {
             session.reset();
             continue;
@@ -455,13 +479,9 @@ fn move(ui: *Interface, key: input.Key) !bool {
 fn accept(ui: *Interface) !Outcome {
     if (ui.marks.items.len == 0) {
         const line = ui.lineAt(ui.selected) orelse return .nothing;
-        try ui.marks.append(ui.gpa, line);
+        try ui.toggleMark(line);
     }
-    std.mem.sortUnstable(LineIndex, ui.marks.items, {}, struct {
-        fn earlier(_: void, a: LineIndex, b: LineIndex) bool {
-            return @as(u32, @bitCast(a)) < @as(u32, @bitCast(b));
-        }
-    }.earlier);
+    std.mem.sortUnstable(Selection, ui.marks.items, {}, Selection.earlier);
     return .{ .accepted = ui.marks.items };
 }
 
@@ -478,15 +498,24 @@ fn followChosen(ui: *Interface) void {
 }
 
 fn markIndex(ui: *const Interface, line: LineIndex) ?usize {
-    return std.mem.findScalar(LineIndex, ui.marks.items, line);
+    for (ui.marks.items, 0..) |mark, i| {
+        if (mark.line == line) return i;
+    }
+    return null;
 }
 
 fn toggleMark(ui: *Interface, line: LineIndex) !void {
     if (ui.markIndex(line)) |i| {
         _ = ui.marks.swapRemove(i);
-    } else {
-        try ui.marks.append(ui.gpa, line);
+        return;
     }
+    var mark: Selection = .{ .line = line };
+    if (ui.grep != null) {
+        var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
+        const positions = ui.matcher.sortedPositions(&ui.query, ui.store.line(line), &buffer);
+        if (positions.len != 0) mark.column = positions[0] + 1;
+    }
+    try ui.marks.append(ui.gpa, mark);
 }
 
 fn fetchMore(ui: *Interface) void {
@@ -512,6 +541,7 @@ fn queryChanged(ui: *Interface) void {
     ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
     ui.query = match.Query.parseChecked(ui.prompt.text()) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
+    ui.query.content = ui.grep != null;
     ui.query_error = null;
     ui.startSearch();
 }
@@ -624,7 +654,8 @@ fn draw(ui: *Interface) !void {
             const line = ui.store.line(index);
             shown = .{
                 .line = line,
-                .positions = if (empty or !ui.color) &.{} else ui.matcher.sortedPositions(&ui.query, line, &positions),
+                .location = if (ui.grep) |grep| grep.location(index) else null,
+                .positions = if (empty or (!ui.color and ui.grep == null)) &.{} else ui.matcher.sortedPositions(&ui.query, line, &positions),
                 .selected = item == ui.selected,
                 .marked = ui.markIndex(index) != null,
             };
@@ -654,6 +685,7 @@ fn draw(ui: *Interface) !void {
 /// What one row of the list shows. A row past the end of the list is empty.
 const Row = struct {
     line: ?[]const u8 = null,
+    location: ?Grep.Location = null,
     /// The bytes of the line to show as matched, sorted.
     positions: []const u32 = &.{},
     selected: bool = false,
@@ -668,7 +700,17 @@ const Row = struct {
         if (row.marked and color) try w.writeAll(style.marked);
         try w.writeByte(if (row.marked) '+' else ' ');
         if (color) try w.writeAll(Highlight.unmatched);
-        _ = try writeClipped(w, line, row.positions, 0, cols -| 2);
+        var space = cols -| 2;
+        if (row.location) |loc| {
+            var buf: [32]u8 = undefined;
+            const number = std.fmt.bufPrint(&buf, ":{d}: ", .{loc.line}) catch unreachable;
+            const path_width = space / 2 -| number.len;
+            const skip = columns(loc.path) -| path_width;
+            space -= try writeClipped(w, loc.path, &.{}, skip, path_width);
+            space -= try writeClipped(w, number, &.{}, 0, space);
+        }
+        const skip = if (row.location != null and row.positions.len > 0) columns(line[0..row.positions[0]]) -| (space / 2) else 0;
+        _ = try writeClipped(w, line, if (color) row.positions else &.{}, skip, space);
         try w.writeAll(style.reset);
     }
 };
@@ -886,7 +928,7 @@ const TestInterface = struct {
     fn selected(t: *TestInterface, event: Event, expected: []const u8) !void {
         const result = (try t.ui.handle(event)).?;
         try testing.expectEqual(1, result.accepted.len);
-        try testing.expectEqualStrings(expected, t.store.line(result.accepted[0]));
+        try testing.expectEqualStrings(expected, t.store.line(result.accepted[0].line));
     }
 };
 

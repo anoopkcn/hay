@@ -222,7 +222,12 @@ pub fn search(
     var total_lines: usize = 0;
     for (chunks, 0..) |chunk, i| {
         s.chunk_starts.items[i] = total_lines;
-        total_lines += chunk.count.load(.acquire);
+        const n = chunk.count.load(.acquire);
+        total_lines += n;
+        if (query.content and s.use_masks and n == Chunk.max_lines and chunk.index == null) {
+            chunk.index = try s.store.gpa.create(Chunk.Index);
+            chunk.index.?.ready = 0;
+        }
     }
     s.chunk_starts.items[chunks.len] = total_lines;
     out.examined = total_lines;
@@ -313,7 +318,6 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
     const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
     if (job.use_masks) chunk.ensureMasks(count);
     const wanted: @Vector(64, u64) = @splat(job.query.mask);
-
     var known_words: ?*const Words = null;
     var known_count: usize = 0;
     if (job.base) |base| {
@@ -322,6 +326,9 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             known_count = base.covered[c];
         }
     }
+    const narrow = job.query.content and known_count == count;
+    const indexed = if (job.query.content and job.use_masks and !narrow) chunk.index else null;
+    const candidates_by_word = if (indexed) |index| index.intersect(chunk, job.query.mask) else undefined;
 
     const sample = if (job.cache) |cache| cache.sampleChunk(job.io, c, count, job.reuse) else null;
     var block: ?*ScoreCache.Block = null;
@@ -341,7 +348,13 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             const known_bits = known[word] & firstBits(n_known);
             if (job.same_query) found = known_bits else candidates |= known_bits;
         }
-        if (job.use_masks and candidates != 0) {
+        if (job.query.content) {
+            if (job.canceled.load(.monotonic)) return;
+            candidates &= ~chunk.retired[word];
+        }
+        if (indexed != null) {
+            candidates &= candidates_by_word[word];
+        } else if (job.use_masks and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
             // One comparison per line rejects those that lack a query
             // character.
             const masks: @Vector(64, u64) = chunk.masks[first..][0..64].*;
@@ -610,6 +623,41 @@ test "ties go to the shorter line, then the earlier one" {
     try testing.expectEqual(1, hits[0].line().pos);
     try testing.expectEqual(2, hits[1].line().pos);
     try testing.expectEqual(0, hits[2].line().pos);
+}
+
+test "grep narrows an indexed search and excludes replaced lines across chunks" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    var original: MatchSet = .{};
+    defer original.deinit(testing.allocator);
+    var updated: MatchSet = .{};
+    defer updated.deinit(testing.allocator);
+    const data = try testing.allocator.alloc(u8, 2 * Chunk.max_lines * 2);
+    defer testing.allocator.free(data);
+    @memset(data, '\n');
+    for (0..2 * Chunk.max_lines) |n| data[n * 2] = if (n % 11 == 0) 'a' else 'b';
+    _ = try bed.store.appendFile(data);
+    _ = try bed.store.appendFile("  abc/abc\nxyz\n");
+    var q: match.Query = .parse("a");
+    q.content = true;
+    _ = (try bed.searcher.search(&q, null, &original, 3, false, &bed.canceled)).?;
+    for (0..2 * Chunk.max_lines) |n| {
+        try testing.expectEqual(n % 11 == 0, original.contains(bed.store.nth(n).?));
+    }
+    var longer: match.Query = .parse("ac");
+    longer.content = true;
+    const narrowed = (try bed.searcher.search(&longer, &original, &updated, 3, false, &bed.canceled)).?;
+    try testing.expectEqual(1, narrowed.len);
+    try testing.expectEqualStrings("  abc/abc", bed.lineOf(narrowed[0]));
+    bed.store.retire(61, Chunk.max_lines + 120);
+    _ = try bed.store.appendFile("another\n");
+    _ = (try bed.searcher.search(&q, null, &updated, 3, false, &bed.canceled)).?;
+    for (0..2 * Chunk.max_lines) |n| {
+        const kept = n < 61 or n >= 61 + Chunk.max_lines + 120;
+        try testing.expectEqual(kept and n % 11 == 0, updated.contains(bed.store.nth(n).?));
+    }
+    try testing.expect(updated.contains(bed.store.nth(2 * Chunk.max_lines + 2).?));
 }
 
 test "history ties go to the earlier line, whatever its length" {

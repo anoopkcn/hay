@@ -202,6 +202,7 @@ pub const Query = struct {
     /// Ranks for shell history: no line gets the file name bonus, and a
     /// search breaks ties by input order alone, whatever the lengths.
     history: bool = false,
+    content: bool = false,
 
     pub const Error = error{ TooManyTerms, TermTooLong };
 
@@ -913,7 +914,7 @@ fn nameStart(path: []const u8) usize {
 /// `nameStart`, or 0 for a query that gives no file name bonus, which
 /// spares the scan for "/".
 fn nameStartFor(q: *const Query, path: []const u8) usize {
-    return if (q.history) 0 else nameStart(path);
+    return if (q.history or q.content) 0 else nameStart(path);
 }
 
 /// Scores lines against queries. Each thread needs its own.
@@ -957,7 +958,7 @@ pub const Matcher = struct {
             // character is in the name.
             if (span.end > name_start) in_name += bound;
         }
-        if (q.history) return base;
+        if (q.history or q.content) return base;
         const exact = q.len == 1 and mayEqualName(&q.terms[0], path);
         return base + if (exact) nameBonus(base, true) else nameBonus(in_name, false);
     }
@@ -969,7 +970,7 @@ pub const Matcher = struct {
         var scores = if (reuse) row.* else PrefixScores{};
         const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, &self.scratch, &scores);
         row.* = scores;
-        if (q.history) return value.score;
+        if (q.history or q.content) return value.score;
         return value.score + fileNameBonus(q, path, name_start, &.{value}, value.score);
     }
 
@@ -985,7 +986,7 @@ pub const Matcher = struct {
             term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch, null);
             base += term_scored.score;
         }
-        if (q.history) return base;
+        if (q.history or q.content) return base;
         return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
@@ -1010,7 +1011,7 @@ pub const Matcher = struct {
             term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
             base += points;
         }
-        if (q.history) return base;
+        if (q.history or q.content) return base;
         return base + fileNameBonus(q, path, name_start, scored[0..q.len], base);
     }
 
@@ -1090,7 +1091,7 @@ pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
     assert(hay.len > 0);
     var base: u32 = 0;
     for (q.slice()) |*t| base += maxTermScore(t.len, bestBonus(t, hay, mask));
-    if (q.history) return base;
+    if (q.history or q.content) return base;
     return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], pathOf(hay)));
 }
 

@@ -1,10 +1,11 @@
 # hay
 
-`hay` is a terminal fuzzy finder written in Zig. It searches file paths or lines from stdin as you type and prints your selections to stdout.
+`hay` is a terminal fuzzy finder written in Zig. It searches file paths, file contents or lines from stdin as you type and prints your selections to stdout.
 
 ```sh
 hay
 hay ~/develop -q main
+hay -g src -q rdcfg
 git ls-files | hay
 ```
 
@@ -53,7 +54,7 @@ hay --hidden --no-ignore
 vim -- "$(hay)"
 ```
 
-An explicit directory takes precedence over stdin. Without one, hay searches the lines you pipe in or redirect from a file, except in `--session` mode. Use `hay .` to search the current directory even with redirected input and `hay -- -project` for a directory whose name starts with a dash.
+An explicit directory takes precedence over stdin. Without one, hay searches the lines you pipe in or redirect from a file, except with `--session` or `--grep`. Use `hay .` to search the current directory even with redirected input and `hay -- -project` for a directory whose name starts with a dash.
 
 ```sh
 cd "$(fd --type d | hay)"
@@ -70,6 +71,22 @@ Hay scans directories in parallel. You can select a file as soon as it appears. 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
 On a terminal, hay highlights matches in green. Literal search highlights every occurrence. The fuzzy finder and `--filter` highlight the characters that contributed to each match. Hay adds no color to selected lines or redirected output, including pipes. Set `NO_COLOR` or `TERM=dumb` to disable color.
+
+### Search file contents
+
+Use `-g` or `--grep` to search inside files. Hay matches each line independently. For example, `rdcfg` matches `readConfig(value)`. Only the text of the line contributes to its score, so a matching file name cannot make an unrelated line appear.
+
+```sh
+hay -g
+hay -g ~/develop -q rdcfg
+hay -g -f rdcfg src
+hay -g -l readConfig src
+hay -g -il readconfig src
+```
+
+The picker and `-f` rank fuzzy matches. Use `-l` for an exact substring or `-il` to ignore ASCII case. Each result has the form `path:line:column:text`. The line number and the byte column of the first match both start at 1. For example, `src/main.zig:24:3:  readConfig(value)` points to the `r` after two spaces.
+
+Grep uses the same hidden file and ignore rules as file search. It reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths, and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The terminal picker and ranked filter keep the searchable text in memory. Literal search reads one file at a time per worker. For repeated searches in an editor, use a [grep session](#grep-sessions).
 
 ### Literal search
 
@@ -134,7 +151,10 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
 | `-l`, `--literal <text>` | Print literal matches in input order. Matching is case-sensitive by default. |
 | `-i`, `--ignore-case` | Ignore ASCII case in literal searches. Requires `-l` or `--literal`. |
-| `--session` | Scan once and answer fuzzy queries from stdin. Each response ends with a blank line. |
+| `-g`, `--grep` | Search file contents in the given directory or the current directory. Incompatible with `--history`. |
+| `--max-file-size <bytes>` | Skip larger files with `--grep`. The default is 1048576. |
+| `--grep-memory <MiB>` | Set the text and index budget for `--grep --session`. The default is 256. |
+| `--session` | Read fuzzy queries from stdin. File search uses blank-line separators. Grep uses one JSON object per line. |
 | `--hidden` | Include hidden files and directories in file searches. |
 | `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
@@ -189,6 +209,28 @@ vim.fn.chanclose(job, "stdin")
 ```
 
 Keep the channel open while the picker is in use. Send the full query on each edit. Hay narrows the previous matches as you type and retains eight recent result pages for queries you revisit.
+
+### Grep sessions
+
+Start `hay --session -g .` in your project and send one JSON object per line. Use a new positive integer `id` for each request. The optional `limit` ranges from 1 to 128 and defaults to 128.
+
+```json
+{"id":1,"query":"rdcfg","limit":32}
+```
+
+Each reply replaces the previous page for its `id`. Hay can send results while files are loading. A page with `done` set to `true` is final. A newer request can cancel an older one, so clients should ignore stale IDs and need only wait for the newest query.
+
+```json
+{"id":1,"done":true,"results":[{"path":"src/main.zig","line":24,"column":3,"text":"  readConfig(value)","matches":[2,5,6,9,11]}]}
+```
+
+The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
+
+Queries must fit on one line and follow the picker's 1024-byte limit and term limits. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
+
+Send an empty query to cancel a search and get an empty page when the directory is ready. Set `"refresh":true` on any request to check for saved edits, added or deleted files and changes to ignore rules. Hay reuses unchanged text and invalidates previous results when the file set or contents change.
+
+Hay budgets 256 MiB for text and line indexes by default. File metadata, worker buffers and recent results use additional memory. Hay searches files beyond the budget from disk when needed, so a larger budget can make typing faster in a large tree. Try `hay --session -g ~/develop --grep-memory 1024` for a 1 GiB budget. Use 0 to search all files from disk. Closing stdin ends the process and frees the cache.
 
 ### Exit status
 
@@ -309,6 +351,14 @@ python3 -I tests/bench_session.py zig-out/bin/hay ~/develop main README haysrcma
 ```
 
 The benchmark times each query through the blank line that ends its reply. The launch column includes startup and a directory scan. The in-memory column measures each query once after the scan, and the repeat column measures the same query again. All three include pipe traffic. The benchmark excludes editor rendering.
+
+To compare fuzzy grep with ripgrep, run the following on a UTF-8 source tree with `rg` on your path.
+
+```sh
+python3 -I tests/bench_grep.py zig-out/bin/hay src rdfl readfilealloc --limit 32
+```
+
+The script checks that the two commands find the same file and line pairs. It translates `rdfl` to the case-insensitive pattern `r.*d.*f.*l` for ripgrep. Both fresh commands print all results, and Hay also ranks them. Session timings separate initial loading, adding the last character to a query, and repeating that query. They include pipe traffic and JSON decoding and exclude Neovim rendering.
 
 The typing table from `zig build bench` shows the search time for each keystroke. Compare `adaptive` with `narrowed` to see the effect of caching scores. Both search the previous matches. The `full` column starts each search from all lines.
 

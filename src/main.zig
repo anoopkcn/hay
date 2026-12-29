@@ -9,6 +9,8 @@ const Highlight = @import("Highlight.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Discovery = @import("Discovery.zig");
+const Grep = @import("Grep.zig");
+const GrepSession = @import("GrepSession.zig");
 const Session = @import("Session.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
@@ -28,7 +30,7 @@ const usage =
     \\       hay --version
     \\
     \\Search file paths under the given directory. Without a directory,
-    \\search piped or redirected lines. At a terminal or in --session mode,
+    \\search piped or redirected lines. At a terminal or with -g or --session,
     \\the default directory is the current one.
     \\
     \\Choose one search mode. The default is the interactive fuzzy finder.
@@ -39,6 +41,10 @@ const usage =
     \\      --session        Scan once and read fuzzy queries from stdin.
     \\                       Print up to 128 paths per query and a blank line.
     \\                       Restart to refresh the file list.
+    \\  -g, --grep           Search text inside files. Print path:line:column:text.
+    \\                       With --session, exchange JSON lines with the editor.
+    \\      --max-file-size <bytes>  Skip larger files in grep (default 1048576).
+    \\      --grep-memory <MiB>      Grep session cache budget (default 256).
     \\  -i, --ignore-case    Ignore ASCII case with --literal, as in -il main.
     \\      --hidden         Include hidden files and directories.
     \\      --no-ignore      Skip .gitignore and .git/info/exclude rules.
@@ -79,10 +85,13 @@ const Options = struct {
     height: Terminal.Height = .default,
     history: bool = false,
     ignore_case: bool = false,
+    grep: bool = false,
+    max_file_size: ?u32 = null,
+    grep_memory: ?u32 = null,
 
     const Command = enum { interactive, query, filter, literal, session, version, help };
 
-    const Flag = enum { query, filter, literal, ignore_case, session, height, history, hidden, no_ignore, help };
+    const Flag = enum { query, filter, literal, ignore_case, grep, max_file_size, grep_memory, session, height, history, hidden, no_ignore, help };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "-q", .query },
@@ -93,6 +102,10 @@ const Options = struct {
         .{ "--literal", .literal },
         .{ "-i", .ignore_case },
         .{ "--ignore-case", .ignore_case },
+        .{ "-g", .grep },
+        .{ "--grep", .grep },
+        .{ "--max-file-size", .max_file_size },
+        .{ "--grep-memory", .grep_memory },
         .{ "--session", .session },
         .{ "--hidden", .hidden },
         .{ "--no-ignore", .no_ignore },
@@ -134,7 +147,7 @@ const Options = struct {
             const flag = if (combined) Flag.literal else flags.get(name) orelse
                 fail("unknown option '{s}'. Try --help.", .{arg});
             const value = switch (flag) {
-                .query, .filter, .literal, .height => if (eq) |at| arg[at + 1 ..] else value: {
+                .query, .filter, .literal, .height, .max_file_size, .grep_memory => if (eq) |at| arg[at + 1 ..] else value: {
                     i += 1;
                     if (i == args.len) fail("{s} needs a value", .{name});
                     break :value args[i];
@@ -145,6 +158,11 @@ const Options = struct {
                 .help => return .{ .command = .help },
                 .history => options.history = true,
                 .ignore_case => options.ignore_case = true,
+                .grep => options.grep = true,
+                inline .max_file_size, .grep_memory => |field| {
+                    @field(options, @tagName(field)) = std.fmt.parseInt(u32, value, 10) catch
+                        fail("{s} needs a nonnegative integer", .{name});
+                },
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .height => options.height = Terminal.Height.parse(value) orelse
@@ -159,12 +177,16 @@ const Options = struct {
             }
         }
         if (options.ignore_case and options.command != .literal) fail("--ignore-case requires --literal", .{});
+        if (options.grep and options.history) fail("--history cannot be used with --grep", .{});
+        if (options.max_file_size != null and !options.grep) fail("--max-file-size requires --grep", .{});
+        if (options.grep_memory != null and (!options.grep or options.command != .session))
+            fail("--grep-memory requires --grep --session", .{});
         return options;
     }
 
     fn openFiles(options: Options, io: Io) !?Discovery {
         const path = options.directory orelse
-            if (options.command == .session or try Io.File.stdin().isTty(io)) "." else return null;
+            if (options.grep or options.command == .session or try Io.File.stdin().isTty(io)) "." else return null;
         return Discovery.open(io, path, options.files) catch |err|
             fail("cannot open directory '{s}': {t}", .{ path, err });
     }
@@ -214,7 +236,14 @@ fn run(init: std.process.Init) !void {
     }
 
     const files = try options.openFiles(io);
+    var config: Grep.Options = .{};
+    if (options.max_file_size) |size| config.max_file_size = size;
+    if (options.grep_memory) |mib| config.memory = @as(usize, mib) << 20;
     if (options.command == .session) {
+        if (options.grep) return GrepSession.serve(gpa, io, files.?, config, out) catch |err| switch (err) {
+            error.WriteFailed => writeFailed(&stdout),
+            else => |e| return e,
+        };
         var store: Store = try .init(gpa);
         defer store.deinit();
         try files.?.walk(gpa, io, &store);
@@ -232,26 +261,38 @@ fn run(init: std.process.Init) !void {
     const allow_color = !init.environ_map.contains("NO_COLOR") and
         !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);
-    if (options.command == .literal) return streamFilter(gpa, io, files, options.query, &stdout, .{
-        .color = color_stdout,
-        .ignore_case = options.ignore_case,
-    });
-    var query = match.Query.parseChecked(options.query) catch |err|
+    var query: match.Query = if (options.command == .literal) .{} else match.Query.parseChecked(options.query) catch |err|
         fail("{s}", .{match.Query.errorMessage(err)});
+    if (options.command == .literal or (options.command == .filter and query.isEmpty())) {
+        const text = if (options.command == .literal) options.query else "";
+        const style: literal.Options = .{ .color = color_stdout, .ignore_case = options.ignore_case };
+        if (!options.grep) return streamFilter(gpa, io, files, text, &stdout, style);
+        var sink: Grep.Literal = .{ .io = io, .out = out, .text = text, .options = style };
+        Grep.scan(gpa, io, .{ .tree = files.? }, config.max_file_size, &sink, null) catch |err| switch (err) {
+            error.WriteFailed => writeFailed(&stdout),
+            else => |e| return e,
+        };
+        out.flush() catch writeFailed(&stdout);
+        std.process.exit(if (sink.printed) 0 else exit_no_match);
+    }
     query.history = options.history;
-    if (options.command == .filter and query.isEmpty()) return streamFilter(gpa, io, files, "", &stdout, .{});
+    query.content = options.grep;
     var store: Store = try .init(gpa);
+    config.memory = std.math.maxInt(usize);
+    var corpus: Grep = .{ .store = &store, .io = io, .options = config };
+    const grep = if (options.grep) &corpus else null;
     if (options.command != .filter) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
-        const finder = Interface.run(gpa, io, &store, files, options.query, options.height, options.history, allow_color);
+        const finder = Interface.run(gpa, io, &store, files, grep, options.query, options.height, options.history, allow_color);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
             else => |e| return e,
         };
         switch (outcome) {
-            .accepted => |lines| {
-                for (lines) |line| {
-                    out.writeAll(store.line(line)) catch writeFailed(&stdout);
+            .accepted => |selections| {
+                for (selections) |item| {
+                    if (grep) |g| g.writeLocation(item.line, item.column, out) catch writeFailed(&stdout);
+                    out.writeAll(store.line(item.line)) catch writeFailed(&stdout);
                     out.writeByte('\n') catch writeFailed(&stdout);
                 }
                 out.flush() catch writeFailed(&stdout);
@@ -261,7 +302,9 @@ fn run(init: std.process.Init) !void {
             .canceled => std.process.exit(exit_canceled),
         }
     }
-    if (files) |source| {
+    if (grep) |g| {
+        try g.load(files.?);
+    } else if (files) |source| {
         try source.walk(gpa, io, &store);
     } else {
         // The store maps a regular file, and loses pages of it when another
@@ -275,7 +318,7 @@ fn run(init: std.process.Init) !void {
         try store.readAll(io, .stdin());
     }
 
-    const printed = filter(gpa, io, &store, &query, out, color_stdout) catch |err| switch (err) {
+    const printed = filter(gpa, io, &store, grep, &query, out, color_stdout) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
@@ -354,6 +397,7 @@ fn filter(
     gpa: Allocator,
     io: Io,
     store: *const Store,
+    grep: ?*Grep,
     query: *const match.Query,
     out: *Io.Writer,
     color: bool,
@@ -369,6 +413,10 @@ fn filter(
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
     const hits = (try searcher.search(query, null, &set, everything, false, &canceled)).?;
+    if (grep) |g| {
+        for (hits) |hit| try g.writeHit(hit.line(), query, &searcher.workers[0].matcher, out, color);
+        return hits.len;
+    }
     if (color) {
         var positions: [match.max_terms * match.max_term_len]u32 = undefined;
         const matcher = &searcher.workers[0].matcher;
