@@ -1,4 +1,4 @@
-const GrepSession = @This();
+const EditorSession = @This();
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -62,7 +62,9 @@ const Cached = struct {
 
 gpa: Allocator,
 io: Io,
-grep: *Grep,
+store: *Store,
+grep: ?Grep,
+history: bool,
 session: *Session,
 out: *Io.Writer,
 events: Io.Queue(Event),
@@ -70,28 +72,30 @@ generation: std.atomic.Value(u64) = .init(0),
 canceled: std.atomic.Value(bool) = .init(false),
 recent: [8]Cached = @splat(.{}),
 next: usize = 0,
-loading: bool = true,
+loader: ?Io.Future(void) = null,
+replacement: ?Store = null,
 
-pub fn serve(gpa: Allocator, io: Io, source: Discovery, options: Grep.Options, out: *Io.Writer) !void {
+pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: ?Grep.Options, history: bool, out: *Io.Writer) !void {
     var store: Store = try .init(gpa);
     defer store.deinit();
-    var grep: Grep = .{ .store = &store, .io = io, .options = options };
-    defer grep.deinit();
     var session: Session = try .init(gpa, io, &store);
     defer session.deinit();
     var buffer: [32]Event = undefined;
-    var server: GrepSession = .{
+    var server: EditorSession = .{
         .gpa = gpa,
         .io = io,
-        .grep = &grep,
+        .store = &store,
+        .grep = if (grep_options) |opts| .{ .store = &store, .io = io, .options = opts } else null,
+        .history = history,
         .session = &session,
         .out = out,
         .events = .init(&buffer),
     };
     defer server.invalidate();
-    grep.progress = .{ .ctx = &server, .notify = progress };
-    var loader = try io.concurrent(load, .{ &server, source });
-    defer loader.await(io);
+    defer if (server.grep) |*grep| grep.deinit();
+    try server.startLoad(source, &store);
+    defer if (server.replacement) |*next| next.deinit();
+    defer if (server.loader) |*loader| loader.await(io);
     var reader = io.concurrent(read, .{&server}) catch |err| {
         server.events.close(io);
         return err;
@@ -101,26 +105,61 @@ pub fn serve(gpa: Allocator, io: Io, source: Discovery, options: Grep.Options, o
     try server.loop(source.prefix, source.options);
 }
 
-fn invalidate(s: *GrepSession) void {
+fn invalidate(s: *EditorSession) void {
     s.session.reset();
     for (&s.recent) |*page| page.free(s.gpa);
 }
 
-fn post(s: *GrepSession, event: Event) void {
+fn post(s: *EditorSession, event: Event) void {
     s.events.putOneUncancelable(s.io, event) catch {};
 }
 
 fn progress(ctx: *anyopaque) void {
-    const s: *GrepSession = @ptrCast(@alignCast(ctx));
+    const s: *EditorSession = @ptrCast(@alignCast(ctx));
     _ = s.events.putUncancelable(s.io, &.{.progress}, 0) catch {};
 }
 
-fn load(s: *GrepSession, source: Discovery) void {
-    s.grep.load(source) catch |err| return s.post(.{ .failed = err });
+const Utf8Paths = struct {
+    store: *Store,
+
+    pub fn append(p: *Utf8Paths, paths: []const u8) !void {
+        if (std.unicode.utf8ValidateSlice(paths)) return p.store.append(paths);
+        var rest = paths;
+        while (std.mem.findScalar(u8, rest, '\n')) |end| {
+            const line = rest[0 .. end + 1];
+            if (std.unicode.utf8ValidateSlice(line)) try p.store.append(line);
+            rest = rest[line.len..];
+        }
+    }
+};
+
+test "a path with invalid UTF-8 does not hide its neighbors in a JSON reply" {
+    var store: Store = try .init(std.testing.allocator);
+    defer store.deinit();
+    var paths: Utf8Paths = .{ .store = &store };
+    try paths.append("before\nbad\xffname\nafter\n");
+    try std.testing.expectEqual(2, store.lineCount());
+    try std.testing.expectEqualStrings("before", store.line(store.nth(0).?));
+    try std.testing.expectEqualStrings("after", store.line(store.nth(1).?));
+}
+
+fn startLoad(s: *EditorSession, source: Discovery, target: *Store) !void {
+    errdefer source.dir.close(s.io);
+    s.loader = try s.io.concurrent(load, .{ s, source, target });
+}
+
+fn load(s: *EditorSession, source: Discovery, target: *Store) void {
+    if (s.grep) |*grep| {
+        grep.progress = .{ .ctx = s, .notify = progress };
+        grep.load(source) catch |err| return s.post(.{ .failed = err });
+    } else {
+        var paths: Utf8Paths = .{ .store = target };
+        source.walk(s.gpa, s.io, &paths) catch |err| return s.post(.{ .failed = err });
+    }
     s.post(.ready);
 }
 
-fn read(s: *GrepSession) void {
+fn read(s: *EditorSession) void {
     var buffer: [8192]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(s.io, &buffer);
     const input = &stdin.interface;
@@ -143,7 +182,7 @@ fn read(s: *GrepSession) void {
     }
 }
 
-fn loop(s: *GrepSession, root: []const u8, options: Discovery.Options) !void {
+fn loop(s: *EditorSession, root: []const u8, options: Discovery.Options) !void {
     var current: ?Command = null;
     var refresh = false;
     var eof = false;
@@ -155,21 +194,34 @@ fn loop(s: *GrepSession, root: []const u8, options: Discovery.Options) !void {
             },
             .failed => |err| return err,
             .ready => {
-                s.loading = false;
-                s.grep.progress = null;
+                s.loader.?.await(s.io);
+                s.loader = null;
+                if (s.grep) |*grep| grep.progress = null;
+                if (s.replacement) |*next| {
+                    s.invalidate();
+                    std.mem.swap(Store, s.store, next);
+                    next.deinit();
+                    s.replacement = null;
+                }
             },
-            .progress => if (!s.loading) continue,
+            .progress => if (s.loader == null) continue,
             .request => |cmd| {
                 current = cmd;
                 refresh = refresh or cmd.refresh;
             },
         }
         const cmd = current orelse continue;
-        if (refresh and !s.loading) {
+        if (refresh and s.loader == null) {
+            if (s.grep == null) s.replacement = try .init(s.gpa);
             const source = try Discovery.open(s.io, if (root.len == 0) "." else root, options);
-            if (try s.grep.refresh(source)) s.invalidate();
+            if (s.grep) |*grep| {
+                if (try grep.refresh(source)) s.invalidate();
+            } else {
+                try s.startLoad(source, &s.replacement.?);
+            }
             refresh = false;
         }
+        if (s.grep == null and s.loader != null and s.replacement == null) continue;
         s.canceled.store(false, .release);
         if (cmd.generation != s.generation.load(.acquire)) continue;
         if (cmd.message) |message| {
@@ -183,69 +235,50 @@ fn loop(s: *GrepSession, root: []const u8, options: Discovery.Options) !void {
             current = null;
             continue;
         };
-        query.content = true;
-        if (query.isEmpty()) {
+        query.history = s.history;
+        query.content = s.grep != null;
+        if (query.content and query.isEmpty()) {
             s.session.reset();
-            if (!s.loading) {
+            if (s.loader == null) {
                 try s.reply(cmd.id, true, "[]");
                 current = null;
             }
             continue;
         }
         try s.respond(cmd, &query);
-        if (!s.loading) current = null;
+        if (s.loader == null) current = null;
     }
 }
 
-fn report(s: *GrepSession, id: u64, message: []const u8) !void {
+fn report(s: *EditorSession, id: u64, message: []const u8) !void {
     try std.json.Stringify.value(.{ .id = id, .done = true, .@"error" = message, .results = [0]usize{} }, .{}, s.out);
     try s.out.writeByte('\n');
     try s.out.flush();
 }
 
-fn reply(s: *GrepSession, id: u64, done: bool, body: []const u8) !void {
+fn reply(s: *EditorSession, id: u64, done: bool, body: []const u8) !void {
     try s.out.print("{{\"id\":{d},\"done\":{},\"results\":", .{ id, done });
     try s.out.writeAll(body);
     try s.out.writeAll("}\n");
     try s.out.flush();
 }
 
-fn respond(s: *GrepSession, cmd: Command, query: *const match.Query) !void {
+fn respond(s: *EditorSession, cmd: Command, query: *const match.Query) !void {
     const text = cmd.text[0..cmd.len];
-    if (!s.loading) {
-        for (s.recent) |page| {
-            if (cmd.limit == page.limit and std.mem.eql(u8, text, page.query)) return s.reply(cmd.id, true, page.body);
-        }
+    const done = s.loader == null;
+    for (s.recent) |page| {
+        if (cmd.limit == page.limit and std.mem.eql(u8, text, page.query)) return s.reply(cmd.id, done, page.body);
     }
-    const result = try s.session.search(text, query, cmd.limit, &s.canceled) orelse return;
-    if (s.loading and result.hits.len == 0) return;
-    var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
-    defer page.deinit();
-    for (result.hits) |hit| {
-        page.items[page.len] = .{
-            .loc = s.grep.location(hit.line()),
-            .text = s.grep.store.line(hit.line()),
-            .score = hit.score,
-        };
-        page.len += 1;
-    }
-    const matcher = &s.session.searcher.workers[0].matcher;
-    if (!s.loading and s.grep.overflow.count() != 0) {
-        if (page.len > 0) {
-            var partial: Io.Writer.Allocating = .init(s.gpa);
-            defer partial.deinit();
-            try page.write(matcher, &partial.writer);
-            try s.reply(cmd.id, false, partial.writer.buffered());
-        }
-        try Grep.scan(s.gpa, s.io, .{ .paths = s.grep.overflow.keys() }, s.grep.options.max_file_size, &page, &s.canceled);
-    }
-    if (s.canceled.load(.acquire)) return;
     var buffer: Io.Writer.Allocating = .init(s.gpa);
     defer buffer.deinit();
-    try page.write(matcher, &buffer.writer);
-    if (s.canceled.load(.acquire)) return;
-    try s.reply(cmd.id, !s.loading, buffer.writer.buffered());
-    if (!s.loading and buffer.writer.end <= 1 << 20) {
+    if (s.grep) |*grep| {
+        try s.writeGrep(grep, cmd, query, &buffer.writer);
+    } else {
+        try s.writePaths(cmd, query, &buffer.writer);
+    }
+    if (buffer.writer.end == 0 or s.canceled.load(.acquire)) return;
+    try s.reply(cmd.id, done, buffer.writer.buffered());
+    if (done and buffer.writer.end <= 1 << 20) {
         const slot = &s.recent[s.next];
         slot.free(s.gpa);
         slot.query = try s.gpa.dupe(u8, text);
@@ -253,6 +286,53 @@ fn respond(s: *GrepSession, cmd: Command, query: *const match.Query) !void {
         slot.limit = cmd.limit;
         s.next = (s.next + 1) % s.recent.len;
     }
+}
+
+fn writePaths(s: *EditorSession, cmd: Command, query: *const match.Query, out: *Io.Writer) !void {
+    var paths: [Session.page_size][]const u8 = undefined;
+    var count: usize = 0;
+    if (query.isEmpty()) {
+        s.session.reset();
+        var next = s.store.nth(0);
+        while (count < cmd.limit) : (count += 1) {
+            const index = next orelse break;
+            paths[count] = s.store.line(index);
+            next = s.store.after(index);
+        }
+    } else {
+        const result = try s.session.search(cmd.text[0..cmd.len], query, cmd.limit, &s.canceled) orelse return;
+        for (result.hits, 0..) |hit, i| paths[i] = s.store.line(hit.line());
+        count = result.hits.len;
+    }
+    try std.json.Stringify.value(paths[0..count], .{}, out);
+}
+
+fn writeGrep(s: *EditorSession, grep: *Grep, cmd: Command, query: *const match.Query, out: *Io.Writer) !void {
+    const text = cmd.text[0..cmd.len];
+    const result = try s.session.search(text, query, cmd.limit, &s.canceled) orelse return;
+    if (s.loader != null and result.hits.len == 0) return;
+    var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
+    defer page.deinit();
+    for (result.hits) |hit| {
+        page.items[page.len] = .{
+            .loc = grep.location(hit.line()),
+            .text = s.store.line(hit.line()),
+            .score = hit.score,
+        };
+        page.len += 1;
+    }
+    const matcher = &s.session.searcher.workers[0].matcher;
+    if (s.loader == null and grep.overflow.count() != 0) {
+        if (page.len > 0) {
+            var partial: Io.Writer.Allocating = .init(s.gpa);
+            defer partial.deinit();
+            try page.write(matcher, &partial.writer);
+            try s.reply(cmd.id, false, partial.writer.buffered());
+        }
+        try Grep.scan(s.gpa, s.io, .{ .paths = grep.overflow.keys() }, grep.options.max_file_size, &page, &s.canceled);
+    }
+    if (s.canceled.load(.acquire)) return;
+    try page.write(matcher, out);
 }
 
 const Page = struct {

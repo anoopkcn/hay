@@ -10,7 +10,7 @@ const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Discovery = @import("Discovery.zig");
 const Grep = @import("Grep.zig");
-const GrepSession = @import("GrepSession.zig");
+const EditorSession = @import("EditorSession.zig");
 const Session = @import("Session.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
@@ -38,9 +38,10 @@ const usage =
     \\  -f, --filter <text>  Print fuzzy matches, best first.
     \\  -l, --literal <text> Print lines containing this text in input order.
     \\                       Matching is case-sensitive by default.
-    \\  -s, --session        Scan once and read fuzzy queries from stdin.
-    \\                       Print up to 128 paths per query and a blank line.
-    \\                       Restart to refresh the file list.
+    \\  -s, --session        Read fuzzy queries from stdin. By default, print
+    \\                       up to 128 paths per query and a blank line.
+    \\  -j, --json           Exchange JSON lines with --session. File searches
+    \\                       can refresh in the background. Implied by -gs.
     \\  -g, --grep           Search text inside files. Print path:line:column:text.
     \\                       With --session, exchange JSON lines with the editor.
     \\  -S, --max-file-size <bytes>  Skip larger files in grep (default 1048576).
@@ -87,12 +88,13 @@ const Options = struct {
     history: bool = false,
     ignore_case: bool = false,
     grep: bool = false,
+    json: bool = false,
     max_file_size: ?u32 = null,
     grep_memory: ?u32 = null,
 
     const Command = enum { interactive, query, filter, literal, session, version, help };
 
-    const Flag = enum { query, filter, literal, ignore_case, grep, max_file_size, grep_memory, session, height, history, hidden, no_ignore, help, version };
+    const Flag = enum { query, filter, literal, ignore_case, grep, max_file_size, grep_memory, session, json, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "q", .query },
@@ -111,6 +113,8 @@ const Options = struct {
         .{ "--grep-memory", .grep_memory },
         .{ "s", .session },
         .{ "--session", .session },
+        .{ "j", .json },
+        .{ "--json", .json },
         .{ "H", .hidden },
         .{ "--hidden", .hidden },
         .{ "I", .no_ignore },
@@ -145,6 +149,7 @@ const Options = struct {
                 .history => options.history = true,
                 .ignore_case => options.ignore_case = true,
                 .grep => options.grep = true,
+                .json => options.json = true,
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .session => options.setMode(.session),
@@ -210,6 +215,7 @@ const Options = struct {
         }
         if (options.ignore_case and options.command != .literal) fail("--ignore-case requires --literal", .{});
         if (options.grep and options.history) fail("--history cannot be used with --grep", .{});
+        if (options.json and options.command != .session) fail("--json requires --session", .{});
         if (options.max_file_size != null and !options.grep) fail("--max-file-size requires --grep", .{});
         if (options.grep_memory != null and (!options.grep or options.command != .session))
             fail("--grep-memory requires --grep --session", .{});
@@ -272,10 +278,13 @@ fn run(init: std.process.Init) !void {
     if (options.max_file_size) |size| config.max_file_size = size;
     if (options.grep_memory) |mib| config.memory = @as(usize, mib) << 20;
     if (options.command == .session) {
-        if (options.grep) return GrepSession.serve(gpa, io, files.?, config, out) catch |err| switch (err) {
-            error.WriteFailed => writeFailed(&stdout),
-            else => |e| return e,
-        };
+        if (options.grep or options.json) {
+            const grep_options = if (options.grep) config else null;
+            return EditorSession.serve(gpa, io, files.?, grep_options, options.history, out) catch |err| switch (err) {
+                error.WriteFailed => writeFailed(&stdout),
+                else => |e| return e,
+            };
+        }
         var store: Store = try .init(gpa);
         defer store.deinit();
         try files.?.walk(gpa, io, &store);
@@ -528,6 +537,7 @@ test {
     _ = Store;
     _ = Searcher;
     _ = Discovery;
+    _ = EditorSession;
     _ = Interface;
     _ = Terminal;
     _ = @import("input.zig");

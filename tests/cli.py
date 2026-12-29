@@ -226,6 +226,70 @@ class Cli(unittest.TestCase):
             self.assertLessEqual(len(preview), 4096)
             self.assertEqual(hit["offset"] + preview.index(b"target"), 7500)
 
+    def session_pages(self, child, seq, query, **options):
+        child.stdin.write(json.dumps(dict(id=seq, query=query, **options)).encode() + b"\n")
+        child.stdin.flush()
+        pending = b""
+        pages = []
+        while True:
+            while b"\n" not in pending:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                data = os.read(child.stdout.fileno(), 65536)
+                self.assertTrue(data)
+                pending += data
+            line, pending = pending.split(b"\n", 1)
+            page = json.loads(line)
+            self.assertEqual(page["id"], seq)
+            pages.append(page)
+            if page["done"]:
+                self.assertFalse(pending)
+                return pages
+
+    def test_file_session_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / 'alpha "café":one'
+            old.touch()
+            (root / "alpha-hidden").touch()
+            (root / ".gitignore").write_text("alpha-hidden\n")
+            (root / "other").touch()
+            with subprocess.Popen([hay, "-sj", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                try:
+                    first = self.session_pages(child, 1, "alpha")
+                    self.assertEqual(first, [dict(id=1, done=True, results=[old.name])])
+                    old.rename(root / "alpha-two")
+                    (root / ".gitignore").write_text("alpha-two\n")
+                    self.assertEqual(self.session_pages(child, 2, "alpha")[0]["results"], [old.name])
+                    self.assertEqual(self.session_pages(child, 3, "alpha", refresh=True), [
+                        dict(id=3, done=False, results=[old.name]),
+                        dict(id=3, done=True, results=["alpha-hidden"]),
+                    ])
+                    self.assertEqual(self.session_pages(child, 4, "alpha")[0]["results"], ["alpha-hidden"])
+                    self.assertIn("error", self.session_pages(child, 5, "a", limit=0)[0])
+                    self.assertEqual(len(self.session_pages(child, 6, "", limit=1)[0]["results"]), 1)
+                    (root / "alpha-hidden").unlink()
+                    (root / "alpha-new").touch()
+                    pages = self.session_pages(child, 7, "", refresh=True)
+                    self.assertCountEqual(pages[-1]["results"], ["alpha-new", "other"])
+                    self.assertEqual(self.session_pages(child, 8, "alpha")[0]["results"], ["alpha-new"])
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+    def test_file_session_burst(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "main.zig").touch()
+            (root / "src" / ".more").touch()
+            requests = [dict(id=i, query="main"[:i % 4 + 1], refresh=i in (1, 150)) for i in range(1, 200)]
+            requests.append(dict(id=200, query="src mr"))
+            output = subprocess.check_output([hay, "--session", "--json", "--hidden", "src"], cwd=root,
+                                             input=b"".join(json.dumps(r).encode() + b"\n" for r in requests), timeout=5)
+            self.assertEqual(json.loads(output.splitlines()[-1]), dict(id=200, done=True, results=["src/.more"]))
+
     def test_grep_session(self):
         for memory in (0, 1, 2):
             with self.subTest(memory=memory), tempfile.TemporaryDirectory() as tmp:
@@ -236,24 +300,11 @@ class Cli(unittest.TestCase):
                 with subprocess.Popen([hay, "--session", "--grep", "--grep-memory", str(memory)],
                                       cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                     seq = 0
-                    pending = b""
 
                     def send(query, **options):
-                        nonlocal seq, pending
+                        nonlocal seq
                         seq += 1
-                        child.stdin.write(json.dumps(dict(id=seq, query=query, **options)).encode() + b"\n")
-                        child.stdin.flush()
-                        while True:
-                            while b"\n" not in pending:
-                                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
-                                data = os.read(child.stdout.fileno(), 65536)
-                                self.assertTrue(data)
-                                pending += data
-                            line, pending = pending.split(b"\n", 1)
-                            page = json.loads(line)
-                            self.assertEqual(page["id"], seq)
-                            if page["done"]:
-                                return page
+                        return self.session_pages(child, seq, query, **options)[-1]
 
                     try:
                         full = send("rdcfg")["results"]
@@ -553,6 +604,7 @@ class Cli(unittest.TestCase):
         for args in (
             ["a", "b"], ["--"], ["--unknown"], ["-l"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
             ["--session", "-q", "a"], ["-f", "x", "--session"], ["--session", "-l", "y"], ["--session=1"],
+            ["--json"], ["-gj"], ["-fj", "x"], ["-sj=bad"],
             ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
             ["-i"], ["-il"], ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-f", "b"],
             ["-i", "-f", "a"], ["-q", "a", "--ignore-case"], ["--session", "-i"],

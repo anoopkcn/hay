@@ -154,7 +154,8 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-g`, `--grep` | Search file contents in the given directory or the current directory. Incompatible with `--history`. |
 | `-S`, `--max-file-size <bytes>` | Skip larger files with `--grep`. The default is 1048576. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for `--grep --session`. The default is 256. |
-| `-s`, `--session` | Read fuzzy queries from stdin. File search uses blank-line separators. Grep uses one JSON object per line. |
+| `-s`, `--session` | Read fuzzy queries from stdin. By default file search separates replies with a blank line. |
+| `-j`, `--json` | Exchange one JSON object per line with `--session` to refresh file searches in the background. Grep sessions always use JSON. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
 | `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
@@ -177,6 +178,29 @@ hay . --filter 'zig std mem' | head
 An empty or spaces-only `--filter` copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
 
 ### Repeated searches from Neovim
+
+Use `hay -sj .` (`hay --session --json .`) to keep a file list in memory across picker openings. Hay scans the directory at startup and skips paths that contain invalid UTF-8. Send one JSON object per line with the full query and a new positive integer `id` on each edit. An empty query returns paths in discovery order. The optional `limit` ranges from 1 to 128 and defaults to 128.
+
+```json
+{"id":1,"query":"main","limit":32}
+```
+
+When the picker reopens, add `"refresh":true` to its first request. Hay searches the existing list while it scans for file changes and rereads ignore rules. For example, if you moved `main.zig` to `src/main.zig`, this request can produce two replies.
+
+```json
+{"id":2,"query":"main","refresh":true}
+```
+
+```json
+{"id":2,"done":false,"results":["main.zig"]}
+{"id":2,"done":true,"results":["src/main.zig"]}
+```
+
+Each reply replaces the previous page. Keep sending queries while the scan runs. Hay can cancel older requests, so ignore stale IDs. Before opening the selected path, check that it still appears in the latest query's final page (`"done":true`). Closing stdin ends the process.
+
+Both file and grep sessions in JSON mode accept single-line queries up to 1024 bytes with the same term limits as the picker. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
+
+### File sessions with a fixed list
 
 Start `hay --session ~/develop` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new fuzzy query.
 
@@ -230,7 +254,7 @@ Each reply replaces the previous page for its `id`. Hay can send results while f
 
 The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
 
-Queries must fit on one line and follow the picker's 1024-byte limit and term limits. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
+Grep uses the same [query limits and error replies](#repeated-searches-from-neovim) as JSON file sessions.
 
 Send an empty query to cancel a search and get an empty page when the directory is ready. Set `"refresh":true` on any request to check for saved edits, added or deleted files and changes to ignore rules. Hay reuses unchanged text and invalidates previous results when the file set or contents change.
 
