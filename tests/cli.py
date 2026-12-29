@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -117,12 +118,12 @@ class Cli(unittest.TestCase):
             (root / ".gitignore").write_text("ignored\n")
             (root / "ignored").write_text("test\n")
             cases = [
-                (["-gl", "test"], ["plain:1:1:test"]),
-                (["-gil=test"], ["plain:1:1:test", "plain:2:1:TEST"]),
-                (["-gli", "test"], ["plain:1:1:test", "plain:2:1:TEST"]),
-                (["-gf", "tst"], ["plain:1:1:test", "plain:2:1:TEST", "plain:3:1:t-e-s-t"]),
-                (["-gHIS=5", "-l", "test"], [".hidden:1:1:test", "ignored:1:1:test"]),
-                (["-HI", "--literal", "hidden", "."], [".hidden"]),
+                (["-glp", "test"], ["plain:1:1:test"]),
+                (["-gilp=test"], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-glip", "test"], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-gp", "tst"], ["plain:1:1:test", "plain:2:1:TEST", "plain:3:1:t-e-s-t"]),
+                (["-gHIS=5", "-lp", "test"], [".hidden:1:1:test", "ignored:1:1:test"]),
+                ([".", "-HI", "--print", "--literal", "hidden"], [".hidden"]),
             ]
             for args, lines in cases:
                 with self.subTest(args=args):
@@ -138,7 +139,7 @@ class Cli(unittest.TestCase):
         self.addCleanup(os.close, slave)
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "hello.txt").touch()
-            for args in (["-l", "hello"], ["-f", "hlo"], ["-f", ""]):
+            for args in (["-lp", "hello"], ["-p", "hlo"], ["-p", ""]):
                 with self.subTest(args=args):
                     result = subprocess.run([hay, *args], cwd=tmp, stdin=slave, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -189,14 +190,14 @@ class Cli(unittest.TestCase):
 
             exact = f"{path}:3:1:rdcfg"
             fuzzy = f"{path}:2:4:é readConfig(x)"
-            self.assertEqual(grep("-f", "rdcfg"), [exact, fuzzy])
-            self.assertEqual(grep("-l", "readconfig", code=1), [])
-            self.assertEqual(grep("-il", "readconfig"), [fuzzy])
-            self.assertEqual(grep("-l", "rdcfg"), [exact])
-            self.assertEqual(grep("-f", "rdcfg", "--max-file-size=6", code=1), [])
-            self.assertCountEqual(grep("--hidden", "--no-ignore", "-l", "rdcfg"),
+            self.assertEqual(grep("-p", "rdcfg"), [exact, fuzzy])
+            self.assertEqual(grep("-lp", "readconfig", code=1), [])
+            self.assertEqual(grep("-ilp", "readconfig"), [fuzzy])
+            self.assertEqual(grep("-lp", "rdcfg"), [exact])
+            self.assertEqual(grep("-p", "rdcfg", "--max-file-size=6", code=1), [])
+            self.assertCountEqual(grep("--hidden", "--no-ignore", "-lp", "rdcfg"),
                                   [exact, ".hidden:1:1:rdcfg", "ignore:1:1:rdcfg"])
-            self.assertCountEqual(grep("-f", ""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
+            self.assertCountEqual(grep("-p", ""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
                                                   exact, "rdcfg:1:1:name only"])
 
     def test_grep_picker(self):
@@ -205,6 +206,69 @@ class Cli(unittest.TestCase):
             self.start("-g", "-q", "rdcfg", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"target:2:   readConfig")
             self.accept(b"", b"target:2:3:  readConfig(value)\n")
+
+    def test_directory_grep_picker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nvim"
+            root.mkdir()
+            (root / "init.lua").write_text("first\n  myText()\n")
+            (Path(tmp) / "other.lua").write_text("mytext\n")
+            self.start("nvim", "-g", "mytext", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"nvim/init.lua:2:   myText()")
+            self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
+
+    def test_grep_query_named_like_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "nvim").mkdir()
+            (Path(tmp) / "config").write_text("use nvim\n")
+            self.start("-g", "nvim", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"config:1: use nvim")
+            self.accept(b"", b"config:1:5:use nvim\n")
+
+    def test_literal_picker(self):
+        self.start("-l", "a b", env=color_env(NO_COLOR="1"))
+        self.feed(b"a-b\na Bc\na  bc\na b\nlong a bc\na bc\n")
+        self.wait_for(b"3/6")
+        os.write(self.master, b"c")
+        self.wait_for(b"2/6")
+        self.accept(b"", b"long a bc\n")
+
+    def test_literal_grep_picker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "target").write_text("ab cd\n a-b cd\n  ab CD\n")
+            self.start("-gil", "AB C", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"2/3")
+            self.accept(b"", b"target:1:1:ab cd\n")
+
+    def test_literal_path_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("hello.txt", "HELLO.md", "H-e-l-l-o.txt"):
+                (Path(tmp) / name).touch()
+            for flag in ("-ls", "-ils", "-lsj", "-ilsj"):
+                with self.subTest(flag=flag):
+                    query = b'{"id":1,"query":"HELLO"}\n' if "j" in flag else b"HELLO\n"
+                    out = subprocess.check_output([hay, ".", flag], cwd=tmp, input=query, timeout=5)
+                    names = json.loads(out.splitlines()[-1])["results"] if "j" in flag else out.strip().decode().splitlines()
+                    self.assertCountEqual(names, ["HELLO.md", "hello.txt"] if "i" in flag else ["HELLO.md"])
+
+    def test_literal_session_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "notes"
+            text = "a " * 512
+            target.write_text("start " + text + "\n" + "a b\n" * 30000)
+            (Path(tmp) / "overflow").write_text("a\n" * 50000 + "end\n")
+            with self.session(".", "-gls", "-m", "1", cwd=tmp) as child:
+                hits = self.session_pages(child, 1, "a")[-1]["results"]
+                self.assertEqual({r["path"] for r in hits}, {"notes"})
+                self.assertEqual([r["line"] for r in hits], list(range(1, 129)))
+                hits = self.session_pages(child, 2, "a b")[-1]["results"]
+                self.assertEqual([r["line"] for r in hits], list(range(2, 130)))
+                hits = self.session_pages(child, 3, text)[-1]["results"]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["matches"], list(range(6, 1030)))
+                self.assertIn("error", self.session_pages(child, 4, text + "a")[-1])
+                hits = self.session_pages(child, 5, "end")[-1]["results"]
+                self.assertEqual([r["path"] for r in hits], ["overflow"])
 
     def test_grep_marks_keep_original_column(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,6 +289,17 @@ class Cli(unittest.TestCase):
             preview = hit["text"].encode()
             self.assertLessEqual(len(preview), 4096)
             self.assertEqual(hit["offset"] + preview.index(b"target"), 7500)
+
+    @contextmanager
+    def session(self, *args, cwd):
+        with subprocess.Popen([hay, *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                yield child
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     def session_pages(self, child, seq, query, **options):
         child.stdin.write(json.dumps(dict(id=seq, query=query, **options)).encode() + b"\n")
@@ -362,7 +437,7 @@ class Cli(unittest.TestCase):
             snapshot = b"".join(path + b"\n" for path in paths)
             expected = bytearray()
             for query in queries:
-                ranked = subprocess.run([hay, "-f", query], input=snapshot, capture_output=True, timeout=5)
+                ranked = subprocess.run([hay, "-p", query], input=snapshot, capture_output=True, timeout=5)
                 self.assertIn(ranked.returncode, (0, 1))
                 expected.extend(ranked.stdout + b"\n")
             self.assertEqual(result.stdout, expected)
@@ -380,7 +455,7 @@ class Cli(unittest.TestCase):
                         self.assertEqual(os.read(child.stdout.fileno(), 1024), b"old\n\n")
                         if query == b"o":
                             (root / "old").rename(root / "other")
-                    self.assertEqual(subprocess.check_output([hay, ".", "-f", "o"], cwd=root, timeout=5), b"other\n")
+                    self.assertEqual(subprocess.check_output([hay, ".", "-p", "o"], cwd=root, timeout=5), b"other\n")
                     child.stdin.close()
                     self.assertEqual(child.wait(timeout=5), 0)
                 finally:
@@ -414,12 +489,12 @@ class Cli(unittest.TestCase):
             for name in ("main.zig", "m-a-i-n.zig", "other"):
                 (root / name).write_bytes(b"content")
             cases = [
-                (["-f", "main", "--", "-project"], b"-project/main.zig\n-project/m-a-i-n.zig\n"),
-                (["./-project/", "--literal=main"], b"./-project/main.zig\n"),
-                (["-il", "MaIn", "--", "-project"], b"-project/main.zig\n"),
-                (["-l", "main", root], os.fsencode(root / "main.zig") + b"\n"),
-                ([root, "-l", "content"], b""),
-                (["-f", "absent", root], b""),
+                (["./-project", "-p", "main"], b"./-project/main.zig\n./-project/m-a-i-n.zig\n"),
+                (["./-project/", "--print", "--literal=main"], b"./-project/main.zig\n"),
+                (["./-project", "-ilp", "MaIn"], b"./-project/main.zig\n"),
+                ([root, "-lp", "main"], os.fsencode(root / "main.zig") + b"\n"),
+                ([root, "-lp", "content"], b""),
+                ([root, "-p", "absent"], b""),
             ]
             for args, expected in cases:
                 with self.subTest(args=args):
@@ -429,7 +504,7 @@ class Cli(unittest.TestCase):
             for path in ["main", root / "main.zig"]:
                 result = subprocess.run([hay, path], input=b"main\n", cwd=tmp, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)
-                self.assertIn(b"cannot open directory", result.stderr)
+                self.assertIn(b"cannot open", result.stderr)
                 self.assertEqual(result.stdout, b"")
 
     def test_discovery(self):
@@ -457,9 +532,9 @@ class Cli(unittest.TestCase):
                 (["--hidden", "--no-ignore"], visible | hidden | ignored | {".private.log"}),
             ]:
                 with self.subTest(flags=flags):
-                    out = subprocess.check_output([hay, ".", "-f", "", *flags], cwd=root, input=b"unrelated\n", timeout=5)
+                    out = subprocess.check_output([hay, ".", "-p", "", *flags], cwd=root, input=b"unrelated\n", timeout=5)
                     self.assertCountEqual(out.decode().splitlines(), expected)
-            out = subprocess.check_output([hay, "-l", "", "src"], cwd=root, timeout=5)
+            out = subprocess.check_output([hay, "src", "-lp", ""], cwd=root, timeout=5)
             self.assertCountEqual(out.decode().splitlines(), [s for s in visible if s.startswith("src/")])
 
     def test_ignore_precedence(self):
@@ -474,7 +549,7 @@ class Cli(unittest.TestCase):
                 (root / name).touch()
             expected = ["sub/only-here.txt", "sub/other.tmp", "sub/keep.tmp"]
             for arg in (".", "sub"):
-                out = subprocess.check_output([hay, arg, "-f", ""], cwd=root, timeout=5)
+                out = subprocess.check_output([hay, arg, "-p", ""], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), expected)
 
     def test_large_directory(self):
@@ -484,7 +559,7 @@ class Cli(unittest.TestCase):
             for name in paths:
                 (root / name).touch()
             (root / ".gitignore").write_text("file*7.zig\n")
-            out = subprocess.check_output([hay, ".", "-l", "file"], cwd=root, timeout=5)
+            out = subprocess.check_output([hay, ".", "-lp", "file"], cwd=root, timeout=5)
             self.assertCountEqual(out.decode().splitlines(), [s for s in paths if not s.endswith("7.zig")])
 
     def test_parallel_discovery(self):
@@ -495,7 +570,7 @@ class Cli(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-            for flag, text in [("-l", ".zig"), ("-f", "flzg"), ("-f", "")]:
+            for flag, text in [("-lp", ".zig"), ("-p", "flzg"), ("-p", "")]:
                 out = subprocess.check_output([hay, ".", flag, text], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), paths)
 
@@ -512,14 +587,14 @@ class Cli(unittest.TestCase):
 
     def test_terminal_matches(self):
         cases = [
-            (["-l", "main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
-            (["--literal", "aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
-            (["-il", "aba"], b"AbAbA abA", b"\x1b[32mAbAbA\x1b[39m \x1b[32mabA\x1b[39m\n"),
-            (["-f", "ab"], b"a-b\nab\n", b"\x1b[32mab\x1b[39m\n\x1b[32ma\x1b[39m-\x1b[32mb\x1b[39m\n"),
-            (["-f", "cd ab bc"], b"xabcdy\n", b"x\x1b[32mabcd\x1b[39my\n"),
-            (["-f", "éx"], "aé x\n".encode(), "a\x1b[32mé\x1b[39m \x1b[32mx\x1b[39m\n".encode()),
-            (["-l", ""], b"plain\n", b"plain\n"),
-            (["-f", " "], b"plain\n", b"plain\n"),
+            (["-lp", "main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
+            (["--print", "--literal", "aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
+            (["-ilp", "aba"], b"AbAbA abA", b"\x1b[32mAbAbA\x1b[39m \x1b[32mabA\x1b[39m\n"),
+            (["-p", "ab"], b"a-b\nab\n", b"\x1b[32mab\x1b[39m\n\x1b[32ma\x1b[39m-\x1b[32mb\x1b[39m\n"),
+            (["-p", "cd ab bc"], b"xabcdy\n", b"x\x1b[32mabcd\x1b[39my\n"),
+            (["-p", "éx"], "aé x\n".encode(), "a\x1b[32mé\x1b[39m \x1b[32mx\x1b[39m\n".encode()),
+            (["-lp", ""], b"plain\n", b"plain\n"),
+            (["-p", " "], b"plain\n", b"plain\n"),
         ]
         for args, data, expected in cases:
             with self.subTest(args=args):
@@ -527,7 +602,7 @@ class Cli(unittest.TestCase):
 
     def test_plain_output(self):
         data = b"before main after\n"
-        for args in (["-l", "main"], ["-il", "MAIN"], ["-f", "main"]):
+        for args in (["-lp", "main"], ["-ilp", "MAIN"], ["-p", "main"]):
             with self.subTest(args=args):
                 self.assertEqual(self.terminal_output(args, data, NO_COLOR="1"), data)
                 self.assertEqual(self.terminal_output(args, data, TERM="dumb"), data)
@@ -546,23 +621,23 @@ class Cli(unittest.TestCase):
 
     def test_literal_search(self):
         cases = [
-            (["-l", "main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
-            (["-l", "a.b c"], b"a-b c\nc a.b\na.b  c\na.b c\r\n", b"a.b c\r\n"),
-            (["-l", "  "], b"\n \na  b\n", b"a  b\n"),
-            (["-l", "x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
-            (["-l", "é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
-            (["-l", "version"], b"skip\nversion info\nversions\n", b"version info\nversions\n"),
-            (["--literal=--version"], b"version\nhay --version\n", b"hay --version\n"),
-            (["-l", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
-            (["-l", "x=y"], b"before x=y after\n", b"before x=y after\n"),
-            (["-l", "abc"], b"ABC\na b c\na\nbc", b""),
-            (["-l", "abc"], b"", b""),
-            (["-i", "-l", "MaIn"], b"src/MAIN.zig\nmain\nm-a-i-n\nmaIn MAIN", b"src/MAIN.zig\nmain\nmaIn MAIN\n"),
-            (["--literal=a.b c", "--ignore-case"], b"a-b C\nA.B  C\nA.b C\r\n", b"A.b C\r\n"),
-            (["-il=x"], b"\xff\0X\nx\nY\n", b"\xff\0X\nx\n"),
-            (["-il", "éX"], "Éx\néx\nÉX".encode(), "éx\n".encode()),
-            (["--ignore-case", "-l", "ab"], b"a-b\nA\nB\n", b""),
-            (["-l", "-i"], b"-I\n-i\n", b"-i\n"),
+            (["-lp", "main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
+            (["-lp", "a.b c"], b"a-b c\nc a.b\na.b  c\na.b c\r\n", b"a.b c\r\n"),
+            (["-lp", "  "], b"\n \na  b\n", b"a  b\n"),
+            (["-lp", "x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
+            (["-lp", "é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
+            (["-lp", "version"], b"skip\nversion info\nversions\n", b"version info\nversions\n"),
+            (["--print", "--literal=--version"], b"version\nhay --version\n", b"hay --version\n"),
+            (["-lp", "-q", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
+            (["-lp", "x=y"], b"before x=y after\n", b"before x=y after\n"),
+            (["-lp", "abc"], b"ABC\na b c\na\nbc", b""),
+            (["-lp", "abc"], b"", b""),
+            (["-i", "-lp", "MaIn"], b"src/MAIN.zig\nmain\nm-a-i-n\nmaIn MAIN", b"src/MAIN.zig\nmain\nmaIn MAIN\n"),
+            (["--print", "--literal=a.b c", "--ignore-case"], b"a-b C\nA.B  C\nA.b C\r\n", b"A.b C\r\n"),
+            (["-ilp=x"], b"\xff\0X\nx\nY\n", b"\xff\0X\nx\n"),
+            (["-ilp", "éX"], "Éx\néx\nÉX".encode(), "éx\n".encode()),
+            (["--ignore-case", "-lp", "ab"], b"a-b\nA\nB\n", b""),
+            (["-lp", "-q", "-i"], b"-I\n-i\n", b"-i\n"),
         ]
         for args, data, expected in cases:
             with self.subTest(args=args, data=data):
@@ -570,9 +645,9 @@ class Cli(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
                 self.assertEqual(result.stdout, expected)
 
-    def test_filter_and_query_remain_fuzzy(self):
+    def test_print_and_query_remain_fuzzy(self):
         data = b"m-a-i-n\nmain\n"
-        result = subprocess.run([hay, "-f", "main"], input=data, capture_output=True, timeout=5)
+        result = subprocess.run([hay, "-p", "main"], input=data, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"main\nm-a-i-n\n")
         self.start("-q", "main", env=color_env())
@@ -582,7 +657,7 @@ class Cli(unittest.TestCase):
         self.accept(b"", b"m-a-i-n\n")
 
     def test_literal_streams_complete_lines(self):
-        self.start("-l", "hello")
+        self.start("-lp", "hello")
         self.feed(b"skip\nhello one\ntwo hel")
         self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
         self.assertEqual(os.read(self.child.stdout.fileno(), 1024), b"hello one\n")
@@ -595,23 +670,23 @@ class Cli(unittest.TestCase):
         text = b"a b c d e f g h i " + b"x" * 2048
         line = b"z" * 65530 + text + b"z" * 131072
         data = line + b"\n" + b"y" * 131072 + b"\n" + line
-        for args in (["-l", text], ["-il", text.upper()]):
+        for args in (["-lp", text], ["-ilp", text.upper()]):
             result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, (line + b"\n") * 2)
 
     def test_invalid_arguments(self):
         for args in (
-            ["a", "b"], ["--"], ["--unknown"], ["-l"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
-            ["--session", "-q", "a"], ["-f", "x", "--session"], ["--session", "-l", "y"], ["--session=1"],
-            ["--json"], ["-gj"], ["-fj", "x"], ["-sj=bad"],
-            ["-q", "a", "-f", "b"], ["-l", "a", "--query=b"], ["--filter=a", "--literal=b"],
-            ["-i"], ["-il"], ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-f", "b"],
-            ["-i", "-f", "a"], ["-q", "a", "--ignore-case"], ["--session", "-i"],
+            ["a", "b"], ["--"], ["--unknown"], ["-q"], ["-l", "a\nb"], ["--hidden=x"], ["--no-ignore="],
+            ["--session", "-q", "a"], ["-p", "x", "--session"], ["-sp"], ["--session=1"],
+            ["--json"], ["-gj"], ["-pj", "x"], ["-sj=bad"],
+            ["-q", "a", "-p", "b"], ["-l", "a", "--query=b"], ["--print=a", "--literal=b"],
+            ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-p", "b"],
+            ["-f", "a"], ["--filter=a"], ["-g", "a", "b"], ["-g", "a", "-q", "b"],
             ["-g", "--history"], ["--max-file-size=10"], ["-g", "--max-file-size=-1"],
             ["--grep-memory", "1", "--session"], ["-g", "--grep-memory=1"],
-            ["-"], ["-gl"], ["-gZl", "test"], ["-ghZ"], ["-HI=1"], ["-s=1"], ["-V=1"],
-            ["-glf", "test"], ["-gsq", "test"], ["-gi"], ["-gR"], ["-gSm", "5"],
+            ["-"], ["-gZl", "test"], ["-ghZ"], ["-HI=1"], ["-s=1"], ["-V=1"],
+            ["-glf", "test"], ["-gsq", "test"], ["-gR"], ["-gSm", "5"],
             ["-gm", "1"], ["-sS=10"], ["-gr=0"], ["-gS=-1"], ["-gsm=bad"],
         ):
             with self.subTest(args=args):
@@ -620,15 +695,15 @@ class Cli(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertTrue(result.stderr)
 
-    def test_empty_filter(self):
-        for args in (["-l", ""], ["-il", ""], ["-f", ""], ["-f", "   "]):
+    def test_empty_query(self):
+        for args in (["-lp", ""], ["-ilp", ""], ["-p"], ["-p", ""], ["-p", "   "]):
             for data in (b"", b"\n", b"a\n\n", b"a\0\xff\r", b"x" * 65536, b"y" * 1048577):
                 result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if data else 1)
                 self.assertEqual(result.stdout, data + (b"\n" if data and not data.endswith(b"\n") else b""))
 
-    def test_empty_filter_streams_before_eof(self):
-        with subprocess.Popen([hay, "-f", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    def test_empty_query_streams_before_eof(self):
+        with subprocess.Popen([hay, "-p", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 child.stdin.write(b"first\n")
                 child.stdin.flush()
@@ -641,7 +716,7 @@ class Cli(unittest.TestCase):
                     child.kill()
 
     def test_limits(self):
-        for flag in ("-f", "-q"):
+        for flag in ("-p", "-q"):
             for query in ("a b c d e f g h i", "x" * 65, "x" * 63 + "é"):
                 result = subprocess.run([hay, flag, query], input=b"abcdefgh\n", capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)

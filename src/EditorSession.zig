@@ -64,7 +64,7 @@ gpa: Allocator,
 io: Io,
 store: *Store,
 grep: ?Grep,
-history: bool,
+matching: match.Options,
 session: *Session,
 out: *Io.Writer,
 events: Io.Queue(Event),
@@ -75,7 +75,7 @@ next: usize = 0,
 loader: ?Io.Future(void) = null,
 replacement: ?Store = null,
 
-pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: ?Grep.Options, history: bool, out: *Io.Writer) !void {
+pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: Grep.Options, matching: match.Options, out: *Io.Writer) !void {
     var store: Store = try .init(gpa);
     defer store.deinit();
     var session: Session = try .init(gpa, io, &store);
@@ -85,8 +85,8 @@ pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: ?Grep.Opti
         .gpa = gpa,
         .io = io,
         .store = &store,
-        .grep = if (grep_options) |opts| .{ .store = &store, .io = io, .options = opts } else null,
-        .history = history,
+        .grep = if (matching.content) .{ .store = &store, .io = io, .options = grep_options } else null,
+        .matching = matching,
         .session = &session,
         .out = out,
         .events = .init(&buffer),
@@ -230,13 +230,11 @@ fn loop(s: *EditorSession, root: []const u8, options: Discovery.Options) !void {
             continue;
         }
         const text = cmd.text[0..cmd.len];
-        var query = match.Query.parseChecked(text) catch |err| {
+        const query = s.matching.parse(text) catch |err| {
             try s.report(cmd.id, match.Query.errorMessage(err));
             current = null;
             continue;
         };
-        query.history = s.history;
-        query.content = s.grep != null;
         if (query.content and query.isEmpty()) {
             s.session.reset();
             if (s.loader == null) {
@@ -322,7 +320,8 @@ fn writeGrep(s: *EditorSession, grep: *Grep, cmd: Command, query: *const match.Q
         page.len += 1;
     }
     const matcher = &s.session.searcher.workers[0].matcher;
-    if (s.loader == null and grep.overflow.count() != 0) {
+    const full_literal_page = query.literal_text != null and page.len == page.limit;
+    if (s.loader == null and !full_literal_page and grep.overflow.count() != 0) {
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
             defer partial.deinit();
@@ -374,8 +373,10 @@ const Page = struct {
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             var pos = p.len;
-            while (pos != 0 and hit.better(p.items[pos - 1])) pos -= 1;
-            if (pos == p.limit) continue;
+            if (p.query.literal_text == null) {
+                while (pos != 0 and hit.better(p.items[pos - 1])) pos -= 1;
+                if (pos == p.limit) continue;
+            } else if (pos == p.limit) return;
             const owned = try std.mem.concat(p.gpa, u8, &.{ path, line });
             hit.owned = owned;
             hit.loc.path = owned[0..path.len];
@@ -390,7 +391,7 @@ const Page = struct {
     }
 
     fn write(p: *Page, matcher: *match.Matcher, out: *Io.Writer) !void {
-        var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
+        var buffer: [Prompt.max_len]u32 = undefined;
         try out.writeByte('[');
         for (p.items[0..p.len], 0..) |item, i| {
             if (i != 0) try out.writeByte(',');

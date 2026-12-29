@@ -78,7 +78,7 @@ def main():
             parser.error("use single lowercase ASCII words of 2 to 64 characters")
         rg = ["rg", "--no-config", "--no-require-git", "--max-filesize", "1048576", "--no-unicode",
               "-i", "-n", "-H", "--no-heading", "--color=never", ".*".join(query), "."]
-        cli = [hay, "-g", "-f", query, "."]
+        cli = [hay, ".", "-gp", query]
         reference = matches(run(rg, root, True)[0])
         actual = matches(run(cli, root, True)[0])
         if actual != reference:

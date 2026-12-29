@@ -208,7 +208,7 @@ pub fn search(
     assert(base != out);
     assert(limit > 0);
     assert(!same_query or base != null);
-    const reuse = base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
+    const reuse = query.len != 0 and base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
     if (s.cache) |*cache| cache.term = null;
     const chunks = s.store.chunkSlice();
     try out.reserve(s.gpa, chunks.len);
@@ -303,7 +303,7 @@ fn work(job: *Job, w: *Worker) void {
     while (!job.canceled.load(.monotonic)) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.chunks.len) return;
-        searchChunk(job, w, c);
+        if (job.query.literal_text != null) searchChunk(job, w, c, true) else searchChunk(job, w, c, false);
     }
 }
 
@@ -312,7 +312,7 @@ fn firstBits(n: usize) u64 {
     return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
 }
 
-fn searchChunk(job: *Job, w: *Worker, c: usize) void {
+fn searchChunk(job: *Job, w: *Worker, c: usize, comptime literal: bool) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
     const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
@@ -371,10 +371,19 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             const bit: u6 = @intCast(@ctz(candidates));
             const pos = first + bit;
             const line = chunk.line(pos);
+            const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
+            if (literal) {
+                if (job.query.findLiteral(line) == null) continue;
+                found |= @as(u64, 1) << bit;
+                const hit: Hit = .init(0, 0, index);
+                if (hit.rank() < floor) continue;
+                batch[w.batch_len] = hit;
+                w.batch_len += 1;
+                continue;
+            }
             if (!w.matcher.locate(job.query, line)) continue;
             const len = if (job.query.history) 0 else line.len;
             found |= @as(u64, 1) << bit;
-            const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
             var bounded = false;
             if (floor != 0) {
                 // Without its mask, a line is taken to have every character.

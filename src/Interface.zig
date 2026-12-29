@@ -34,8 +34,7 @@ terminal: Terminal,
 /// The size of the window, and how many of its rows hay draws on.
 size: Terminal.Size,
 height: Terminal.Height,
-/// Rank the lines as shell history, as `match.Query.history` says.
-history: bool,
+matching: match.Options,
 color: bool,
 rows: u16,
 /// The next frame redraws everything: it is the first one, the window
@@ -179,7 +178,7 @@ pub fn run(
     grep: ?*Grep,
     query: []const u8,
     height: Terminal.Height,
-    history: bool,
+    matching: match.Options,
     color: bool,
 ) !Outcome {
     const terminal: Terminal = try .open(io, height);
@@ -197,7 +196,7 @@ pub fn run(
         .terminal = terminal,
         .size = size,
         .height = height,
-        .history = history,
+        .matching = matching,
         .color = color,
         .rows = height.resolve(size.rows),
         .out = undefined,
@@ -337,9 +336,7 @@ fn searchLoop(ui: *Interface) !void {
         const limit = s.limit;
         s.mutex.unlock(io);
 
-        var query: match.Query = .parse(text);
-        query.history = ui.history;
-        query.content = ui.grep != null;
+        const query = ui.matching.parse(text) catch unreachable;
         if (query.isEmpty()) {
             session.reset();
             continue;
@@ -511,7 +508,7 @@ fn toggleMark(ui: *Interface, line: LineIndex) !void {
     }
     var mark: Selection = .{ .line = line };
     if (ui.grep != null) {
-        var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
+        var buffer: [Prompt.max_len]u32 = undefined;
         const positions = ui.matcher.sortedPositions(&ui.query, ui.store.line(line), &buffer);
         if (positions.len != 0) mark.column = positions[0] + 1;
     }
@@ -540,8 +537,7 @@ fn queryChanged(ui: *Interface) void {
     ui.top = 0;
     ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
-    ui.query = match.Query.parseChecked(ui.prompt.text()) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
-    ui.query.content = ui.grep != null;
+    ui.query = ui.matching.parse(ui.prompt.text()) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
     ui.query_error = null;
     ui.startSearch();
 }
@@ -637,7 +633,7 @@ fn draw(ui: *Interface) !void {
         try w.print(format, .{ cols - counter.len + 1, counter });
     }
 
-    var positions: [match.max_terms * match.max_term_len]u32 = undefined;
+    var positions: [Prompt.max_len]u32 = undefined;
     // Finding a line by its place in the input walks the chunks, so only the
     // first one is found that way.
     var next_in_input = if (empty) ui.store.nth(ui.top) else null;
@@ -886,7 +882,7 @@ const TestInterface = struct {
             .size = .{ .cols = 80, .rows = 30 },
             .height = .default,
             .rows = 12,
-            .history = false,
+            .matching = .{},
             .color = true,
             .terminal = undefined,
             .out = undefined,

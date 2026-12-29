@@ -76,11 +76,11 @@ const Recent = struct {
     }
 };
 
-pub fn serve(s: *Session, input: *Io.Reader, out: *Io.Writer, history: bool) !void {
+pub fn serve(s: *Session, input: *Io.Reader, out: *Io.Writer, matching: match.Options) !void {
     var recent: Recent = .{};
     while (true) {
         if (input.takeDelimiter('\n')) |line| {
-            try s.respond(line orelse return, out, history, &recent);
+            try s.respond(line orelse return, out, matching, &recent);
         } else |err| switch (err) {
             error.ReadFailed => return err,
             error.StreamTooLong => {
@@ -100,14 +100,13 @@ fn queryTooLong() void {
     std.debug.print("hay: a query can contain at most {d} bytes\n", .{Prompt.max_len});
 }
 
-fn respond(s: *Session, line: []const u8, out: *Io.Writer, history: bool, recent: *Recent) !void {
+fn respond(s: *Session, line: []const u8, out: *Io.Writer, matching: match.Options, recent: *Recent) !void {
     const text = std.mem.trimEnd(u8, line, "\r");
     if (text.len > Prompt.max_len) return queryTooLong();
-    var query = match.Query.parseChecked(text) catch |err| {
+    const query = matching.parse(text) catch |err| {
         std.debug.print("hay: {s}\n", .{match.Query.errorMessage(err)});
         return;
     };
-    query.history = history;
     const store = s.searcher.store;
     if (query.isEmpty()) {
         s.reset();

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const literal = @import("literal.zig");
 
 pub const pad = 64;
 pub const max_term_len = 64;
@@ -194,7 +195,26 @@ pub const Term = struct {
     }
 };
 
+pub const Options = struct {
+    literal: bool = false,
+    ignore_case: bool = false,
+    history: bool = false,
+    content: bool = false,
+
+    pub fn parse(options: Options, text: []const u8) Query.Error!Query {
+        if (options.literal) return .{
+            .literal_text = text,
+            .ignore_case = options.ignore_case,
+            .mask = lineMask(text),
+            .content = options.content,
+        };
+        return Query.parseFuzzy(text, options, true);
+    }
+};
+
 pub const Query = struct {
+    literal_text: ?[]const u8 = null,
+    ignore_case: bool = false,
     terms: [max_terms]Term = undefined,
     len: usize = 0,
     /// The union of the mask bits of every term character.
@@ -214,24 +234,28 @@ pub const Query = struct {
     }
 
     pub fn parseChecked(text: []const u8) Error!Query {
-        var tokens = std.mem.tokenizeScalar(u8, text, ' ');
-        var count: usize = 0;
-        while (tokens.next()) |token| : (count += 1) {
-            if (count == max_terms) return error.TooManyTerms;
-            if (token.len > max_term_len) return error.TermTooLong;
-        }
-        return parse(text);
+        return parseFuzzy(text, .{}, true);
     }
 
     /// Splits `text` on spaces into terms, longest first, so that the term
     /// most likely to reject a line is tried first. Terms beyond `max_terms`
     /// are ignored.
     pub fn parse(text: []const u8) Query {
-        var q: Query = .{};
+        return parseFuzzy(text, .{}, false) catch unreachable;
+    }
+
+    fn parseFuzzy(text: []const u8, options: Options, comptime checked: bool) Error!Query {
+        var q: Query = .{ .content = options.content, .history = options.history };
         var tokens = std.mem.tokenizeScalar(u8, text, ' ');
         while (tokens.next()) |token| {
-            if (q.len == max_terms) break;
-            q.terms[q.len] = .init(token);
+            if (q.len == max_terms) {
+                if (checked) return error.TooManyTerms;
+                break;
+            }
+            if (checked and token.len > max_term_len) return error.TermTooLong;
+            var buf: [max_term_len]u8 = undefined;
+            q.terms[q.len] = .init(if (options.ignore_case) std.ascii.lowerString(&buf, token) else token);
+            q.mask |= lineMask(q.terms[q.len].slice());
             q.len += 1;
         }
         std.mem.sort(Term, q.terms[0..q.len], {}, struct {
@@ -239,7 +263,6 @@ pub const Query = struct {
                 return a.len > b.len;
             }
         }.longer);
-        for (q.slice()) |*t| q.mask |= lineMask(t.slice());
         return q;
     }
 
@@ -248,7 +271,14 @@ pub const Query = struct {
     }
 
     pub fn isEmpty(q: *const Query) bool {
+        if (q.literal_text) |text| return text.len == 0;
         return q.len == 0;
+    }
+
+    pub fn findLiteral(q: *const Query, line: []const u8) ?usize {
+        const text = q.literal_text.?;
+        if (text.len == 0) return 0;
+        return literal.first(line, text, q.ignore_case);
     }
 };
 
@@ -993,6 +1023,7 @@ pub const Matcher = struct {
     /// Scores a line against every term of the query, or returns null when
     /// the line does not match.
     pub fn score(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
+        if (q.literal_text != null) return if (q.findLiteral(hay) != null) 0 else null;
         if (!self.locate(q, hay)) return null;
         return self.scoreLocated(q, hay, false);
     }
@@ -1029,6 +1060,12 @@ pub const Matcher = struct {
     }
 
     pub fn sortedPositions(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) []const u32 {
+        if (q.literal_text) |text| {
+            const first = q.findLiteral(hay) orelse return &.{};
+            const positions_out = out[0..@min(out.len, text.len)];
+            for (positions_out, 0..) |*pos, i| pos.* = @intCast(first + i);
+            return positions_out;
+        }
         const found = out[0..self.positions(q, hay, out)];
         std.mem.sortUnstable(u32, found, {}, std.sort.asc(u32));
         return found;
@@ -1278,6 +1315,30 @@ test "matching is smart case" {
     try testing.expect(testScore("README", "readme.md") == null);
     try testing.expect(testScore("r", "R") != null);
     try testing.expect(testScore("R", "r") == null);
+}
+
+test "ignore case applies to every fuzzy term" {
+    var matcher: Matcher = .{};
+    const options: Options = .{ .ignore_case = true };
+    const query = try options.parse("RdMe ZG");
+    const path = Padded.of("src/readme.zig");
+    try testing.expect(matcher.score(&query, path.line()) != null);
+    try testing.expect(matcher.score(&query, Padded.of("src/readme.txt").line()) == null);
+}
+
+test "literal matches keep spaces and report the first byte range" {
+    var matcher: Matcher = .{};
+    const options: Options = .{ .literal = true, .ignore_case = true };
+    const query = try options.parse("A b");
+    try testing.expectEqual(0, matcher.score(&query, "éa B a b").?);
+    try testing.expect(matcher.score(&query, "a  b") == null);
+    var positions: [16]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, matcher.sortedPositions(&query, "éa B a b", &positions));
+    const spaces = try options.parse("  ");
+    try testing.expect(!spaces.isEmpty());
+    const empty = try options.parse("");
+    try testing.expect(empty.isEmpty());
+    try testing.expectEqual(0, matcher.sortedPositions(&empty, "", &positions).len);
 }
 
 test "the file name starts after the last slash" {
