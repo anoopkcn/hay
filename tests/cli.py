@@ -91,10 +91,65 @@ class Cli(unittest.TestCase):
         self.child.terminate()
         self.assertEqual(self.child.wait(timeout=5), -signal.SIGTERM)
 
+    def test_literal_search(self):
+        cases = [
+            (["main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
+            (["a.b c"], b"a-b c\nc a.b\na.b  c\na.b c\r\n", b"a.b c\r\n"),
+            (["  "], b"\n \na  b\n", b"a  b\n"),
+            (["x"], b"\n\xff\0x\nX\n", b"\xff\0x\n"),
+            (["é"], "É\nàΩ\ncafé".encode(), "café\n".encode()),
+            (["--", "version"], b"hay version\n", b"hay version\n"),
+            (["--", "-f"], b"-f\n-fx\n", b"-f\n-fx\n"),
+            (["x=y"], b"before x=y after\n", b"before x=y after\n"),
+            (["abc"], b"ABC\na b c\na\nbc", b""),
+            (["abc"], b"", b""),
+        ]
+        for args, data, expected in cases:
+            with self.subTest(args=args, data=data):
+                result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_filter_and_query_remain_fuzzy(self):
+        data = b"m-a-i-n\nmain\n"
+        result = subprocess.run([hay, "-f", "main"], input=data, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"main\nm-a-i-n\n")
+        self.start("-q", "main")
+        self.feed(b"m-a-i-n\nother\n")
+        self.wait_for(b"1/2")
+        self.accept(b"", b"m-a-i-n\n")
+
+    def test_literal_streams_complete_lines(self):
+        self.start("hello")
+        self.feed(b"skip\nhello one\ntwo hel")
+        self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
+        self.assertEqual(os.read(self.child.stdout.fileno(), 1024), b"hello one\n")
+        self.feed(b"lo\nunmatched")
+        self.child.stdin.close()
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertEqual(self.child.stdout.read(), b"two hello\n")
+
+    def test_long_literal_and_lines(self):
+        text = b"a b c d e f g h i " + b"x" * 2048
+        line = b"z" * 65530 + text + b"z" * 131072
+        data = line + b"\n" + b"y" * 131072 + b"\n" + line
+        result = subprocess.run([hay, text], input=data, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, (line + b"\n") * 2)
+
+    def test_literal_arguments(self):
+        for args in (["a", "b"], ["--"], ["--unknown"], ["a", "-f", "b"], ["-q", "a", "b"], ["a\nb"]):
+            with self.subTest(args=args):
+                result = subprocess.run([hay, *args], input=b"a\nb\n", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertTrue(result.stderr)
+
     def test_empty_filter(self):
-        for query in ("", "   "):
+        for args in ([""], ["-f", ""], ["-f", "   "]):
             for data in (b"", b"\n", b"a\n\n", b"a\0\xff\r", b"x" * 65536, b"y" * 1048577):
-                result = subprocess.run([hay, "-f", query], input=data, capture_output=True, timeout=10)
+                result = subprocess.run([hay, *args], input=data, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if data else 1)
                 self.assertEqual(result.stdout, data + (b"\n" if data and not data.endswith(b"\n") else b""))
 

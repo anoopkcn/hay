@@ -7,6 +7,7 @@ const Io = std.Io;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
+const literal = @import("literal.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Interface = @import("Interface.zig");
@@ -24,10 +25,15 @@ pub const panic = std.debug.FullPanic(struct {
 
 const usage =
     \\Usage: hay [options] < lines
+    \\       hay [--] <text> < lines
     \\       hay version
     \\
-    \\  -q, --query <text>   Start with this query.
-    \\  -f, --filter <text>  Print the lines that match, best first, without
+    \\hay <text> prints lines containing the literal text in input order.
+    \\Matching is case-sensitive. Use -- before version or text that starts
+    \\with a dash.
+    \\
+    \\  -q, --query <text>   Start the fuzzy finder with this query.
+    \\  -f, --filter <text>  Print fuzzy matches, best first, without
     \\                       opening the interface.
     \\      --height <rows>  Draw on this many rows below the cursor, or on a
     \\                       share of the window such as 40%, the default.
@@ -37,13 +43,13 @@ const usage =
     \\                       length, and paths earn no file name bonus.
     \\  -h, --help           Print this help.
     \\
-    \\Queries accept up to eight terms of 64 bytes each. The interactive
+    \\Fuzzy queries accept up to eight terms of 64 bytes each. The interactive
     \\prompt holds up to 1024 bytes including spaces.
     \\
     \\Enter prints the line under the cursor. Tab marks a line, and Enter then
     \\prints the marked lines instead.
     \\
-    \\Exit status: 0 when a line was selected, 1 when none matched or none was
+    \\Exit status: 0 when a line was printed, 1 when none matched or none was
     \\selected, 2 on an error, 130 when cancelled.
     \\
 ;
@@ -53,13 +59,13 @@ const exit_error = 2;
 const exit_canceled = 130;
 
 const Options = struct {
-    command: Command = .find,
+    command: Command = .fuzzy,
     query: []const u8 = "",
     filter: ?[]const u8 = null,
     height: Terminal.Height = .default,
     history: bool = false,
 
-    const Command = enum { find, version, help };
+    const Command = enum { fuzzy, literal, version, help };
 
     const Flag = enum { query, filter, height, history, help };
 
@@ -77,9 +83,19 @@ const Options = struct {
     /// Parses the command line, where a value follows its option or is
     /// joined to it with "=". Exits on an error.
     fn parse(args: []const []const u8) Options {
-        if (args.len > 1 and std.mem.eql(u8, args[1], "version")) {
+        if (args.len <= 1) return .{};
+        const first = args[1];
+        if (std.mem.eql(u8, first, "version")) {
             if (args.len > 2) fail("version takes no arguments", .{});
             return .{ .command = .version };
+        }
+        const escaped = std.mem.eql(u8, first, "--");
+        if (escaped or !std.mem.startsWith(u8, first, "-")) {
+            const values = if (escaped) args[2..] else args[1..];
+            if (values.len != 1) fail("literal search takes one argument. Quote text containing spaces.", .{});
+            const text = values[0];
+            if (std.mem.findScalar(u8, text, '\n') != null) fail("search text cannot contain a newline", .{});
+            return .{ .command = .literal, .query = text };
         }
         var options: Options = .{};
         var i: usize = 1;
@@ -144,28 +160,22 @@ fn run(init: std.process.Init) !void {
     // earlier command put in the same file.
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
-    if (options.command != .find) {
-        const printed = switch (options.command) {
-            .version => out.print("hay {s}\n", .{version}),
-            .help => out.writeAll(usage),
-            .find => unreachable,
-        };
-        printed catch writeFailed(&stdout);
-        out.flush() catch writeFailed(&stdout);
-        return;
-    }
-
-    var query = match.Query.parseChecked(options.filter orelse options.query) catch |err|
-        fail("{s}", .{match.Query.errorMessage(err)});
+    var query = switch (options.command) {
+        .help, .version => {
+            const printed = if (options.command == .version)
+                out.print("hay {s}\n", .{version})
+            else
+                out.writeAll(usage);
+            printed catch writeFailed(&stdout);
+            out.flush() catch writeFailed(&stdout);
+            return;
+        },
+        .literal => return streamFilter(gpa, io, options.query, &stdout),
+        .fuzzy => match.Query.parseChecked(options.filter orelse options.query) catch |err|
+            fail("{s}", .{match.Query.errorMessage(err)}),
+    };
     query.history = options.history;
-    if (options.filter != null and query.isEmpty()) {
-        const printed = copyInput(io, out) catch |err| switch (err) {
-            error.WriteFailed => writeFailed(&stdout),
-            else => |e| return e,
-        };
-        out.flush() catch writeFailed(&stdout);
-        std.process.exit(if (printed) 0 else exit_no_match);
-    }
+    if (options.filter != null and query.isEmpty()) return streamFilter(gpa, io, "", &stdout);
     var store: Store = try .init(gpa);
     if (options.filter == null) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
@@ -214,6 +224,17 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
     } else {
         std.c._exit(exit_error);
     }
+}
+
+fn streamFilter(gpa: Allocator, io: Io, text: []const u8, stdout: *Io.File.Writer) !void {
+    const out = &stdout.interface;
+    const result = if (text.len == 0) copyInput(io, out) else literal.filter(gpa, io, text, out);
+    const printed = result catch |err| switch (err) {
+        error.WriteFailed => writeFailed(stdout),
+        else => |e| return e,
+    };
+    out.flush() catch writeFailed(stdout);
+    std.process.exit(if (printed) 0 else exit_no_match);
 }
 
 fn copyInput(io: Io, out: *Io.Writer) !bool {
@@ -273,7 +294,7 @@ test "options take a value after a space or an equals sign" {
     try std.testing.expectEqualStrings("a b", options.query);
     try std.testing.expectEqualStrings("x=y", options.filter.?);
     try std.testing.expectEqual(null, Options.parse(&.{"hay"}).filter);
-    try std.testing.expectEqual(.find, Options.parse(&.{"hay"}).command);
+    try std.testing.expectEqual(.fuzzy, Options.parse(&.{"hay"}).command);
     try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "version" }).command);
     try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-q", "x", "--help" }).command);
     try std.testing.expectEqual(Terminal.Height.default, Options.parse(&.{"hay"}).height);
@@ -285,6 +306,7 @@ test "options take a value after a space or an equals sign" {
 
 test {
     _ = match;
+    _ = literal;
     _ = Store;
     _ = Searcher;
     _ = Interface;

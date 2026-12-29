@@ -1,6 +1,6 @@
 # hay
 
-`hay` is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout.
+`hay` is a minimal fuzzy finder for the terminal, written in Zig. It reads lines from stdin, lets you narrow them down by typing, and prints the lines you select to stdout. Give it a search string to print lines that contain that exact text.
 
 Example:
 
@@ -54,7 +54,23 @@ git switch "$(git branch --format='%(refname:short)' | hay)"
 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
-### Queries
+### Literal search
+
+Give hay one argument to print matching lines in input order. For example, `hay main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`. Matching is case-sensitive and treats spaces and punctuation literally.
+
+```sh
+git ls-files | hay main
+hay "hello world" < messages.txt
+hay -- -f < commands.txt
+```
+
+Quote a phrase so the shell passes it as one argument. Use `--` before text that starts with a dash. To search for `version`, run `hay -- version`. The search text must fit on one line. `hay ""` matches every line.
+
+Hay prints each matching line once as input arrives. It adds a newline if the last matching line lacks one. If a later read fails, some output may already have been written.
+
+### Fuzzy queries
+
+Run `hay` or `hay -q main` to search interactively. Use `hay -f main` to print fuzzy matches in ranked order.
 
 - A query is split on spaces into terms. A line matches when every term matches, in any order.
 - A term matches a line when its characters appear in the line in order, with any gaps between them. For example, `srcmain` matches `src/main.zig`.
@@ -92,8 +108,8 @@ Marks survive changes to the query, and marked lines are printed in input order.
 
 | Option | Meaning |
 |---|---|
-| `-q`, `--query <text>` | Start with this query. |
-| `-f`, `--filter <text>` | Print the lines that match, best first, without opening the interface. |
+| `-q`, `--query <text>` | Start the fuzzy finder with this query. |
+| `-f`, `--filter <text>` | Print fuzzy matches, best first, without opening the interface. |
 | `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
 | `--history` | Rank the lines as shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. |
 | `-h`, `--help` | Print the help. |
@@ -106,13 +122,13 @@ With `--filter`, hay needs no terminal, which makes it usable in scripts:
 fd | hay --filter 'zig std mem' | head
 ```
 
-An empty or spaces-only filter copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
+An empty or spaces-only `--filter` copies input to stdout as it arrives. Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
 
 ### Exit status
 
 | Status | Meaning |
 |---|---|
-| 0 | A line was selected, or `--filter` printed a match. |
+| 0 | A line was selected or a search printed a match. |
 | 1 | No line matched, or none was selected. |
 | 2 | An error occurred. |
 | 130 | The user cancelled with Esc or Ctrl-C. |
@@ -175,9 +191,9 @@ The width of a character on screen comes from a short list of hand-written range
 
 ## Performance
 
-hay is built to stay interactive on about a million lines. It searches on all cores, compares 32 or 64 bytes of a line at a time with vector instructions, and scores only the lines that can still reach the best results.
+hay is built to stay interactive on about a million lines. The fuzzy finder searches on all cores, compares 32 or 64 bytes of a line at a time with vector instructions, and scores only the lines that can still reach the best results.
 
-The table gives the time of one whole run in filter mode, in which both tools read the input and rank every match.
+The table gives the time of one whole run in fuzzy filter mode, in which both tools read the input and rank every match.
 
 | Query | Matching lines | hay 0.2.1 | fzf 0.75.0 |
 |---|---|---|---|
@@ -190,9 +206,17 @@ The table gives the time of one whole run in filter mode, in which both tools re
 
 These times were measured on 2026-11-23 on an Apple M6 with 12 cores, on a file of 969,964 file paths (115 MB), with the output sent to `/dev/null`. Each is the fastest of 7 runs. Both tools matched the same number of lines for every query.
 
-Both tools read the input from a file here. hay maps a file instead of copying it, which saves about 9 ms of each run, and input from a pipe does not get that.
+Both tools read the input from a file here. For a ranked fuzzy search, hay maps the file into memory. This saved about 9 ms per run. Input from a pipe does not get that benefit.
 
 The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes at most 9 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
+
+To compare literal search with ripgrep, build hay for speed and give both tools the same text file on stdin. The `-F` flag tells ripgrep to treat the search text literally.
+
+```sh
+zig build --release
+time zig-out/bin/hay main < paths.txt > /dev/null
+time rg --no-config -F main < paths.txt > /dev/null
+```
 
 ## Development
 
