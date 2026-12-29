@@ -1,9 +1,10 @@
 const std = @import("std");
+const Highlight = @import("Highlight.zig");
 const Io = std.Io;
 const width = std.simd.suggestVectorLength(u8) orelse 16;
 const Block = @Vector(width, u8);
 
-pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer) !bool {
+pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
     std.debug.assert(text.len > 0);
     const read_size = 64 * 1024;
     var input: std.ArrayList(u8) = .empty;
@@ -21,7 +22,7 @@ pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer)
         const complete = afterLastNewline(buffer[0..n]);
         if (complete == 0) continue;
         const end = carried + complete;
-        if (try printMatches(input.items[0..end], text, out)) {
+        if (try printMatches(input.items[0..end], text, out, color)) {
             printed = true;
             try out.flush();
         }
@@ -29,15 +30,27 @@ pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer)
     }
     if (input.items.len == 0) return printed;
     input.appendAssumeCapacity('\n');
-    return try printMatches(input.items, text, out) or printed;
+    return try printMatches(input.items, text, out, color) or printed;
 }
 
-fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer) !bool {
+fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, comptime color: bool) !bool {
     var rest = lines;
     while (find(rest, text)) |at| {
         const start = afterLastNewline(rest[0..at]);
         const end = std.mem.findScalarPos(u8, rest, at + text.len, '\n').? + 1;
-        try out.writeAll(rest[start..end]);
+        const line = rest[start..end];
+        if (color) {
+            var highlight: Highlight = .{ .out = out, .line = line };
+            var pos = at - start;
+            while (true) {
+                try highlight.add(pos, text.len);
+                pos += 1;
+                pos += find(line[pos..], text) orelse break;
+            }
+            try highlight.finish();
+        } else {
+            try out.writeAll(line);
+        }
         rest = rest[end..];
     }
     return rest.len != lines.len;
@@ -54,7 +67,7 @@ fn afterLastNewline(bytes: []const u8) usize {
     return if (std.mem.findScalarLast(u8, bytes[0..end], '\n')) |i| i + 1 else 0;
 }
 
-fn find(bytes: []const u8, text: []const u8) ?usize {
+inline fn find(bytes: []const u8, text: []const u8) ?usize {
     if (text.len == 1) return std.mem.findScalar(u8, bytes, text[0]);
     if (text.len > bytes.len) return null;
     const last = text.len - 1;
@@ -100,7 +113,7 @@ test "searching blocks agrees with searching each line separately" {
             try reference.writeByte('\n');
         }
         var output: Io.Writer = .fixed(&actual);
-        const printed = try printMatches(&input, text, &output);
+        const printed = try printMatches(&input, text, &output, false);
         try std.testing.expectEqual(reference.end != 0, printed);
         try std.testing.expectEqualSlices(u8, reference.buffered(), output.buffered());
     }

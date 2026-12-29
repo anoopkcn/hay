@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const input = @import("input.zig");
 const match = @import("match.zig");
+const Highlight = @import("Highlight.zig");
 const Prompt = @import("Prompt.zig");
 const Searcher = @import("Searcher.zig");
 const Store = @import("Store.zig");
@@ -31,6 +32,7 @@ size: Terminal.Size,
 height: Terminal.Height,
 /// Rank the lines as shell history, as `match.Query.history` says.
 history: bool,
+color: bool,
 rows: u16,
 /// The next frame redraws everything: it is the first one, the window
 /// changed size, or the user asked for it.
@@ -146,8 +148,6 @@ const style = struct {
     const dim = "\x1b[2m";
     const prompt = "\x1b[36m";
     const marked = "\x1b[33m";
-    const matched = "\x1b[32m";
-    const unmatched = "\x1b[39m";
     const clear_to_end = "\x1b[K";
     const clear_below = "\x1b[J";
     const begin_frame = "\x1b[?2026h\x1b[?25l";
@@ -164,6 +164,7 @@ pub fn run(
     query: []const u8,
     height: Terminal.Height,
     history: bool,
+    color: bool,
 ) !Outcome {
     const terminal: Terminal = try .open(io, height);
     defer Terminal.restore();
@@ -180,6 +181,7 @@ pub fn run(
         .size = size,
         .height = height,
         .history = history,
+        .color = color,
         .rows = height.resolve(size.rows),
         .out = undefined,
         .events = undefined,
@@ -580,7 +582,8 @@ fn draw(ui: *Interface) !void {
     // Each row is cleared before it is written. After a row that reaches the
     // right edge the cursor is still on the last column, and clearing from
     // there would erase the character just written.
-    try w.writeAll(style.clear_to_end ++ style.prompt ++ prompt_lead ++ style.reset);
+    try w.writeAll(style.clear_to_end);
+    try w.writeAll(if (ui.color) style.prompt ++ prompt_lead ++ style.reset else prompt_lead);
     _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
 
     // The counter: marked lines in parentheses if there are any, then
@@ -616,17 +619,15 @@ fn draw(ui: *Interface) !void {
         } else if (found_line) |index| {
             if (empty) next_in_input = ui.store.after(index);
             const line = ui.store.line(index);
-            const found = if (empty) 0 else ui.matcher.positions(&ui.query, line, &positions);
-            std.mem.sortUnstable(u32, positions[0..found], {}, std.sort.asc(u32));
             shown = .{
                 .line = line,
-                .positions = positions[0..found],
+                .positions = if (empty or !ui.color) &.{} else ui.matcher.sortedPositions(&ui.query, line, &positions),
                 .selected = item == ui.selected,
                 .marked = ui.markIndex(index) != null,
             };
         }
         var hashing: Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &.{});
-        shown.write(&hashing.writer, cols) catch unreachable;
+        shown.write(&hashing.writer, cols, ui.color) catch unreachable;
         const hash = hashing.hasher.final();
         if (ui.drawn.items[row] == hash) continue;
         ui.drawn.items[row] = hash;
@@ -639,7 +640,7 @@ fn draw(ui: *Interface) !void {
         }
         try w.writeAll(style.clear_to_end);
         down = row + 1;
-        try shown.write(w, cols);
+        try shown.write(w, cols, ui.color);
     }
 
     if (down > 0) try w.print("\x1b[{d}A", .{down});
@@ -655,13 +656,15 @@ const Row = struct {
     selected: bool = false,
     marked: bool = false,
 
-    fn write(row: *const Row, w: *Io.Writer, cols: usize) Io.Writer.Error!void {
+    fn write(row: *const Row, w: *Io.Writer, cols: usize, color: bool) Io.Writer.Error!void {
         const line = row.line orelse return;
         // Two columns before the line: a pointer on the current line, and a
         // mark on the marked ones.
-        try w.writeAll(if (row.selected) style.bold ++ style.prompt ++ ">" else " ");
-        try w.writeAll(if (row.marked) style.marked ++ "+" else " ");
-        try w.writeAll(style.unmatched);
+        if (row.selected) try w.writeAll(if (color) style.bold ++ style.prompt else style.bold);
+        try w.writeByte(if (row.selected) '>' else ' ');
+        if (row.marked and color) try w.writeAll(style.marked);
+        try w.writeByte(if (row.marked) '+' else ' ');
+        if (color) try w.writeAll(Highlight.unmatched);
         _ = try writeClipped(w, line, row.positions, 0, cols -| 2);
         try w.writeAll(style.reset);
     }
@@ -737,7 +740,7 @@ fn writeClipped(
         // whatever precedes this slice.
         if (col >= skip and (glyph.cols > 0 or col > skip)) {
             if (is_match != matched) {
-                try w.writeAll(if (is_match) style.matched else style.unmatched);
+                try w.writeAll(if (is_match) Highlight.matched else Highlight.unmatched);
                 matched = is_match;
             }
             switch (glyph.kind) {
@@ -752,7 +755,7 @@ fn writeClipped(
         col += glyph.cols;
         i = end;
     }
-    if (matched) try w.writeAll(style.unmatched);
+    if (matched) try w.writeAll(Highlight.unmatched);
     return col -| skip;
 }
 
@@ -789,8 +792,8 @@ test "control characters are shown, not sent" {
 }
 
 test "matched characters are marked" {
-    const on = style.matched;
-    const off = style.unmatched;
+    const on = Highlight.matched;
+    const off = Highlight.unmatched;
     const marked = "s" ++ on ++ "rc" ++ off ++ "/" ++ on ++ "m" ++ off;
     try expectClipped(marked, "src/m", &.{ 1, 2, 4 }, 0, 80);
     // Every byte of a matched character is marked together.
@@ -839,6 +842,7 @@ const TestInterface = struct {
             .height = .default,
             .rows = 12,
             .history = false,
+            .color = true,
             .terminal = undefined,
             .out = undefined,
             .events = undefined,

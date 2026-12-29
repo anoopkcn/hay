@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import termios
 import time
+import tty
 import unittest
 
 
@@ -23,14 +24,21 @@ def attach_terminal():
     fcntl.ioctl(2, termios.TIOCSCTTY, 0)
 
 
+def color_env(**overrides):
+    env = dict(os.environ, TERM="xterm-256color")
+    env.pop("NO_COLOR", None)
+    env.update(overrides)
+    return env
+
+
 class Cli(unittest.TestCase):
-    def start(self, *args, rows=12):
+    def start(self, *args, rows=12, env=None):
         self.master, slave = pty.openpty()
         self.resize(rows)
         try:
             self.child = subprocess.Popen(
                 [hay, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=slave, preexec_fn=attach_terminal,
+                stderr=slave, preexec_fn=attach_terminal, env=env,
             )
         finally:
             os.close(slave)
@@ -60,6 +68,7 @@ class Cli(unittest.TestCase):
             chunk = os.read(self.master, 65536)
             self.assertTrue(chunk, screen[-400:])
             screen.extend(chunk)
+        return screen
 
     def accept(self, keys, expected):
         os.write(self.master, keys + b"\r")
@@ -113,6 +122,50 @@ class Cli(unittest.TestCase):
             self.assertTrue(result.stdout)
             self.assertEqual(result.stderr, b"")
 
+    def terminal_output(self, args, data, **env):
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            subprocess.run([hay, *args], input=data, stdout=slave, env=color_env(**env), timeout=5, check=True)
+            self.assertTrue(select.select([master], [], [], 5)[0])
+            return os.read(master, 4096)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_terminal_matches(self):
+        cases = [
+            (["main"], b"skip\ndomain main\n", b"do\x1b[32mmain\x1b[39m \x1b[32mmain\x1b[39m\n"),
+            (["aba"], b"ababa", b"\x1b[32mababa\x1b[39m\n"),
+            (["-f", "ab"], b"a-b\nab\n", b"\x1b[32mab\x1b[39m\n\x1b[32ma\x1b[39m-\x1b[32mb\x1b[39m\n"),
+            (["-f", "cd ab bc"], b"xabcdy\n", b"x\x1b[32mabcd\x1b[39my\n"),
+            (["-f", "éx"], "aé x\n".encode(), "a\x1b[32mé\x1b[39m \x1b[32mx\x1b[39m\n".encode()),
+            ([""], b"plain\n", b"plain\n"),
+            (["-f", " "], b"plain\n", b"plain\n"),
+        ]
+        for args, data, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.terminal_output(args, data), expected)
+
+    def test_plain_output(self):
+        data = b"before main after\n"
+        for args in (["main"], ["-f", "main"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.terminal_output(args, data, NO_COLOR="1"), data)
+                self.assertEqual(self.terminal_output(args, data, TERM="dumb"), data)
+                self.assertEqual(subprocess.check_output([hay, *args], input=data, env=color_env(), timeout=5), data)
+                with tempfile.TemporaryFile() as output:
+                    subprocess.run([hay, *args], input=data, stdout=output, env=color_env(), timeout=5, check=True)
+                    output.seek(0)
+                    self.assertEqual(output.read(), data)
+
+    def test_picker_without_color(self):
+        self.start("-q", "ab", env=color_env(NO_COLOR="1"))
+        self.feed(b"a-b\n")
+        screen = self.wait_for(b"a-b")
+        self.assertNotRegex(screen, rb"\x1b\[3[0-9]m")
+        self.accept(b"", b"a-b\n")
+
     def test_literal_search(self):
         cases = [
             (["main"], b"src/main.zig\nMAIN\nm-a-i-n\nmain main\nmain\nmain", b"src/main.zig\nmain main\nmain\nmain\n"),
@@ -138,9 +191,10 @@ class Cli(unittest.TestCase):
         result = subprocess.run([hay, "-f", "main"], input=data, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"main\nm-a-i-n\n")
-        self.start("-q", "main")
+        self.start("-q", "main", env=color_env())
         self.feed(b"m-a-i-n\nother\n")
-        self.wait_for(b"1/2")
+        screen = self.wait_for(b"\x1b[32mm\x1b[39m-")
+        self.assertIn(b"1/2", screen)
         self.accept(b"", b"m-a-i-n\n")
 
     def test_literal_streams_complete_lines(self):

@@ -8,6 +8,7 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const match = @import("match.zig");
 const literal = @import("literal.zig");
+const Highlight = @import("Highlight.zig");
 const Store = @import("Store.zig");
 const Searcher = @import("Searcher.zig");
 const Interface = @import("Interface.zig");
@@ -31,6 +32,8 @@ const usage =
     \\Pipe lines to hay or redirect a file to stdin.
     \\hay <text> prints lines containing the literal text in input order.
     \\Matching is case-sensitive. Use -- before text that starts with a dash.
+    \\Terminal matches appear in green. Set NO_COLOR or TERM=dumb to
+    \\disable color.
     \\
     \\  -q, --query <text>   Start the fuzzy finder with this query.
     \\  -f, --filter <text>  Print fuzzy matches, best first, without
@@ -172,15 +175,18 @@ fn run(init: std.process.Init) !void {
     }
 
     if (try Io.File.stdin().isTty(io)) fail("no input. See 'hay --help'.", .{});
-    if (options.command == .literal) return streamFilter(gpa, io, options.query, &stdout);
+    const allow_color = !init.environ_map.contains("NO_COLOR") and
+        !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
+    const color_stdout = allow_color and try Io.File.stdout().isTty(io);
+    if (options.command == .literal) return streamFilter(gpa, io, options.query, &stdout, color_stdout);
     var query = match.Query.parseChecked(options.filter orelse options.query) catch |err|
         fail("{s}", .{match.Query.errorMessage(err)});
     query.history = options.history;
-    if (options.filter != null and query.isEmpty()) return streamFilter(gpa, io, "", &stdout);
+    if (options.filter != null and query.isEmpty()) return streamFilter(gpa, io, "", &stdout, false);
     var store: Store = try .init(gpa);
     if (options.filter == null) {
         if (options.query.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
-        const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history);
+        const finder = Interface.run(gpa, io, &store, options.query, options.height, options.history, allow_color);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --filter without one.", .{}),
             else => |e| return e,
@@ -208,7 +214,7 @@ fn run(init: std.process.Init) !void {
     posix.sigaction(.BUS, &action, null);
     try store.readAll(io, .stdin());
 
-    const printed = filter(gpa, io, &store, &query, out) catch |err| switch (err) {
+    const printed = filter(gpa, io, &store, &query, out, color_stdout) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
@@ -226,9 +232,11 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
     }
 }
 
-fn streamFilter(gpa: Allocator, io: Io, text: []const u8, stdout: *Io.File.Writer) !void {
+fn streamFilter(gpa: Allocator, io: Io, text: []const u8, stdout: *Io.File.Writer, color: bool) !void {
     const out = &stdout.interface;
-    const result = if (text.len == 0) copyInput(io, out) else literal.filter(gpa, io, text, out);
+    const result = if (text.len == 0) copyInput(io, out) else switch (color) {
+        inline else => |enabled| literal.filter(gpa, io, text, out, enabled),
+    };
     const printed = result catch |err| switch (err) {
         error.WriteFailed => writeFailed(stdout),
         else => |e| return e,
@@ -261,6 +269,7 @@ fn filter(
     store: *const Store,
     query: *const match.Query,
     out: *Io.Writer,
+    color: bool,
 ) !u64 {
     if (store.lineCount() == 0) return 0;
     const workers = @min(store.chunkSlice().len, std.Thread.getCpuCount() catch 1);
@@ -273,6 +282,18 @@ fn filter(
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
     const hits = (try searcher.search(query, null, &set, everything, false, &canceled)).?;
+    if (color) {
+        var positions: [match.max_terms * match.max_term_len]u32 = undefined;
+        const matcher = &searcher.workers[0].matcher;
+        for (hits) |hit| {
+            const line = store.line(hit.line());
+            var highlight: Highlight = .{ .out = out, .line = line };
+            for (matcher.sortedPositions(query, line, &positions)) |pos| try highlight.add(pos, 1);
+            try highlight.finish();
+            try out.writeByte('\n');
+        }
+        return hits.len;
+    }
     // Ranked hits name lines all over the input, and each was a cache miss
     // that the copy had to wait for. Asking for a line this many hits ahead
     // lets the misses overlap, which nearly halved the time of the loop.

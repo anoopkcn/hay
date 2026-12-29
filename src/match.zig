@@ -918,6 +918,12 @@ pub const Matcher = struct {
         }
         return n;
     }
+
+    pub fn sortedPositions(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) []const u32 {
+        const found = out[0..self.positions(q, hay, out)];
+        std.mem.sortUnstable(u32, found, {}, std.sort.asc(u32));
+        return found;
+    }
 };
 
 /// The file name bonus for a base score. `exact` is whether the query equals

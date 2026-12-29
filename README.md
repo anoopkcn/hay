@@ -54,6 +54,8 @@ git switch "$(git branch --format='%(refname:short)' | hay)"
 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
+On a terminal, hay highlights matches in green. Literal search highlights every occurrence. The fuzzy finder and `--filter` highlight the characters that contributed to each match. Hay adds no color to selected lines or redirected output, including pipes. Set `NO_COLOR` or `TERM=dumb` to disable color.
+
 ### Literal search
 
 Give hay one argument to print matching lines in input order. For example, `hay main` matches `src/main.zig` and `domain`. It skips `MAIN` and `m-a-i-n`. Matching is case-sensitive and treats spaces and punctuation literally.
@@ -185,7 +187,7 @@ These features are left out on purpose, to keep hay small:
 - a preview window
 - a history file or any other stored state
 - configurable key bindings and colors
-- ANSI color codes in the input, which hay shows escaped instead of interpreting
+- ANSI color codes in the input, which the interactive finder shows escaped
 - shell integration scripts, although a short function binds hay to Ctrl-R, as shown above
 
 The width of a character on screen comes from a short list of hand-written ranges, not from the full Unicode tables. East Asian scripts and the common emoji blocks are measured as two columns, and a wide symbol outside those blocks can be measured as one.
