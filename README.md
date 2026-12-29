@@ -213,6 +213,10 @@ Both tools read the input from a file here. For a ranked fuzzy search, hay maps 
 
 The interface keeps only the best results, so a search there is faster than a run in filter mode. On the same file and machine it takes at most 9 ms for these queries. The time fzf takes per keystroke in its interface was not measured.
 
+When you extend a fuzzy query, the interface searches the previous matches and any new lines. Where many lines need scoring, hay saves partial scores for the next keystroke. It can reuse them when you append one ASCII character to a single ASCII term without changing case sensitivity.
+
+The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot reuse a score or allocate space. Caching preserves the result order. Literal searches and `--filter` leave the cache off.
+
 To compare literal search with ripgrep, build hay for speed and give both tools the same text file on stdin. The `-F` flag tells ripgrep to treat the search text literally.
 
 ```sh

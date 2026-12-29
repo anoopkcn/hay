@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Chunk = Store.Chunk;
+const ScoreCache = @import("ScoreCache.zig");
 
 gpa: Allocator,
 io: Io,
@@ -35,6 +36,7 @@ chunk_starts: std.ArrayList(usize) = .empty,
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
 use_masks: bool = true,
+cache: ?ScoreCache = null,
 
 /// The match bits of one chunk's lines.
 const Words = [Chunk.max_lines / 64]u64;
@@ -142,6 +144,8 @@ const Job = struct {
     /// `best`, where they lie in input order.
     ordered: bool,
     use_masks: bool,
+    cache: ?*ScoreCache,
+    reuse: bool,
     io: Io,
     canceled: *const std.atomic.Value(bool),
     next: std.atomic.Value(usize) = .init(0),
@@ -165,6 +169,7 @@ pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocat
 }
 
 pub fn deinit(s: *Searcher) void {
+    if (s.cache) |*cache| cache.deinit();
     s.gpa.free(s.workers);
     s.gpa.free(s.counts);
     s.chunk_starts.deinit(s.gpa);
@@ -203,6 +208,8 @@ pub fn search(
     assert(base != out);
     assert(limit > 0);
     assert(!same_query or base != null);
+    const reuse = base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
+    if (s.cache) |*cache| cache.term = null;
     const chunks = s.store.chunkSlice();
     try out.reserve(s.gpa, chunks.len);
     out.chunk_count = @intCast(chunks.len);
@@ -231,6 +238,8 @@ pub fn search(
     if (ordered and s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     s.best.clearRetainingCapacity();
     try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
+    const eligible = !ordered and !same_query and total_lines >= Chunk.max_lines and
+        query.len == 1 and query.terms[0].len >= 2 and query.terms[0].continuations == 0;
     var job: Job = .{
         .store = s.store,
         .chunks = chunks,
@@ -242,6 +251,8 @@ pub fn search(
         .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
         .use_masks = s.use_masks,
+        .cache = if (eligible and s.cache != null) &s.cache.? else null,
+        .reuse = reuse,
         .io = s.io,
         .canceled = canceled,
         .best = &s.best,
@@ -268,6 +279,7 @@ pub fn search(
     try group.await(s.io);
     if (canceled.load(.monotonic)) return null;
 
+    if (job.cache) |cache| cache.term = query.terms[0];
     for (workers) |*w| out.count += w.count;
     if (ordered and out.count != 0) {
         try s.sortOrdered(out, query.history);
@@ -310,6 +322,10 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
         }
     }
 
+    const sample = if (job.cache) |cache| cache.sampleChunk(job.io, c, count, job.reuse) else null;
+    var block: ?*ScoreCache.Block = null;
+    var reused: usize = 0;
+    if (sample != null) _ = w.matcher.takeScoringPassCount();
     var matched: u64 = 0;
     for (&job.out.bits[c], 0..) |*out_word, word| {
         const first = word * 64;
@@ -331,6 +347,11 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             candidates &= @bitCast((masks & wanted) == wanted);
         }
 
+        if (word == ScoreCache.sample_words and sample != null) {
+            block = sample.?.activate(job.io, w.matcher.takeScoringPassCount());
+        }
+        const previous = if (block) |b| b.reusableBits(word) else 0;
+        var cached: u64 = 0;
         const floor = job.floor.load(.monotonic);
         while (candidates != 0) : (candidates &= candidates - 1) {
             const bit: u6 = @intCast(@ctz(candidates));
@@ -365,12 +386,21 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
                     if (ruled_out) continue;
                 }
             }
-            const score = w.matcher.scoreLocated(job.query, line, bounded);
+            const score = if (block) |b| score: {
+                const row = b.row(pos);
+                const flag = @as(u64, 1) << bit;
+                const reuse = previous & flag != 0;
+                reused += @intFromBool(reuse);
+                const value = w.matcher.scoreCached(job.query, line, bounded, row, reuse);
+                if (row.usable()) cached |= flag;
+                break :score value;
+            } else w.matcher.scoreLocated(job.query, line, bounded);
             const hit: Hit = .init(score, len, index);
             if (floor != 0 and Hit.better(job.store, @bitCast(floor), hit)) continue;
             batch[w.batch_len] = hit;
             w.batch_len += 1;
         }
+        if (block) |b| b.valid[word] = cached;
         out_word.* = found;
         matched += @popCount(found);
         // Hits that can raise the floor go in at once, since a higher floor
@@ -380,6 +410,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize) void {
             flush(job, w);
         }
     }
+    if (block) |b| b.finish(w.matcher.takeScoringPassCount(), reused);
     job.out.covered[c] = count;
     w.count += matched;
     if (job.ordered) {
@@ -607,6 +638,50 @@ test "a canceled search returns null" {
     const query: match.Query = .parse("o");
     const found = try bed.searcher.search(&query, null, &set, 10, false, &bed.canceled);
     try testing.expectEqual(null, found);
+}
+
+test "cached scoring agrees with fresh searches as input and queries change" {
+    var bed: TestBed = undefined;
+    try bed.init(3);
+    defer bed.deinit();
+    bed.searcher.cache = .{};
+    var reference: Searcher = try .init(testing.allocator, testing.io, &bed.store, 1);
+    defer reference.deinit();
+    var full: MatchSet = .{};
+    defer full.deinit(testing.allocator);
+    var sets: [2]MatchSet = @splat(.{});
+    defer for (&sets) |*set| set.deinit(testing.allocator);
+
+    for (0..Chunk.max_lines * 2 + 600) |i| {
+        try bed.store.append(if (i % 3 == 0) "project/src/packages/module/lib/subdirectory/main.zig\n" else "module/src/packages/module/lib/subdirectory/domain.rs\n");
+    }
+
+    var base: ?*const MatchSet = null;
+    const queries = [_][]const u8{ "zig", "srcm", "srcma", "srcmai", "srcmain", "srcm", "srcma", "srcmaI", "srcma", "srcma i", "srcmaé" };
+    for (queries, 0..) |text, step| {
+        if (step != 0 and !std.mem.startsWith(u8, text, queries[step - 1])) base = null;
+        if (step == 2) try bed.store.append("src/main\nsrcma\n");
+        if (step == 3) {
+            bed.canceled.store(true, .monotonic);
+            const canceled = try bed.searcher.search(&.parse("srcmax"), base, &sets[step % 2], 128, false, &bed.canceled);
+            try testing.expect(canceled == null);
+            try testing.expect(bed.searcher.cache.?.term == null);
+            bed.canceled.store(false, .monotonic);
+        }
+        const out = &sets[step % 2];
+        const hits = try bed.run(text, base, out, 128);
+        const expected = (try reference.search(&.parse(text), null, &full, 128, false, &bed.canceled)).?;
+        try testing.expectEqualSlices(Hit, expected, hits);
+        try testing.expectEqual(full.count, out.count);
+        try testing.expectEqualSlices(Words, full.bits[0..full.chunk_count], out.bits[0..out.chunk_count]);
+        if (step == 0) try testing.expect(bed.searcher.cache.?.blocks[0] == null);
+        if (step == 1 or step == 2) {
+            const block = bed.searcher.cache.?.blocks[0] orelse return error.MissingCache;
+            try testing.expect(block.reusableBits(ScoreCache.sample_words) != 0);
+        }
+        if (step >= queries.len - 2) try testing.expect(bed.searcher.cache.?.term == null);
+        base = out;
+    }
 }
 
 test "the same query again searches only the lines that arrived" {

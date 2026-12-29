@@ -280,6 +280,7 @@ fn searchLoop(ui: *Interface) !void {
     const io = ui.io;
     const s = &ui.search;
     var searcher: Searcher = try .init(ui.gpa, io, ui.store, 0);
+    searcher.cache = .{};
     // The set of the last search that finished, and where the next one goes.
     var sets: [2]Searcher.MatchSet = .{ .{}, .{} };
     var done: ?u1 = null;
