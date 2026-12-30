@@ -147,11 +147,11 @@ fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64) !
     g.used += cacheCost(data, count);
 }
 
-pub fn load(g: *Grep, source: Discovery) !void {
-    try scan(g.store.gpa, g.io, .{ .tree = source }, g.options.max_file_size, g, null);
+pub fn load(g: *Grep, source: Source) !void {
+    try scan(g.store.gpa, g.io, source, g.options.max_file_size, g, null);
 }
 
-pub fn refresh(g: *Grep, source: Discovery) !bool {
+pub fn refresh(g: *Grep, source: Source) !bool {
     const gpa = g.store.gpa;
     const before = g.files.items.len;
     g.overflow_changed = false;
@@ -198,28 +198,39 @@ pub fn refresh(g: *Grep, source: Discovery) !bool {
     return changed;
 }
 
-pub const Source = union(enum) { tree: Discovery, paths: []const []const u8 };
+pub const Source = union(enum) {
+    tree: Discovery,
+    snapshot: []const *Store.Chunk,
+    paths: []const []const u8,
+};
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
     const Pool = Readers(@TypeOf(sink));
     var queue: [128][]const u8 = undefined;
-    var pool: Pool = .{ .gpa = gpa, .io = io, .sink = sink, .max_size = max_size, .jobs = .init(&queue), .canceled = canceled };
+    var pool: Pool = .{
+        .gpa = gpa,
+        .io = io,
+        .sink = sink,
+        .max_size = max_size,
+        .jobs = .init(&queue),
+        .source = source,
+        .canceled = canceled,
+    };
     var group: Io.Group = .init;
-    const single = switch (source) {
-        .tree => |tree| tree.dir == null,
-        .paths => |paths| paths.len == 1,
+    const threads = @min(8, std.Thread.getCpuCount() catch 1);
+    const workers = switch (source) {
+        .tree => |tree| if (tree.dir == null) 1 else threads,
+        .snapshot => |chunks| if (chunks.len == 0) 0 else @min(threads, chunks[0].count.load(.acquire)),
+        .paths => |paths| @min(threads, paths.len),
     };
-    if (!single) {
-        const n = @min(8, std.Thread.getCpuCount() catch 1);
-        try group.concurrent(io, Pool.run, .{&pool});
-        for (1..n) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
-    }
-    const result = switch (source) {
-        .tree => |tree| tree.walk(gpa, io, &pool),
-        .paths => |paths| pool.submit(paths),
-    };
+    if (workers == 0) return;
+    const walking = source == .tree and source.tree.dir != null;
+    if (walking) try group.concurrent(io, Pool.run, .{&pool});
+    for (1..workers) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    const result = if (source == .tree) source.tree.walk(gpa, io, &pool) else {};
     pool.jobs.close(io);
-    if (single) pool.run() else try group.await(io);
+    if (!walking) pool.run();
+    try group.await(io);
     while (pool.jobs.getOneUncancelable(io)) |path| gpa.free(path) else |_| {}
     if (pool.failure) |err| return err;
     try result;
@@ -235,6 +246,8 @@ fn Readers(comptime Sink: type) type {
         sink: Sink,
         max_size: usize,
         jobs: Io.Queue([]const u8),
+        source: Source,
+        next: std.atomic.Value(usize) = .init(0),
         canceled: ?*const std.atomic.Value(bool),
         mutex: Io.Mutex = .init,
         failure: ?anyerror = null,
@@ -243,24 +256,35 @@ fn Readers(comptime Sink: type) type {
             return if (pool.canceled) |flag| flag.load(.monotonic) else false;
         }
 
-        fn submit(pool: *Pool, paths: []const []const u8) !void {
-            for (paths) |path| {
-                if (pool.stopped()) break;
-                try pool.enqueue(path);
+        fn nextPath(pool: *Pool) ?[]const u8 {
+            switch (pool.source) {
+                .tree => return pool.jobs.getOneUncancelable(pool.io) catch null,
+                .paths => |paths| {
+                    const i = pool.next.fetchAdd(1, .monotonic);
+                    return if (i < paths.len) paths[i] else null;
+                },
+                .snapshot => |chunks| {
+                    const stride = Store.Chunk.max_lines;
+                    while (true) {
+                        const n = pool.next.fetchAdd(1, .monotonic);
+                        const i = n / stride;
+                        if (i >= chunks.len) return null;
+                        const chunk = chunks[i];
+                        if (n % stride < chunk.count.load(.acquire)) return chunk.line(n % stride);
+                        _ = pool.next.fetchMax((i + 1) * stride, .monotonic);
+                    }
+                },
             }
         }
 
         pub fn append(pool: *Pool, paths: []const u8) !void {
             var names = std.mem.tokenizeScalar(u8, paths, '\n');
             while (names.next()) |path| {
-                if (std.unicode.utf8ValidateSlice(path)) try pool.enqueue(path);
+                if (!std.unicode.utf8ValidateSlice(path)) continue;
+                const copy = try pool.gpa.dupe(u8, path);
+                errdefer pool.gpa.free(copy);
+                try pool.jobs.putOne(pool.io, copy);
             }
-        }
-
-        fn enqueue(pool: *Pool, path: []const u8) !void {
-            const copy = try pool.gpa.dupe(u8, path);
-            errdefer pool.gpa.free(copy);
-            try pool.jobs.putOne(pool.io, copy);
         }
 
         fn run(pool: *Pool) void {
@@ -269,11 +293,14 @@ fn Readers(comptime Sink: type) type {
             const matcher: ?*match.Matcher = if (scoring) pool.gpa.create(match.Matcher) catch |err| return pool.fail(err) else null;
             defer if (matcher) |m| pool.gpa.destroy(m);
             if (matcher) |m| m.* = .{};
-            while (pool.jobs.getOneUncancelable(pool.io)) |path| {
-                defer pool.gpa.free(path);
-                if (pool.stopped()) continue;
+            while (pool.nextPath()) |path| {
+                defer if (pool.source == .tree) pool.gpa.free(path);
+                if (pool.stopped()) {
+                    if (pool.source == .tree) continue;
+                    return;
+                }
                 pool.read(path, &buffer, matcher) catch |err| return pool.fail(err);
-            } else |_| {}
+            }
         }
 
         fn fail(pool: *Pool, err: anyerror) void {

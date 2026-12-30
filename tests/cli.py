@@ -371,8 +371,10 @@ class Cli(unittest.TestCase):
     def session_pages(self, child, seq, query, **options):
         child.stdin.write(json.dumps(dict(id=seq, query=query, **options)).encode() + b"\n")
         child.stdin.flush()
+        return list(self.replies(child, seq))
+
+    def replies(self, child, seq=None):
         pending = b""
-        pages = []
         while True:
             while b"\n" not in pending:
                 self.assertTrue(select.select([child.stdout], [], [], 5)[0])
@@ -381,11 +383,92 @@ class Cli(unittest.TestCase):
                 pending += data
             line, pending = pending.split(b"\n", 1)
             page = json.loads(line)
-            self.assertEqual(page["id"], seq)
-            pages.append(page)
-            if page["done"]:
+            if seq is not None:
+                self.assertEqual(page["id"], seq)
+            yield page
+            if seq is not None and page["done"]:
                 self.assertFalse(pending)
-                return pages
+                return
+
+    def test_session_switches_modes(self):
+        for flag, default in (("-sj", "files"), ("-gs", "grep")):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "needle").touch()
+                (root / "binary").write_bytes(b"needle\x00")
+                (root / "large").write_text("needle" * 20)
+                (root / "source").write_text("needle")
+                with self.session(".", flag, "-S", "32", "-m", "0", cwd=root) as child:
+                    def send(seq, query, **options):
+                        return self.session_pages(child, seq, query, **options)[-1]["results"]
+
+                    self.assertEqual(send(1, "needle", mode="files"), ["needle"])
+                    hits = send(2, "needle", mode="grep")
+                    self.assertEqual(hits, [dict(path="source", line=1, column=1, text="needle",
+                                                 matches=list(range(6)))])
+                    self.assertEqual(send(3, "needle", mode="files"), ["needle"])
+                    self.assertEqual(send(4, "needle"), hits if default == "grep" else ["needle"])
+                    self.assertEqual(send(5, "", mode="grep"), [])
+                    self.assertCountEqual(send(6, "", mode="files"), ["needle", "binary", "large", "source"])
+                    self.assertIn("error", self.session_pages(child, 7, "needle", mode="unknown")[-1])
+                    self.assertEqual(send(8, "needle", mode="grep"), hits)
+
+    def test_session_shares_discovery_and_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "alpha"
+            source.write_text("before")
+            with self.session(".", "-sj", cwd=root) as child:
+                def send(seq, mode, text, **options):
+                    return self.session_pages(child, seq, text, mode=mode, **options)[-1]["results"]
+
+                self.assertEqual(send(1, "files", ""), ["alpha"])
+                source.write_text("changed")
+                (root / "beta").write_text("changed")
+                self.assertEqual([r["path"] for r in send(2, "grep", "changed")], ["alpha"])
+                source.write_text("other")
+                self.assertCountEqual(send(3, "files", "", refresh=True), ["alpha", "beta"])
+                self.assertEqual([r["path"] for r in send(4, "grep", "changed")], ["beta"])
+                (root / ".gitignore").write_text("beta\n")
+                source.rename(root / "gamma")
+                self.assertEqual([r["path"] for r in send(5, "grep", "other", refresh=True)], ["gamma"])
+                self.assertEqual(send(6, "files", ""), ["gamma"])
+                self.assertEqual(send(7, "grep", "changed"), [])
+
+    def test_session_mode_errors_keep_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "target").write_text("value")
+            (Path(tmp) / "other").write_text("value")
+            with self.session("target", "-sj", cwd=tmp) as child:
+                self.assertIn("error", self.session_pages(child, 1, "", mode="files")[-1])
+                page = self.session_pages(child, 2, "value", mode="grep")[-1]
+                self.assertEqual([r["path"] for r in page["results"]], ["target"])
+            with self.session(".", "-sjR", cwd=tmp) as child:
+                self.assertIn("error", self.session_pages(child, 1, "value", mode="grep")[-1])
+                self.assertEqual(self.session_pages(child, 2, "target")[-1]["results"], ["target"])
+
+    def test_session_switch_during_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(32):
+                (root / f"part{i}").write_text("needle\n" * 10000)
+            with self.session(".", "-sj", cwd=root) as child:
+                child.stdin.write(b'{"id":1,"mode":"grep","query":"needle","limit":1}\n')
+                child.stdin.flush()
+                replies = self.replies(child)
+                first = next(replies)
+                self.assertEqual(first["id"], 1)
+                self.assertFalse(first["done"])
+                (root / "added").write_text("unique")
+                requests = [dict(id=i, mode="grep" if i % 2 else "files", query="part", refresh=i % 10 == 0)
+                            for i in range(2, 100)]
+                requests.append(dict(id=100, mode="files", query="added", refresh=True))
+                child.stdin.write(b"".join(json.dumps(r).encode() + b"\n" for r in requests))
+                child.stdin.flush()
+                reply = next(page for page in replies if page["id"] == 100 and page["done"])
+                self.assertEqual(reply["results"], ["added"])
+                page = self.session_pages(child, 101, "unique", mode="grep")[-1]
+                self.assertEqual([r["path"] for r in page["results"]], ["added"])
 
     def test_file_session_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:

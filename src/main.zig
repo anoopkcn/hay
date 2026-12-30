@@ -48,8 +48,8 @@ const usage =
     \\  -p, --print          Print all matches without opening the picker.
     \\  -s, --session        Read queries from stdin. By default, print up
     \\                       to 128 paths per query and a blank line.
-    \\  -j, --json           Exchange JSON lines with --session to refresh
-    \\                       file lists. Grep sessions always use JSON.
+    \\  -j, --json           Use JSON lines with --session. Each request
+    \\                       can select mode "files" or "grep".
     \\  -S, --max-file-size <bytes>  Skip larger files in grep (default 1048576).
     \\  -m, --grep-memory <MiB>      Grep session cache budget (default 256).
     \\  -H, --hidden         Include hidden files and directories.
@@ -248,9 +248,11 @@ const Options = struct {
             fail("cannot open '{s}': {t}", .{ name, err }) else null;
         if (source != null and source.?.dir == null) options.matching.content = true;
         if (options.matching.content and options.matching.history) fail("--history cannot be used with file contents", .{});
-        if (options.max_file_size != null and !options.matching.content) fail("--max-file-size requires a file or --grep", .{});
-        if (options.grep_memory != null and (!options.matching.content or options.command != .session))
-            fail("--grep-memory requires a file or --grep with --session", .{});
+        const can_grep = options.matching.content or options.json;
+        if (options.max_file_size != null and !can_grep)
+            fail("--max-file-size requires a file, --grep or a JSON session", .{});
+        if (options.grep_memory != null and (options.command != .session or !can_grep))
+            fail("--grep-memory requires a JSON session", .{});
         return source;
     }
 };
@@ -366,7 +368,7 @@ fn run(init: std.process.Init) !void {
         }
     }
     if (grep) |g| {
-        try g.load(files.?);
+        try g.load(.{ .tree = files.? });
     } else if (files) |source| {
         try source.walk(gpa, io, &store);
     } else {

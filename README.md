@@ -156,7 +156,7 @@ Hay searches each line independently. For example, `rdcfg` matches `readConfig(v
 
 Each result has the form `path:line:column:text`. The line number and the byte column of the first match both start at 1. For example, `src/main.zig:24:3:  readConfig(value)` points to the `r` after two spaces.
 
-Directory searches use the same hidden file and ignore rules as file search. You can name a hidden or ignored file directly. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp`, each worker reads one file at a time. For repeated searches in an editor, use a [grep session](#grep-sessions).
+Directory searches use the same hidden file and ignore rules as file search. You can name a hidden or ignored file directly. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp`, each worker reads one file at a time. For repeated searches in an editor, use a [JSON session](#repeated-searches-from-neovim).
 
 ### Literal search
 
@@ -220,7 +220,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents. The default is 1048576. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions. The default is 256. |
 | `-s`, `--session` | Read queries from stdin. By default file search separates replies with a blank line. |
-| `-j`, `--json` | Exchange one JSON object per line with `--session` to refresh file searches in the background. Grep sessions always use JSON. |
+| `-j`, `--json` | Use one session for file paths and grep. Send one JSON object per line. Grep sessions always use JSON. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
 | `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
@@ -242,26 +242,58 @@ A session reads its queries from stdin, so it cannot take `--query` or `--print`
 
 ### Repeated searches from Neovim
 
-Use `hay . -sj` (`hay . --session --json`) to keep a file list in memory across picker openings. Hay scans the directory at startup and skips paths that contain invalid UTF-8. Send one JSON object per line with the full query and a new positive integer `id` on each edit. An empty query returns paths in discovery order. The optional `limit` ranges from 1 to 128 and defaults to 128.
+Start `hay . -sj` (`hay . --session --json`) once per directory. Send `"mode":"files"` to search paths and `"mode":"grep"` to search the contents of those files. Both modes use the same file list and keep separate results.
+
+Hay scans the directory at startup and skips paths that contain invalid UTF-8. The first grep request reads the files on that list. To include files added since the scan, set `"refresh":true`.
+
+Send one JSON object per line with the full query and a new positive integer `id` on each edit. For example, send this request to find a file.
 
 ```json
-{"id":1,"query":"main","limit":32}
-```
-
-When the picker reopens, add `"refresh":true` to its first request. Hay searches the existing list while it scans for file changes and rereads ignore rules. For example, if you moved `main.zig` to `src/main.zig`, this request can produce two replies.
-
-```json
-{"id":2,"query":"main","refresh":true}
+{"id":1,"mode":"files","query":"main","limit":32}
 ```
 
 ```json
-{"id":2,"done":false,"results":["main.zig"]}
-{"id":2,"done":true,"results":["src/main.zig"]}
+{"id":1,"done":true,"results":["main.zig"]}
 ```
 
-Each reply replaces the previous page. Keep sending queries while the scan runs. Hay can cancel older requests, so ignore stale IDs. Before opening the selected path, check that it still appears in the latest query's final page (`"done":true`). Closing stdin ends the process.
+To search the project for a line of code, send the next request to the same process.
 
-Both file and grep sessions in JSON mode accept single-line queries up to 1,024 bytes. The picker's term limits apply only to fuzzy queries. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
+```json
+{"id":2,"mode":"grep","query":"rdcfg","limit":32}
+```
+
+```json
+{"id":2,"done":true,"results":[{"path":"main.zig","line":24,"column":3,"text":"  readConfig(value)","matches":[2,5,6,9,11]}]}
+```
+
+The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For literal queries, `matches` covers the first occurrence. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
+
+Each reply replaces the previous page for its `id`. Hay can send partial results while it loads files. A newer request can cancel an older one, even across modes. Ignore stale IDs and wait for `"done":true` before opening a selection. Closing stdin ends the process and frees both caches.
+
+When the picker reopens, add `"refresh":true` to its first request. Hay checks the shared file list and ignore rules. File search can show the previous list immediately while the scan runs. For example, if you moved `main.zig` to `src/main.zig`, this request can produce two replies.
+
+```json
+{"id":3,"mode":"files","query":"main","refresh":true}
+```
+
+```json
+{"id":3,"done":false,"results":["main.zig"]}
+{"id":3,"done":true,"results":["src/main.zig"]}
+```
+
+A grep request with `refresh` also checks for saved edits and reuses unchanged text. After a file search refreshes the list, Hay checks the contents on the next grep request. You can keep searching paths while grep loads. File search includes empty, binary and oversized files even when grep skips them.
+
+| Request field | Effect |
+|---|---|
+| `mode` | Defaults to `files` for `hay . -sj` and `grep` for `hay . -gs`. A single file such as `hay src/main.zig -s` accepts only `grep`. With `--history`, only `files` is available. |
+| `query` | An empty query returns paths in discovery order for `files`. For `grep` it loads the cache and returns an empty page. |
+| `limit` | Return 1 to 128 results per page. The default is 128. |
+
+JSON sessions accept single-line queries up to 1,024 bytes. The picker's term limits apply only to fuzzy queries. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
+
+A session started with a file checks only that path on refresh. If the file disappears or a directory replaces it, the session returns no matches until a searchable file appears there again.
+
+Hay budgets 256 MiB for text and line indexes by default. File metadata, worker buffers and recent results use additional memory. Hay searches files beyond the budget from disk when needed, so a larger budget can make typing faster in a large tree. Try `hay ~/develop -sj --grep-memory 1024` for a 1 GiB budget. Use 0 to search all files from disk.
 
 ### File sessions with a fixed list
 
@@ -300,30 +332,6 @@ vim.fn.chanclose(job, "stdin")
 ```
 
 Keep the channel open while the picker is in use. Send the full query on each edit. Hay narrows the previous matches as you type and retains eight recent result pages for queries you revisit.
-
-### Grep sessions
-
-Start `hay . -gs` for a project or `hay src/main.zig -s` for one file. Send one JSON object per line. Use a new positive integer `id` for each request. The optional `limit` ranges from 1 to 128 and defaults to 128.
-
-```json
-{"id":1,"query":"rdcfg","limit":32}
-```
-
-Each reply replaces the previous page for its `id`. Hay can send results while files are loading. A page with `done` set to `true` is final. A newer request can cancel an older one, so clients should ignore stale IDs and need only wait for the newest query.
-
-```json
-{"id":1,"done":true,"results":[{"path":"src/main.zig","line":24,"column":3,"text":"  readConfig(value)","matches":[2,5,6,9,11]}]}
-```
-
-The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For literal queries, `matches` covers the first occurrence. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
-
-Grep uses the same [query limits and error replies](#repeated-searches-from-neovim) as JSON file sessions.
-
-Send an empty query to cancel a search and get an empty page when loading finishes. Set `"refresh":true` on any request to check for saved edits, added or deleted files and changes to ignore rules. Hay reuses unchanged text and invalidates previous results when the file set or contents change.
-
-A session started with a file checks only that path on refresh. If the file disappears or a directory replaces it, the session returns no matches until a searchable file appears there again.
-
-Hay budgets 256 MiB for text and line indexes by default. File metadata, worker buffers and recent results use additional memory. Hay searches files beyond the budget from disk when needed, so a larger budget can make typing faster in a large tree. Try `hay ~/develop -gs --grep-memory 1024` for a 1 GiB budget. Use 0 to search all files from disk. Closing stdin ends the process and frees the cache.
 
 ### Exit status
 

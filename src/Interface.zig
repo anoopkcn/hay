@@ -235,7 +235,7 @@ fn readLines(ui: *Interface, files: ?Discovery) void {
     if (files) |source| {
         if (ui.grep) |grep| {
             grep.progress = .{ .ctx = ui, .notify = grepProgress };
-            grep.load(source) catch |err| return ui.post(.{ .failed = err });
+            grep.load(.{ .tree = source }) catch |err| return ui.post(.{ .failed = err });
         } else {
             source.walk(ui.gpa, ui.io, ui) catch |err| return ui.post(.{ .failed = err });
         }
