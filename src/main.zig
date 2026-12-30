@@ -15,8 +15,12 @@ const Session = @import("Session.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
+const runtime = @import("runtime.zig");
 const threads = @import("threads.zig");
 const version = @import("build_options").version;
+
+pub const std_options = runtime.std_options;
+pub const std_options_debug_io = runtime.debug_io;
 
 /// A panic must not leave the terminal in raw mode on the alternate screen.
 pub const panic = std.debug.FullPanic(struct {
@@ -307,18 +311,22 @@ fn writeFailed(stdout: *const Io.File.Writer) noreturn {
     fail("cannot write the output: {t}", .{err});
 }
 
-pub fn main(init: std.process.Init) void {
+pub fn main(init: runtime.Init) void {
+    var threaded: Io.Threaded = undefined;
+    const process: runtime.Process = .init(init, &threaded);
     // Every error ends the program here, with the status for errors. A
     // returned error would end it with status 1, which means "no match",
     // and only once the runtime had waited for the interface's threads,
     // which never end.
-    run(init) catch |err| fail("{t}", .{err});
+    run(process) catch |err| fail("{t}", .{err});
 }
 
-fn run(init: std.process.Init) !void {
-    const io = init.io;
-    const gpa = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+fn run(process: runtime.Process) !void {
+    const io = process.io;
+    const gpa = process.gpa;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const args = try process.args.toSlice(arena.allocator());
     var options: Options = .parse(@ptrCast(args));
     threads.limit = options.threads;
     try options.selectInput(io, args.len == 1);
@@ -363,8 +371,8 @@ fn run(init: std.process.Init) !void {
         };
         return;
     }
-    const allow_color = !init.environ_map.contains("NO_COLOR") and
-        !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
+    const allow_color = process.environ.getPosix("NO_COLOR") == null and
+        !std.mem.eql(u8, process.environ.getPosix("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);
     const text = options.query orelse "";
     var program: match.Regex = undefined;
