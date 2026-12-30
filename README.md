@@ -196,11 +196,25 @@ Hay uses the earliest match on the line. When several alternatives match at the 
 
 - `.` matches one UTF-8 character. Brackets match one character from a set or range, as in `[abc]`, `[0-9]` or `[^/]`.
 - `^` and `$` match the start and end of the line. Use `^$` to find empty lines.
-- Use `*` for zero or more repetitions, `+` for one or more and `?` for an optional match. Each applies to the preceding character, class or group and takes as much text as the rest of the pattern allows.
-- Parentheses group expressions. A vertical bar separates alternatives, as in `read(File|Dir)`.
+- Parentheses group expressions. Both `(foo|bar)` and `(?:foo|bar)` match either word. Hay reports the whole match.
+- Use `*` for zero or more repetitions, `+` for one or more and `?` for an optional match. Use `{3}` for exactly three, `{3,}` for at least three and `{3,5}` for three to five. These apply to the preceding character, class or group.
+- Repetition is greedy by default. Add `?` to prefer the shortest match. In `a1b2b`, `a.*b` matches the whole line and `a.*?b` matches `a1b`.
 - `\d`, `\w` and `\s` match ASCII digits, word characters and whitespace. Word characters include letters, digits and the underscore. The uppercase forms match the opposite sets. Use `\b` for a word boundary and `\B` for any other position.
+- Named ASCII classes work inside brackets. For example, `[[:xdigit:]]{2}` matches two hexadecimal digits and `[[:^digit:]]` matches a character other than an ASCII digit. Hay accepts `alnum`, `alpha`, `ascii`, `blank`, `cntrl`, `digit`, `graph`, `lower`, `print`, `punct`, `space`, `upper`, `word` and `xdigit`.
+- Hexadecimal escapes name Unicode characters. Use two digits with `\x41`, four with `\u0041`, eight with `\U00000041` or braces with `\x{41}`. All four match `A`.
 
-Use a single line of UTF-8 with up to 1,024 bytes and 64 levels of nested groups. Hay rejects counted repetitions such as `{3}`, lazy repetitions, backreferences and lookarounds. An invalid command-line pattern exits with status 2. In the picker, you can keep editing an incomplete pattern.
+Inline flags apply to the rest of the current group. Use `(?i)error` to ignore ASCII case, `(?i:error)Code` to keep `Code` case-sensitive or `(?-i:Code)` to override `-i` inside a group.
+
+| Flag | Effect |
+|---|---|
+| `i` | Ignore ASCII case. |
+| `U` | Swap greedy and lazy repetition. |
+| `x` | Ignore unescaped ASCII whitespace and treat an unescaped `#` as the start of a comment. |
+| `R` | Treat a carriage return as a line break for anchors and exclude it from `.` by default. |
+| `m` | Enable line anchors. This is on by default. With `R`, `(?-m)` limits anchors to the ends of the input line. |
+| `s` | Allow `.` to match line breaks, including a carriage return in `R` mode. Hay still searches one line at a time. |
+
+A pattern can contain up to 1,024 UTF-8 bytes and 64 levels of nested groups. Hay rejects repeats that expand beyond its fixed regex buffer. Backreferences, lookarounds, named captures and Unicode property classes are unsupported. An invalid command-line pattern exits with status 2. In the picker, you can keep editing an incomplete pattern.
 
 ### Fuzzy queries
 

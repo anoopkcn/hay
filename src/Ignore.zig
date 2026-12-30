@@ -1,5 +1,6 @@
 const Ignore = @This();
 const std = @import("std");
+const Class = @import("ascii_class.zig").Class;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const mem = std.mem;
@@ -168,38 +169,6 @@ fn componentMatch(pattern: []const u8, name: []const u8) bool {
     return mem.trimStart(u8, pattern[p..], "*").len == 0;
 }
 
-const Class = enum {
-    alnum,
-    alpha,
-    blank,
-    cntrl,
-    digit,
-    graph,
-    lower,
-    print,
-    punct,
-    space,
-    upper,
-    xdigit,
-
-    fn matches(class: Class, byte: u8) bool {
-        return switch (class) {
-            .alnum => std.ascii.isAlphanumeric(byte),
-            .alpha => std.ascii.isAlphabetic(byte),
-            .blank => byte == ' ' or byte == '\t',
-            .cntrl => std.ascii.isControl(byte),
-            .digit => std.ascii.isDigit(byte),
-            .graph => std.ascii.isGraphical(byte),
-            .lower => std.ascii.isLower(byte),
-            .print => std.ascii.isPrint(byte),
-            .punct => std.ascii.isPunctuation(byte),
-            .space => std.ascii.isWhitespace(byte),
-            .upper => std.ascii.isUpper(byte),
-            .xdigit => std.ascii.isHex(byte),
-        };
-    }
-};
-
 fn matchClass(pattern: []const u8, offset: *usize, byte: u8) bool {
     var i = offset.*;
     const invert = i < pattern.len and (pattern[i] == '!' or pattern[i] == '^');
@@ -214,6 +183,7 @@ fn matchClass(pattern: []const u8, offset: *usize, byte: u8) bool {
         if (mem.startsWith(u8, pattern[i..], "[:")) {
             const end = mem.findPos(u8, pattern, i + 2, ":]") orelse return false;
             const class = std.meta.stringToEnum(Class, pattern[i + 2 .. end]) orelse return false;
+            if (class == .word or class == .ascii) return false;
             if (class.matches(byte)) hit = true;
             i = end + 2;
             continue;

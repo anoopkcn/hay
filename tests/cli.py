@@ -342,6 +342,12 @@ class Cli(unittest.TestCase):
                 self.assertEqual((hit["column"], hit["matches"]), (10, []))
                 self.assertEqual(search(11, "^$")["results"][0]["line"], 6)
                 self.assertEqual(search(12, "")["results"], [])
+                for i, budget in enumerate([256, 0], 13):
+                    page = search(i, r"(?i:bar)[[:digit:]]{1,3}?", grep_memory=budget)
+                    self.assertEqual(page["results"], [dict(path="src.zig", line=1, column=4, text="é BAR123",
+                                                            matches=list(range(3, 7)))])
+                self.assertIn("error", search(15, r"bar{3,2}"))
+                self.assertEqual(search(16, r"(?i)bar\d{3}")["results"][0]["line"], 1)
 
     def test_regex_session_cancels_long_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -912,6 +918,12 @@ class Cli(unittest.TestCase):
             (["-ep", "^c"], b"ab\n", b""),
             (["-ep", "-q", "-a+"], b"-aaa\nb\n", b"-aaa\n"),
             (["-ep", "a.*b"], b"a\nb\n", b""),
+            (["-ep", r"^(?:ab|cd){2,3}$"], b"ab\nabcd\nababcd\nabcdabcd\n", b"abcd\nababcd\n"),
+            (["-ep", r"(?i)^foo(?-i:Bar)$"], b"FOOBar\nfooBAR\n", b"FOOBar\n"),
+            (["-iep", r"^(?-i:Id)\x3a[[:xdigit:]]{2}$"], b"ID:ff\nId:Ab\nId:g0\n", b"Id:Ab\n"),
+            (["-ep", r"^\x{732b}{2,}$"], "猫\n猫猫\n".encode(), "猫猫\n".encode()),
+            (["-ep", r"(?x)^ msg = [[:alpha:]]+ $"], b"msg=ok\nmsg=9\n", b"msg=ok\n"),
+            (["-ep", r"(?R)^ok$"], b"ok\r\nok\n", b"ok\r\nok\n"),
             (["-ep", "x" * 1024], b"x" * 1024, b"x" * 1024 + b"\n"),
         ]
         for args, data, expected in cases:
@@ -930,7 +942,7 @@ class Cli(unittest.TestCase):
             self.assertEqual(out.splitlines()[1], b"source:2:5:skip")
 
     def test_regex_prefilter_keeps_lines_columns_and_order(self):
-        pattern = r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9][0-9]"
+        pattern = r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}"
         miss = b"svc-01 ms=100\n"
         first = "é svc-12 ms=900".encode()
         second = b"svc-01 ms=801 ms=990"
@@ -1077,6 +1089,8 @@ class Cli(unittest.TestCase):
             ["-il", "a\nb"], ["--ignore-case=x", "-l", "a"], ["-il", "a", "-p", "b"],
             ["-elp", "ab"], ["-l", "--regex", "abc"], ["-ep", "["], ["-ep", "a" * 1025],
             ["--regex", "-p", "a\nb"], ["-ep", "(a)\\1"], ["-ep", "(?=x)"],
+            ["-ep", "a{2,1}"], ["-ep", "(abc){999999999}"], ["-ep", "(?q)"],
+            ["-ep", r"\x{D800}"], ["-ep", "[[:unknown:]]"],
             ["-f", "a"], ["--filter=a"], ["-g", "a", "b"], ["-g", "a", "-q", "b"],
             ["-g", "--history"], ["--max-file-size=10"], ["-g", "--max-file-size=-1"],
             ["--grep-memory", "1", "--session"], ["-g", "--grep-memory=1"],
