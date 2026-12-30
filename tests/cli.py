@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+from itertools import groupby
 from pathlib import Path
 import pty
 import select
@@ -1020,6 +1021,23 @@ class Cli(unittest.TestCase):
                     hits = self.session_pages(child, 1, pattern)[-1]["results"]
                     self.assertEqual([(h["line"], h["column"]) for h in hits], [(16385, 4), (16388, 1)])
                     self.assertEqual(hits[1]["matches"], list(range(len(second))))
+
+    def test_print_large_files_without_mixing_their_lines(self):
+        with tempfile.TemporaryDirectory() as root:
+            counts = {"large.log": 120000, **{f"{i}.log": 9000 for i in range(12)}}
+            for name, count in counts.items():
+                lines = "".join(f"{'-' * (i % 40)} level=x ms={i} {'pad' * 8}\n" for i in range(count))
+                Path(root, name).write_text(lines)
+            result = subprocess.run(
+                [hay, "-S", "20000000", "-ed", ".", "[a-z]+=[0-9]+ "], cwd=root,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            groups = [(name, list(lines)) for name, lines in groupby(result.stdout.splitlines(), lambda line: line.split(":", 1)[0])]
+            self.assertEqual(sorted(name for name, _ in groups), sorted(counts))
+            for name, lines in groups:
+                expected = [f"{name}:{i + 1}:{i % 40 + 10}:{'-' * (i % 40)} level=x ms={i} {'pad' * 8}" for i in range(counts[name])]
+                self.assertTrue(lines == expected, name)
 
     def test_print_large_stdin_file_in_order(self):
         size = 1 << 20

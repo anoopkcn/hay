@@ -244,6 +244,7 @@ fn Readers(comptime Sink: type) type {
     return struct {
         const Pool = @This();
         const scoring = @hasDecl(@typeInfo(Sink).pointer.child, "scoreFile");
+        const State = if (scoring) match.Matcher else if (Sink == *Filter) Filter.State else void;
 
         gpa: Allocator,
         io: Io,
@@ -294,16 +295,17 @@ fn Readers(comptime Sink: type) type {
         fn run(pool: *Pool) void {
             var buffer: std.ArrayList(u8) = .empty;
             defer buffer.deinit(pool.gpa);
-            const matcher: ?*match.Matcher = if (scoring) pool.gpa.create(match.Matcher) catch |err| return pool.fail(err) else null;
-            defer if (matcher) |m| pool.gpa.destroy(m);
-            if (matcher) |m| m.* = .{};
+            const state = pool.gpa.create(State) catch |err| return pool.fail(err);
+            defer pool.gpa.destroy(state);
+            state.* = if (Sink == *Filter) .init(pool.gpa, pool.sink.query) else if (scoring) .{} else {};
+            defer if (Sink == *Filter) state.output.deinit();
             while (pool.nextPath()) |path| {
                 defer if (pool.source == .tree) pool.gpa.free(path);
                 if (pool.stopped()) {
                     if (pool.source == .tree) continue;
                     return;
                 }
-                pool.read(path, &buffer, matcher) catch |err| return pool.fail(err);
+                pool.read(path, &buffer, state) catch |err| return pool.fail(err);
             }
         }
 
@@ -314,7 +316,7 @@ fn Readers(comptime Sink: type) type {
             pool.jobs.close(pool.io);
         }
 
-        fn read(pool: *Pool, path: []const u8, buffer: *std.ArrayList(u8), matcher: ?*match.Matcher) !void {
+        fn read(pool: *Pool, path: []const u8, buffer: *std.ArrayList(u8), state: *State) !void {
             const io = pool.io;
             if (Sink == *Grep and pool.sink.refreshing) {
                 const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return;
@@ -351,7 +353,8 @@ fn Readers(comptime Sink: type) type {
                 }
                 len = j;
             }
-            if (scoring) return pool.sink.scoreFile(matcher.?, path, bytes[0..len]);
+            if (scoring) return pool.sink.scoreFile(state, path, bytes[0..len]);
+            if (Sink == *Filter) return pool.sink.consume(state, path, bytes[0..len]);
             try pool.sink.consume(path, stamp, bytes[0..len]);
         }
     };
@@ -366,22 +369,55 @@ pub const Filter = struct {
     printed: bool = false,
     failed: bool = false,
 
-    fn consume(s: *Filter, path: []const u8, _: Stamp, data: []const u8) !void {
-        var lines = s.query.candidateLines(data);
-        var locked = false;
-        defer if (locked) s.mutex.unlock(s.io);
-        while (lines.nextNumbered()) |line| {
-            const span = s.query.findRange(line) orelse continue;
-            if (!locked) {
-                s.mutex.lockUncancelable(s.io);
-                locked = true;
-                if (s.failed) return error.WriteFailed;
-            }
-            errdefer s.failed = true;
-            try s.out.print("{s}:{d}:{d}:", .{ path, lines.number, span.start + 1 });
-            try s.query.writeLine(line, span, s.out, s.color);
-            s.printed = true;
+    const flush_size = 4 << 20;
+
+    const State = struct {
+        output: Io.Writer.Allocating,
+        locator: ?match.Regex.Locator,
+        locked: bool = false,
+
+        fn init(gpa: Allocator, query: *const match.Query) State {
+            return .{
+                .output = .init(gpa),
+                .locator = if (query.regexMatcher()) |matcher| .{ .matcher = matcher } else null,
+            };
         }
+
+        fn find(state: *State, query: *const match.Query, line: []const u8, color: bool) ?match.Regex.Match {
+            const locator = if (state.locator) |*l| l else return query.findRange(line);
+            if (color) return locator.find(line);
+            const start = locator.start(line) orelse return null;
+            return .{ .start = start, .end = start };
+        }
+    };
+
+    fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8) !void {
+        var lines = s.query.candidateLines(data);
+        const out = &state.output.writer;
+        defer if (state.locked) {
+            state.locked = false;
+            s.mutex.unlock(s.io);
+        };
+        while (lines.nextNumbered()) |line| {
+            const span = state.find(s.query, line, s.color) orelse continue;
+            out.print("{s}:{d}:{d}:", .{ path, lines.number, span.start + 1 }) catch return error.OutOfMemory;
+            s.query.writeLine(line, span, out, s.color) catch return error.OutOfMemory;
+            if (out.end >= flush_size) try s.flush(state);
+        }
+        try s.flush(state);
+    }
+
+    fn flush(s: *Filter, state: *State) !void {
+        if (state.output.writer.end == 0) return;
+        if (!state.locked) {
+            s.mutex.lockUncancelable(s.io);
+            state.locked = true;
+        }
+        if (s.failed) return error.WriteFailed;
+        errdefer s.failed = true;
+        try s.out.writeAll(state.output.written());
+        s.printed = true;
+        state.output.clearRetainingCapacity();
     }
 };
 
