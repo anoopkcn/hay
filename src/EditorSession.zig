@@ -496,9 +496,13 @@ const Page = struct {
 
     pub fn scoreFile(p: *Page, matcher: *match.Matcher, path: []const u8, data: []const u8) !void {
         var lines = p.query.candidateLines(data);
+        var regex = p.query.regexMatcher();
         while (lines.nextNumbered()) |line| {
             if (p.canceled.load(.monotonic)) return;
-            const score = matcher.score(p.query, line) orelse continue;
+            const score = if (regex) |*m| matched: {
+                if (!m.matches(line)) continue;
+                break :matched @as(u32, 0);
+            } else matcher.score(p.query, line) orelse continue;
             if (score < p.floor.load(.monotonic)) continue;
             var hit: Item = .{ .loc = .{ .path = path, .line = lines.number }, .text = line, .score = score };
             p.mutex.lockUncancelable(p.io);

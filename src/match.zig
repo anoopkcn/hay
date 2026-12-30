@@ -295,6 +295,10 @@ pub const Query = struct {
         return .{ .data = data, .probe = null, .fold = false };
     }
 
+    pub fn regexMatcher(q: *const Query) ?Regex.Matcher {
+        return .{ .re = q.regex orelse return null };
+    }
+
     pub fn findRange(q: *const Query, line: []const u8) ?Regex.Match {
         if (q.regex) |re| return re.find(line);
         const text = q.literal_text orelse "";

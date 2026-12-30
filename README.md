@@ -65,6 +65,8 @@ The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot
 
 For regex searches, Hay looks for strings that every match must contain. A line matching `ERROR.*ms=[89]` must contain `ERROR` and either `ms=8` or `ms=9`. Hay samples the input to see which condition rules out more lines. It uses vector instructions to skip those lines and checks the full pattern on the rest.
 
+When Hay only needs to know whether a line matches, it caches transitions between regex states as it scans ASCII text. For larger patterns, non-ASCII text or a full cache, Hay tracks possible matches character by character. It also uses this method to find exact match positions for highlighting and grep columns.
+
 ## How hay compares with rg and fzf
 
 | Task | hay (current source) | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | [fzf](https://github.com/junegunn/fzf) |

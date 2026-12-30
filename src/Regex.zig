@@ -36,7 +36,20 @@ pub fn errorMessage(err: Error) []const u8 {
 pub const Match = struct { start: usize, end: usize };
 
 const Op = enum { char, any, class, negated_class, beginning, end, boundary, nonboundary, split, jump, accept };
-const Node = struct { op: Op, next: u16 = undefined, arg: u21 = 0 };
+const Node = struct {
+    op: Op,
+    next: u16 = undefined,
+    arg: u21 = 0,
+
+    fn consumes(node: Node, re: *const Regex, c: u21, other: u21) bool {
+        return switch (node.op) {
+            .char => c == node.arg or other == node.arg,
+            .any => true,
+            .class, .negated_class => re.inClass(node.arg, c, other) != (node.op == .negated_class),
+            else => unreachable,
+        };
+    }
+};
 const Range = struct {
     low: u21,
     high: u21,
@@ -308,7 +321,7 @@ const List = struct {
     }
 };
 
-pub fn find(re: *const Regex, line: []const u8) ?Match {
+fn prefixPosition(re: *const Regex, line: []const u8) ?usize {
     const prefix = re.prefix[0..re.prefix_len];
     if (line.len < prefix.len) return null;
     var pos: usize = 0;
@@ -321,13 +334,127 @@ pub fn find(re: *const Regex, line: []const u8) ?Match {
     } else if (prefix.len != 0) {
         pos = literal.first(line, prefix, re.fold) orelse return null;
     }
-    if (re.fixed != .no) return .{ .start = pos, .end = pos + prefix.len };
+    return pos;
+}
+
+pub fn find(re: *const Regex, line: []const u8) ?Match {
+    const pos = re.prefixPosition(line) orelse return null;
+    if (re.fixed != .no) return .{ .start = pos, .end = pos + re.prefix_len };
     return re.run(line, pos);
 }
 
 pub fn candidateLines(re: *const Regex, selector: *Filter.Selector, data: []const u8) Filter.Lines {
     return .{ .data = data, .probe = selector.choose(&re.filter, data, re.fold), .fold = re.fold };
 }
+
+pub const Matcher = struct {
+    re: *const Regex,
+    dfa: Dfa = .{},
+
+    pub fn matches(m: *Matcher, line: []const u8) bool {
+        const re = m.re;
+        const pos = re.prefixPosition(line) orelse return false;
+        if (re.fixed != .no) return true;
+        if (re.len <= 64 and !m.dfa.full) {
+            if (m.dfa.search(re, line[pos..])) |found| return found;
+        }
+        return re.run(line, pos) != null;
+    }
+};
+
+const Dfa = struct {
+    const limit = 128;
+    const unknown = limit;
+    const matched = limit + 1;
+    const dead = limit + 2;
+    const eof = 128;
+    const Before = enum { beginning, word, other };
+    const State = struct { nodes: u64, before: Before, end: u8 = unknown };
+
+    states: [limit]State = undefined,
+    transitions: [limit][eof]u8 = undefined,
+    count: u8 = 0,
+    full: bool = false,
+
+    fn bit(id: u21) u64 {
+        return @as(u64, 1) << @intCast(id);
+    }
+
+    fn intern(d: *Dfa, nodes: u64, before: Before) u8 {
+        for (d.states[0..d.count], 0..) |s, i| {
+            if (s.nodes == nodes and s.before == before) return @intCast(i);
+        }
+        if (d.count == limit) {
+            d.full = true;
+            return unknown;
+        }
+        const id = d.count;
+        d.count += 1;
+        d.states[id] = .{ .nodes = nodes, .before = before };
+        @memset(&d.transitions[id], unknown);
+        return id;
+    }
+
+    fn step(d: *Dfa, re: *const Regex, state: u8, c: u8) u8 {
+        const prev = d.states[state];
+        const word = isWord(c);
+        const boundary = (prev.before == .word) != word;
+        const other = if (re.fold and std.ascii.isAlphabetic(c)) c ^ 32 else c;
+        var pending = prev.nodes;
+        var seen: u64 = 0;
+        var next: u64 = if (re.anchored) 0 else bit(re.start);
+        while (pending != 0) {
+            const id = @ctz(pending);
+            pending &= pending - 1;
+            seen |= bit(id);
+            const node = re.nodes[id];
+            switch (node.op) {
+                .accept => return matched,
+                .jump => {},
+                .split => pending |= bit(node.arg),
+                .beginning => if (prev.before != .beginning) continue,
+                .end => if (c != eof) continue,
+                .boundary, .nonboundary => if (boundary != (node.op == .boundary)) continue,
+                .char, .any, .class, .negated_class => {
+                    if (c != eof and node.consumes(re, c, other)) next |= bit(node.next);
+                    continue;
+                },
+            }
+            pending |= bit(node.next);
+            pending &= ~seen;
+        }
+        if (c == eof or next == 0) return dead;
+        return d.intern(next, if (word) .word else .other);
+    }
+
+    fn search(d: *Dfa, re: *const Regex, bytes: []const u8) ?bool {
+        if (d.count == 0) _ = d.intern(bit(re.start), .beginning);
+        var state: u8 = 0;
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (re.canceled) |flag| if (flag.load(.monotonic)) return false;
+            const block = rest[0..@min(rest.len, 4096)];
+            for (block) |c| {
+                if (c >= eof) return null;
+                const next = d.transitions[state][c];
+                if (next < limit) {
+                    state = next;
+                    continue;
+                }
+                if (next != unknown) return next == matched;
+                const dest = d.step(re, state, c);
+                if (d.full) return null;
+                d.transitions[state][c] = dest;
+                state = dest;
+                if (state >= limit) return state == matched;
+            }
+            rest = rest[block.len..];
+        }
+        const end = &d.states[state].end;
+        if (end.* == unknown) end.* = d.step(re, state, eof);
+        return end.* == matched;
+    }
+};
 
 fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
     var lists: [2]List = .{ .{}, .{} };
@@ -376,13 +503,7 @@ fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
                             if (boundary != (node.op == .boundary)) break;
                         },
                         .char, .any, .class, .negated_class => {
-                            if (eof) break;
-                            const matches = switch (node.op) {
-                                .char => c == node.arg or other == node.arg,
-                                .any => true,
-                                else => re.inClass(node.arg, c, other) != (node.op == .negated_class),
-                            };
-                            if (matches) next.add(node.next, thread.start);
+                            if (!eof and node.consumes(re, c, other)) next.add(node.next, thread.start);
                             break;
                         },
                     }
@@ -466,7 +587,7 @@ test "the prefilter can change required strings as the input changes" {
     try std.testing.expect(lines_b.next() == null);
 }
 
-test "the prefilter retains every matching line" {
+test "filtered lines and boolean searches agree with the first match" {
     var prng: std.Random.DefaultPrng = .init(321);
     const random = prng.random();
     var input: [8192]u8 = undefined;
@@ -492,12 +613,14 @@ test "the prefilter retains every matching line" {
             try re.compile(pattern, fold);
             var selector: Filter.Selector = .{};
             var filtered = re.candidateLines(&selector, &input);
+            var matcher: Matcher = .{ .re = &re };
             var expected = std.mem.splitScalar(u8, input[0 .. input.len - 1], '\n');
             var number: usize = 0;
             var candidate = filtered.nextNumbered();
             while (expected.next()) |line| {
                 number += 1;
                 const found = re.find(line) != null;
+                try std.testing.expectEqual(found, matcher.matches(line));
                 if (found) try std.testing.expect(candidate != null and filtered.number == number);
                 if (candidate != null and filtered.number == number) {
                     try std.testing.expectEqualSlices(u8, line, candidate.?);
@@ -507,4 +630,23 @@ test "the prefilter retains every matching line" {
             try std.testing.expect(candidate == null);
         }
     }
+}
+
+test "boolean searches fall back on large programs and a full DFA cache" {
+    var re: Regex = .{};
+    const dots: [64]u8 = @splat('.');
+    try re.compile(&dots ++ "b", false);
+    var large: Matcher = .{ .re = &re };
+    try std.testing.expect(large.matches(&dots ++ "b"));
+    try std.testing.expect(!large.matches("aaa"));
+    try std.testing.expectEqual(0, large.dfa.count);
+
+    try re.compile("a[ab][ab][ab][ab][ab][ab][ab][ab]$", false);
+    var matcher: Matcher = .{ .re = &re };
+    var input: [10]u8 = undefined;
+    for (0..1024) |n| {
+        for (&input, 0..) |*c, i| c.* = if ((n >> @intCast(i)) & 1 == 0) 'a' else 'b';
+        try std.testing.expectEqual(re.find(&input) != null, matcher.matches(&input));
+    }
+    try std.testing.expect(matcher.dfa.full);
 }

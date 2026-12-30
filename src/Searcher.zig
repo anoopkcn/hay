@@ -301,10 +301,12 @@ pub fn search(
 }
 
 fn work(job: *Job, w: *Worker) void {
+    var matcher = job.query.regexMatcher();
+    const regex = if (matcher) |*m| m else null;
     while (!job.canceled.load(.monotonic)) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.chunks.len) return;
-        if (job.query.isRanked()) searchChunk(job, w, c, true) else searchChunk(job, w, c, false);
+        if (job.query.isRanked()) searchChunk(job, w, c, true, null) else searchChunk(job, w, c, false, regex);
     }
 }
 
@@ -331,7 +333,7 @@ fn regexCandidates(chunk: *const Chunk, count: u32, re: *const match.Regex) ?Wor
     return words;
 }
 
-fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
+fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*match.Regex.Matcher) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
     const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
@@ -397,7 +399,9 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
             const line = chunk.line(pos);
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
             if (!ranked) {
-                if (job.query.findRange(line) == null) continue;
+                if (regex) |m| {
+                    if (!m.matches(line)) continue;
+                } else if (job.query.findRange(line) == null) continue;
                 found |= @as(u64, 1) << bit;
                 const hit: Hit = .init(0, 0, index);
                 if (hit.rank() < floor) continue;
