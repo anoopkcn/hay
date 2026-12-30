@@ -139,7 +139,9 @@ hay main < messages.txt
 
 ### Picker keys
 
-The prompt shows the input source and matching mode. A count of `2/23` means that two of the 23 files or lines match the query. A `+` marks each item you select with Tab. The prompt counts all marked items, including those hidden by the current query. The picker hides shortcut hints in small windows.
+The right side of the prompt shows the number of marked items, the match count and the flags that set the search mode, such as `-zi`. A literal search of file contents or stdin has no flags to show. A count of `2/23` means that two of the 23 files or lines match the query. A `+` marks each item you select with Tab. The marked count includes items hidden by the current query. In a narrow window the prompt drops the flags first, then the match count.
+
+An ellipsis shows where a line is cut. Content matches are listed without their indentation, and Enter prints them unchanged.
 
 | Key | Action |
 |---|---|

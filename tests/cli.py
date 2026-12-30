@@ -94,22 +94,18 @@ class Cli(unittest.TestCase):
         self.wait_for(b"line3")
         self.accept(b"\x1b[6~", b"line4\n")
 
-    def test_picker_hints_and_page_size_follow_terminal_size(self):
+    def test_picker_page_size_follows_terminal_size(self):
         self.start("-p", rows=4, env=color_env(NO_COLOR="1"))
         self.feed(b"".join(b"line%d\n" % i for i in range(20)))
         screen = self.wait_for(b"line2")
-        self.assertIn(b"Stdin", screen)
-        self.assertIn(b"literal", screen)
-        self.assertNotIn(b"Tab mark", screen)
-        self.resize(24, 38)
-        self.assertNotIn(b"Tab mark", self.wait_for(b"line8"))
+        self.assertNotIn(b"line3", screen)
+        self.assertNotIn(b"literal", screen)
         self.resize(24)
-        screen = self.wait_for(b"line6")
-        self.assertIn(b"Tab mark", screen)
-        self.assertIn(b"Enter print", screen)
-        self.assertIn(b"Esc cancel", screen)
-        self.assertNotIn(b"line7", screen)
-        self.accept(b"\x1b[6~", b"line7\n")
+        screen = self.wait_for(b"line8")
+        self.assertNotIn(b"line9", screen)
+        self.assertNotIn(b"Enter print", screen)
+        self.assertNotIn("─".encode(), screen)
+        self.accept(b"\x1b[6~", b"line9\n")
 
     def test_blocked_output(self):
         self.start("-p")
@@ -216,23 +212,29 @@ class Cli(unittest.TestCase):
             (root / "README").touch()
             self.start("-fzp", "mnz", "--in", "src", cwd=tmp, env=color_env(NO_COLOR="1"))
             screen = self.wait_for(b"src/main.zig")
-            self.assertIn("Files  ›  mnz".encode(), screen)
-            self.assertIn(b"fuzzy", screen)
+            self.assertIn("❯ mnz".encode(), screen)
+            self.assertIn(b"-fz", screen)
             self.assertIn(b"1/2", screen)
             os.write(self.master, b"\t")
             self.wait_for(b"1 marked")
             os.write(self.master, b"q")
             screen = self.wait_for(b"No matches. Enter prints the marked selection.")
-            self.assertIn(b"0/2   1 marked", screen)
+            self.assertRegex(screen, rb"1 marked\x1b\[0m   \x1b\[2m0/2\x1b\[0m   -fz")
             self.accept(b"", b"src/main.zig\n")
 
     def test_history_picker(self):
         self.start("-Rp", "git", env=color_env(NO_COLOR="1"))
         self.feed(b"git status\nls\n")
-        screen = self.wait_for(b"git status")
-        self.assertIn(b"History", screen)
-        self.assertIn(b"fuzzy", screen)
+        self.assertIn(b"-R", self.wait_for(b"git status"))
         self.accept(b"", b"git status\n")
+
+    def test_history_picker_with_numbers(self):
+        self.start("-Rp", "git", env=color_env())
+        self.feed(b"  101  git status\n   99* ls\n   98  git log\n")
+        screen = self.wait_for(b" log")
+        self.assertIn(b"101  \x1b[0m\x1b[1m\x1b[39m\x1b[32mgit\x1b[39m status", screen)
+        self.assertIn(b"\x1b[2m98   \x1b[0m", screen)
+        self.accept(b"", b"  101  git status\n")
 
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,7 +272,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("first\n  readConfig(value)\n")
             self.start("-pz", "rdcfg", terminal_stdin=True, cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"target:2:   readConfig")
+            self.wait_for(b"target:2  ")
             self.accept(b"", b"target:2:3:  readConfig(value)\n")
 
     def test_file_picker(self):
@@ -280,14 +282,14 @@ class Cli(unittest.TestCase):
             (root / "init.lua").write_text("first\n  myText()\n")
             (root / "other.lua").write_text("mytext\n")
             self.start("--in", "nvim/init.lua", "-pi", "mytext", cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"nvim/init.lua:2:   myText()")
+            self.wait_for(b"myText()")
             self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
 
     def test_file_picker_with_empty_query(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "init.lua").write_text("first\n  myText()\n")
             self.start("--in", "init.lua", "-zp", cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"init.lua:1: first")
+            self.wait_for(b"init.lua:2  ")
             self.accept(b"mtxt", b"init.lua:2:3:  myText()\n")
 
     def test_directory_grep_picker(self):
@@ -297,7 +299,7 @@ class Cli(unittest.TestCase):
             (root / "init.lua").write_text("first\n  myText()\n")
             (Path(tmp) / "other.lua").write_text("mytext\n")
             self.start("-p", "--in", "nvim", "myText", cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"nvim/init.lua:2:   myText()")
+            self.wait_for(b"myText()")
             self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
 
     def test_grep_query_named_like_a_directory(self):
@@ -305,7 +307,7 @@ class Cli(unittest.TestCase):
             (Path(tmp) / "nvim").mkdir()
             (Path(tmp) / "config").write_text("use nvim\n")
             self.start("-p", "nvim", terminal_stdin=True, cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"config:1: use nvim")
+            self.wait_for(b"config:1  ")
             self.accept(b"", b"config:1:5:use nvim\n")
 
     def test_regex_picker(self):
@@ -323,10 +325,9 @@ class Cli(unittest.TestCase):
             (Path(tmp) / "target").write_text("   abcd\n  other\n")
             self.start("-pe", "a[b-d]+$", terminal_stdin=True, cwd=tmp, env=color_env())
             screen = self.wait_for(b"\x1b[32mabcd\x1b[39m")
-            self.assertIn(b"Text", screen)
-            self.assertIn(b"regex", screen)
+            self.assertIn(b"-e", screen)
             self.assertIn(b"1/2", screen)
-            self.assertIn(b"\x1b[2mtarget:1: ", screen)
+            self.assertIn(b"target:1  \x1b[0m", screen)
             self.accept(b"\t\x15$\x1b[B\t", b"target:1:4:   abcd\ntarget:2:8:  other\n")
 
     def test_literal_picker(self):
@@ -504,7 +505,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("   alpha\n  beta\n")
             self.start("-p", "alp", terminal_stdin=True, cwd=tmp, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"target:1:    alpha")
+            self.wait_for(b"target:1  ")
             self.accept(b"\t\x15bet\t", b"target:1:4:   alpha\ntarget:2:3:  beta\n")
 
     def test_grep_preview(self):
@@ -873,7 +874,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "notes").write_text("first\n  main here\n")
             self.start("-p", cwd=tmp, terminal_stdin=True, env=color_env(NO_COLOR="1"))
-            self.wait_for(b"notes:1: first")
+            self.wait_for(b"notes:1  ")
             self.accept(b"main", b"notes:2:3:  main here\n")
 
     def test_query_is_never_a_search_root(self):
