@@ -25,9 +25,9 @@ Both tools printed the same 28,166 lines. Times are medians of 10 local runs on 
 
 ## How hay compares with rg and fzf
 
-| Task | hay (current source) | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | [fzf](https://github.com/junegunn/fzf) |
+| Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | [fzf](https://github.com/junegunn/fzf) |
 |---|---|---|---|
-| Pick a file under `src/` | `hay --files -pd src` | `rg --files src` lists paths | `fzf --walker-root=src` |
+| Pick a file under `src/` | `hay --files src` | `rg --files src` lists paths | `fzf --walker-root=src` |
 | Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` prints matching lines | `rg -n 'fn main' src \| fzf` lets you pick from rg's matches |
 | Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` | `fzf -e +x +i +s -f main` |
 | Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking | `fzf -f srcmain` |
