@@ -1,6 +1,6 @@
 # hay
 
-`hay` is an extremely fast command-line search tool. it is 6 times faster than `rg` 
+`hay` is an extremely fast command-line search tool. it is up to 10 times faster than `rg` 
 
 ```sh
 hay main
@@ -17,11 +17,11 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 
 ## Performance
 
-| Benchmark | rg 16.0.0 | Hay 0.7.0 |
+| Benchmark | rg 16.0.0 | Hay 0.8.0 |
 |---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684) | 24.04 ms | 3.77 ms |
+| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684) | 25.28 ms | 2.54 ms |
 
-Both tools printed the same 28,166 lines. Times are medians of 10 local runs on a 12-core Apple M6 with the log redirected to stdin and output sent to `/dev/null`. Hay could use all 12 cores.
+Both tools printed the same 28,166 lines. Times are medians of 200 local runs on a 12-core Apple M6 with the log redirected to stdin and output sent to `/dev/null`. A small C program started each process and alternated between the tools. This was the middle of three sets of runs, in which Hay was 9.6 to 10.0 times faster. Hay could use all 12 cores.
 
 ## How hay compares with rg
 
