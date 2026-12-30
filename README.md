@@ -1,8 +1,10 @@
 # hay
 
 `hay` is an extremely fast command-line search tool. Like `rg` but faster.
-`hay` also includes a fuzzy picker for files and lines, and it can search the shell history. Like `fzf` but faster.
-`hay` also find entries in your file system. Like `fd` but faster.
+
+`hay` is a fuzzy picker for files and lines, and it can search the shell history. Like `fzf` but faster.
+
+`hay` is a finder for entries in your file system. Like `fd` but faster.
 
 ```sh
 hay 'main'
