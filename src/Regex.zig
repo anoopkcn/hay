@@ -384,7 +384,7 @@ pub const Locator = struct {
     matcher: Matcher,
     starts: Dfa = .{ .floating = false },
     backward: Backward = .{},
-    backward_first: bool = false,
+    backward_first: ?bool = null,
 
     pub fn find(l: *Locator, line: []const u8) ?Match {
         const re = l.matcher.re;
@@ -395,9 +395,12 @@ pub const Locator = struct {
 
     pub fn start(l: *Locator, line: []const u8) ?usize {
         const re = l.matcher.re;
-        if (l.backward_first) {
+        if (l.backward_first == null) {
+            l.backward_first = re.len <= 64 and re.prefix_len == 0 and !re.anchored and re.fixed == .no and Backward.endsEarly(re);
+        }
+        if (l.backward_first.?) {
             if (l.backward.leftmost(re, line, 0)) |found| {
-                l.backward_first = if (found) |pos| pos >= near else false;
+                l.backward_first = if (found) |pos| pos >= near else l.backward.ends_early;
                 return found;
             }
             l.backward_first = false;
@@ -657,6 +660,7 @@ const Backward = struct {
     const bit = Dfa.bit;
     const limit = Dfa.limit;
     const unknown = limit;
+    const done = limit + 1;
     const hit = 128;
     const non_ascii = Dfa.non_ascii;
     const beginning = 129;
@@ -672,9 +676,23 @@ const Backward = struct {
     transitions: [limit][non_ascii]u8 = undefined,
     count: u8 = 0,
     full: bool = false,
+    ends_early: bool = false,
+
+    fn endsEarly(re: *const Regex) bool {
+        for ([_]After{ .word, .cr, .other }) |after| {
+            for ([_]u8{ beginning, 'a', '\r', ' ' }) |c| {
+                const live = reachable(re, .{ .nodes = 0, .after = after }, c);
+                if (live & bit(re.start) != 0 or leadingTo(re, live) != 0) return false;
+            }
+        }
+        return true;
+    }
 
     fn leftmost(b: *Backward, re: *const Regex, line: []const u8, first: usize) ??usize {
-        if (b.count == 0) _ = b.intern(.{ .nodes = 0, .after = .end });
+        if (b.count == 0) {
+            _ = b.intern(.{ .nodes = 0, .after = .end });
+            b.ends_early = endsEarly(re);
+        }
         if (b.full) return null;
         var best: ?usize = null;
         var state: u8 = 0;
@@ -702,6 +720,7 @@ const Backward = struct {
             }
             if (next & hit != 0) best = end;
             state = next & ~@as(u8, hit);
+            if (state == done) return best;
         }
         if (pos == 0 and first == 0) {
             const starts = &b.states[state].starts_line;
@@ -720,7 +739,7 @@ const Backward = struct {
             if (re.nodes[id].consumes(re, c)) nodes |= bit(id);
         }
         const after: After = if (!re.looks_ahead) .other else if (isWord(c)) .word else if (c == '\r') .cr else .other;
-        var next = b.intern(.{ .nodes = nodes, .after = after });
+        var next = if (nodes == 0 and b.ends_early) done else b.intern(.{ .nodes = nodes, .after = after });
         if (b.full) return null;
         if (live & bit(re.start) != 0) next |= hit;
         return next;
@@ -1166,6 +1185,18 @@ test "reading a line backward finds where the first match starts" {
             located += 1;
         }
         try std.testing.expect(located > 50);
+    }
+}
+
+test "a backward scan ends early only when the match must reach the end of the line" {
+    var re: Regex = .{};
+    for ([_]struct { []const u8, bool }{
+        .{ "\\w+$", true },   .{ "[a-z]+[0-9]?$", true }, .{ "(a|b)$", true },        .{ "\\b[a-z]+$", true },
+        .{ "[a-z]+", false }, .{ "(a|b$)", false },       .{ "(?Rm)[a-z]+$", false }, .{ "[a-z]\\b", false },
+        .{ "a*", false },     .{ "[a-z]*$", true },       .{ "\\B", false },          .{ "([a-z]|$)+", false },
+    }) |case| {
+        try re.compile(case[0], false);
+        try std.testing.expectEqual(case[1], Backward.endsEarly(&re));
     }
 }
 
