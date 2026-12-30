@@ -796,22 +796,24 @@ fn scoreRow(
 
 /// Scores a fixed alignment by the same rules as the scoring pass.
 fn scorePositions(hay: []const u8, positions: []const u32) u32 {
-    var score: u32 = 0;
-    var run: u32 = 0;
-    for (positions, 0..) |p, i| {
+    return scoreFrom(hay, positions[0], positions[1..]);
+}
+
+fn scoreFrom(hay: []const u8, first: u32, rest: []const u32) u32 {
+    var prev = first;
+    var run: u32 = bonusAt(hay, first);
+    var score = score_match + 2 * run;
+    for (rest) |p| {
         const bonus: u32 = bonusAt(hay, p);
-        if (i == 0) {
-            score = score_match + 2 * bonus;
-            run = bonus;
-        } else if (p == positions[i - 1] + 1) {
-            const fresh = bonus >= bonus_boundary and bonus > run;
-            if (fresh) run = bonus;
-            score += score_match + if (fresh) bonus else @max(bonus, run, bonus_consecutive);
+        if (p == prev + 1) {
+            if (bonus >= bonus_boundary and bonus > run) run = bonus;
+            score += score_match + @max(bonus, run, bonus_consecutive);
         } else {
-            const penalty = gap_start + gap_extend * (p - positions[i - 1] - 2);
+            const penalty = gap_start + gap_extend * (p - prev - 2);
             score = (score -| penalty) + score_match + bonus;
             run = bonus;
         }
+        prev = p;
     }
     return score;
 }
@@ -886,6 +888,15 @@ fn boundTerm(t: *const Term, span: *const Span, bonus: u32) u32 {
     return bound;
 }
 
+fn winningRunStart(t: *const Term, hay: []const u8, span: *const Span) ?u32 {
+    const start = span.end - t.len;
+    if (span.first[0] == start) return start;
+    if (span.first[1] != start + 1 or !t.eql(0, hay[start])) return null;
+    const best_after_gap = maxTermScore(1, max_bonus) - gap_start;
+    if (maxTermScore(1, bonusAt(hay, start)) < best_after_gap) return null;
+    return start;
+}
+
 /// Scores one term against a line whose file name starts at `name_start`.
 /// Assumes the line passed `locateTerm` into `span`. `end_known` says that
 /// `span.end` is set already.
@@ -903,9 +914,9 @@ fn scoreTerm(
     if (prefix) |row| row.len = 0;
     if (t.len == 1) return scoreSingle(t, hay, span.first[0], name_start);
     if (!end_known) findEnd(t, hay, span);
-    if (span.end - span.first[0] == t.len) {
+    if (winningRunStart(t, hay, span)) |start| {
         return .{
-            .score = scorePositions(hay, span.first[0..t.len]),
+            .score = scoreFrom(hay, start, span.first[1..t.len]),
             .in_name = span.end > name_start,
         };
     }
@@ -1464,6 +1475,21 @@ test "the best alignment is found, not the first" {
     const spread = testScore("abc", "xaxbxc").?;
     const both = testScore("abc", "xaxbxc_abc").?;
     try testing.expect(both > spread);
+}
+
+test "a fixed suffix skips the scoring pass only when the adjacent start wins" {
+    var matcher: Matcher = .{};
+    const q = Query.parse("main");
+    const lines = [_][]const u8{ "m/Main.zig", "m main", "mmain", "m/xain", "main/main", "m/ma-in" };
+    for (lines, [_]usize{ 0, 0, 1, 1, 1, 1 }) |line, passes| {
+        const expected = matcher.scoreReference(&q, line).?;
+        try testing.expectEqual(expected, matcher.score(&q, line).?);
+        try testing.expect(matcher.locate(&q, line));
+        _ = matcher.boundLocated(&q, line, lineMask(line));
+        var row: PrefixScores = .{};
+        try testing.expectEqual(expected, matcher.scoreCached(&q, line, true, &row, false));
+        try testing.expectEqual(passes, matcher.takeScoringPassCount());
+    }
 }
 
 test "positions give the alignment that was scored" {
