@@ -897,6 +897,7 @@ fn scoreTerm(
     name_start: usize,
     s: *Scratch,
     prefix: ?*PrefixScores,
+    comptime count_passes: bool,
 ) Scored {
     const previous = if (prefix) |row| row.* else PrefixScores{};
     if (prefix) |row| row.len = 0;
@@ -917,7 +918,7 @@ fn scoreTerm(
             .in_name = positions[t.len - 1] >= name_start,
         };
     }
-    s.scoring_passes +%= 1;
+    if (count_passes) s.scoring_passes += 1;
     if (previous.usable()) return previous.extend(prefix.?, t, hay, span, name_start);
     fillWindow(t, hay, span.first[0], span.end, s);
     if (t.continuations == 0) {
@@ -994,13 +995,12 @@ pub const Matcher = struct {
         return base + if (exact) nameBonus(base, true) else nameBonus(in_name, false);
     }
 
-    pub fn scoreCached(self: *Matcher, q: *const Query, hay: []const u8, bounded: bool, row: *PrefixScores, reuse: bool) u32 {
+    pub fn scoreCached(self: *Matcher, q: *const Query, hay: []const u8, bounded: bool, row: ?*PrefixScores, reuse: bool) u32 {
         assert(q.len == 1 and q.terms[0].len >= 2 and q.terms[0].continuations == 0);
         const path = pathOf(hay);
         const name_start = nameStartFor(q, path);
-        var scores = if (reuse) row.* else PrefixScores{};
-        const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, &self.scratch, &scores);
-        row.* = scores;
+        if (!reuse and row != null) row.?.len = 0;
+        const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, &self.scratch, row, true);
         if (q.history or q.content) return value.score;
         return value.score + fileNameBonus(q, path, name_start, &.{value}, value.score);
     }
@@ -1014,7 +1014,7 @@ pub const Matcher = struct {
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
-            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch, null);
+            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch, null, false);
             base += term_scored.score;
         }
         if (q.history or q.content) return base;
@@ -1526,7 +1526,7 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         var span: Span = .{};
         const split = rand.uintLessThan(usize, len + 1);
         const got: ?Scored = if (locateTerm(t, p.line(), &span))
-            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch, null)
+            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch, null, false)
         else
             null;
         try testing.expectEqual(want, if (got) |scored| scored.score else null);
@@ -1702,6 +1702,21 @@ test "vector tails stop at every line boundary" {
         try testing.expectEqual(len / 2, matcher.spans[0].last[1]);
         try testing.expectEqual(len / 2 - 1, matcher.spans[0].last[0]);
     }
+}
+
+test "only cache sampling and saving count scoring passes" {
+    var matcher: Matcher = .{};
+    const q = Query.parse("mn");
+    const line = "main.zig";
+    const expected = matcher.score(&q, line).?;
+    try testing.expectEqual(0, matcher.takeScoringPassCount());
+    try testing.expect(matcher.locate(&q, line));
+    try testing.expectEqual(expected, matcher.scoreCached(&q, line, false, null, false));
+    try testing.expectEqual(1, matcher.takeScoringPassCount());
+    var row: PrefixScores = .{};
+    try testing.expectEqual(expected, matcher.scoreCached(&q, line, false, &row, false));
+    try testing.expectEqual(1, matcher.takeScoringPassCount());
+    try testing.expect(row.usable());
 }
 
 test "ambiguous or incomplete rows cannot be reused" {

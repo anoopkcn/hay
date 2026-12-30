@@ -417,7 +417,10 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime literal: bool) void {
                 const value = w.matcher.scoreCached(job.query, line, bounded, row, reuse);
                 if (row.usable()) cached |= flag;
                 break :score value;
-            } else w.matcher.scoreLocated(job.query, line, bounded);
+            } else if (sample != null and word < ScoreCache.sample_words)
+                w.matcher.scoreCached(job.query, line, bounded, null, false)
+            else
+                w.matcher.scoreLocated(job.query, line, bounded);
             const hit: Hit = .init(score, len, index);
             if (floor != 0 and Hit.better(job.store, @bitCast(floor), hit)) continue;
             batch[w.batch_len] = hit;
