@@ -425,7 +425,7 @@ pub const Filter = struct {
     };
 
     fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8) !void {
-        var lines = s.query.candidateLines(&state.selector, data);
+        var lines = match.Query.candidateLines(if (state.locator) |*l| &l.matcher else null, &state.selector, data);
         const out = &state.output.writer;
         defer if (state.locked) {
             state.locked = false;

@@ -598,14 +598,14 @@ const LineFilter = struct {
             try self.out.writeAll(data);
         } else if (self.regex) |*matcher| {
             const re = matcher.dfa.re;
-            var lines = re.candidateLines(&self.selector, data);
+            var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;
             while (lines.next()) |line| {
                 if (self.color) {
                     const span = re.find(line) orelse continue;
                     try self.query.writeLine(line, span, self.out, true);
                 } else {
-                    if (!matcher.matches(line)) continue;
+                    if (!lines.confirmed() and !matcher.matches(line)) continue;
                     try self.out.writeAll(data[lines.start..lines.end]);
                 }
                 found = true;

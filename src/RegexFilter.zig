@@ -1,6 +1,8 @@
 const RegexFilter = @This();
 const std = @import("std");
 const literal = @import("literal.zig");
+const Lanes = @import("RegexLanes.zig");
+const Regex = @import("Regex.zig");
 
 const max_probes = 4;
 pub const Probe = literal.Choices;
@@ -204,19 +206,34 @@ pub const Selector = struct {
 
 pub const Lines = struct {
     data: []const u8,
-    probe: ?*const Probe,
-    fold: bool,
+    probe: ?*const Probe = null,
+    matcher: ?*Regex.Matcher = null,
+    fold: bool = false,
     start: usize = 0,
     end: usize = 0,
     number: usize = 0,
 
     pub fn next(it: *Lines) ?[]const u8 {
         if (it.end == it.data.len) return null;
+        if (it.matcher) |m| {
+            if (Lanes.next(m, it.data, it.end)) |line| {
+                it.start = line.start;
+                it.end = line.end + 1;
+                return it.data[line.start..line.end];
+            }
+            it.end = m.progress.end;
+            it.matcher = null;
+            if (it.end == it.data.len) return null;
+        }
         const rest = it.data[it.end..];
         const at = if (it.probe) |p| p.find(rest, it.fold) orelse return null else 0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);
         it.end += std.mem.findScalarPos(u8, rest, at, '\n').? + 1;
         return it.data[it.start .. it.end - 1];
+    }
+
+    pub fn confirmed(it: *const Lines) bool {
+        return it.matcher != null;
     }
 
     pub fn nextNumbered(it: *Lines) ?[]const u8 {

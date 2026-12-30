@@ -289,9 +289,8 @@ pub const Query = struct {
         return q.len != 0;
     }
 
-    pub fn candidateLines(q: *const Query, selector: *Regex.Filter.Selector, data: []const u8) Regex.Filter.Lines {
-        if (q.regex) |re| return re.candidateLines(selector, data);
-        return .{ .data = data, .probe = null, .fold = false };
+    pub fn candidateLines(matcher: ?*Regex.Matcher, selector: *Regex.Filter.Selector, data: []const u8) Regex.Filter.Lines {
+        return if (matcher) |m| Regex.candidateLines(m, selector, data) else .{ .data = data };
     }
 
     pub fn regexMatcher(q: *const Query) ?Regex.Matcher {

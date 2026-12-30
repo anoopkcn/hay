@@ -496,12 +496,12 @@ const Page = struct {
 
     pub fn scoreFile(p: *Page, matcher: *match.Matcher, path: []const u8, data: []const u8) !void {
         var selector: match.Regex.Filter.Selector = .{};
-        var lines = p.query.candidateLines(&selector, data);
         var regex = p.query.regexMatcher();
+        var lines = match.Query.candidateLines(if (regex) |*m| m else null, &selector, data);
         while (lines.nextNumbered()) |line| {
             if (p.canceled.load(.monotonic)) return;
             const score = if (regex) |*m| matched: {
-                if (!m.matches(line)) continue;
+                if (!lines.confirmed() and !m.matches(line)) continue;
                 break :matched @as(u32, 0);
             } else matcher.score(p.query, line) orelse continue;
             if (score < p.floor.load(.monotonic)) continue;

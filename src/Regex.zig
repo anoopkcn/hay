@@ -7,6 +7,7 @@ const decode = Syntax.decode;
 const Range = Syntax.Range;
 pub const Filter = @import("RegexFilter.zig");
 const States = @import("RegexStates.zig");
+const Lanes = @import("RegexLanes.zig");
 const Set = States.Set;
 const State = States.State;
 const Context = States.Context;
@@ -138,7 +139,7 @@ fn splitClasses(re: *Regex, members: *const [128]bool) void {
     }
 }
 
-fn wideColumn(re: *const Regex) usize {
+pub fn wideColumn(re: *const Regex) usize {
     return re.class_count;
 }
 
@@ -419,6 +420,8 @@ fn openingBytes(re: *const Regex) ?[256]bool {
 
 pub const Matcher = struct {
     dfa: Dfa,
+    lanes: Lanes = undefined,
+    progress: Lanes.Progress = .{},
 
     pub fn init(re: *const Regex) Matcher {
         return .{ .dfa = .{ .re = re } };
@@ -435,8 +438,11 @@ pub const Matcher = struct {
     }
 };
 
-pub fn candidateLines(re: *const Regex, selector: *Filter.Selector, data: []const u8) Filter.Lines {
-    return .{ .data = data, .probe = selector.choose(&re.filter, data, re.fold), .fold = re.fold };
+pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []const u8) Filter.Lines {
+    const re = matcher.dfa.re;
+    const probe = selector.choose(&re.filter, data, re.fold);
+    const several = probe == null and Lanes.begin(&matcher.progress, data.len);
+    return .{ .data = data, .probe = probe, .matcher = if (several) matcher else null, .fold = re.fold };
 }
 
 pub const Locator = struct {
@@ -452,7 +458,7 @@ pub const Locator = struct {
 
     pub fn init(re: *const Regex) Locator {
         return .{
-            .matcher = .init(re),
+            .matcher = .{ .dfa = .{ .re = re }, .progress = .{ .locating = true } },
             .starts = .{ .re = re, .floating = false },
             .backward = .{ .re = re },
         };
@@ -522,7 +528,7 @@ pub const Locator = struct {
     }
 };
 
-const Dfa = struct {
+pub const Dfa = struct {
     const wide = 128;
     const eof = 129;
     const max_stops = 3;
@@ -542,8 +548,10 @@ const Dfa = struct {
     gave_up: bool = false,
     floating: bool = true,
     unread: usize = 0,
+    walked: usize = 0,
+    version: usize = 0,
 
-    fn prepare(d: *Dfa) bool {
+    pub fn prepare(d: *Dfa) bool {
         const re = d.re;
         if (re.len > States.max_nodes or d.gave_up) return false;
         if (!d.ready) {
@@ -575,7 +583,39 @@ const Dfa = struct {
         return id;
     }
 
+    pub fn learn(d: *Dfa, line: []const u8) ?bool {
+        if (!d.prepare()) return null;
+        const re = d.re;
+        const root = d.roots.get(.edge);
+        var state = root;
+        var pos: usize = 0;
+        while (pos < line.len) {
+            const ascii = line[pos] < wide;
+            if (!ascii and !re.ascii_only) return null;
+            const c = if (ascii) line[pos] else wide;
+            const column = if (ascii) re.classes[c] else re.wideColumn();
+            pos += if (ascii) 1 else decode(line[pos..]).len;
+            var next = d.states.table[state + column];
+            if (next == States.unknown) next = d.step(state, column, c) orelse return null;
+            state = switch (next) {
+                States.matched => return true,
+                States.dead => return false,
+                States.restart => root,
+                else => next & ~@as(u16, States.flag),
+            };
+        }
+        return d.endsMatched(d.states.index(state));
+    }
+
+    pub fn endsMatched(d: *Dfa, i: usize) bool {
+        const state: u16 = @intCast(i << d.states.shift);
+        const column = d.re.eofColumn();
+        const next = d.states.table[state + column];
+        return (if (next == States.unknown) d.step(state, column, eof).? else next) == States.matched;
+    }
+
     fn step(d: *Dfa, from: u16, column: usize, c: u8) ?u16 {
+        d.version += 1;
         d.states.steps += 1;
         const state = d.states.get(from);
         const next: u16 = switch (d.follow(&state, c)) {
@@ -697,10 +737,12 @@ const Dfa = struct {
                 state = next;
             } else {
                 d.states.scanned += block.len;
+                d.walked += block.len;
                 rest = rest[block.len..];
                 continue;
             };
             d.states.scanned += at + 1;
+            d.walked += at + 1;
             d.unread = rest.len - at;
             const c = rest[at];
             const ascii = c < wide;
@@ -731,10 +773,7 @@ const Dfa = struct {
             }
         }
         d.unread = 0;
-        const column = re.eofColumn();
-        var next = table[state + column];
-        if (next == States.unknown) next = d.step(state, column, eof).?;
-        return next == States.matched;
+        return d.endsMatched(d.states.index(state));
     }
 };
 
@@ -1097,11 +1136,12 @@ test "the prefilter can change required strings as the input changes" {
     var selector: Filter.Selector = .{};
     const gap: [1024 * 1024]u8 = @splat('\n');
     const first = "svc-20 ms=100\nsvc-10 ms=900\n" ++ &gap;
-    var lines_a = re.candidateLines(&selector, first);
+    var matcher: Matcher = .init(&re);
+    var lines_a = candidateLines(&matcher, &selector, first);
     try std.testing.expectEqualStrings("svc-10 ms=900", lines_a.next().?);
     try std.testing.expect(lines_a.next() == null);
     const second = "ms=800\nms=900\nsvc-12 ms=833\n";
-    var lines_b = re.candidateLines(&selector, second);
+    var lines_b = candidateLines(&matcher, &selector, second);
     try std.testing.expectEqualStrings("svc-12 ms=833", lines_b.next().?);
     try std.testing.expect(lines_b.next() == null);
 }
@@ -1146,10 +1186,11 @@ test "the prefilter turns itself off when most lines have the required text" {
     for (0..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "ms=1\n");
     const crowded = data[0 .. data.len / 5 * 5];
     var selector: Filter.Selector = .{};
-    try std.testing.expectEqual(null, re.candidateLines(&selector, crowded).probe);
+    var matcher: Matcher = .init(&re);
+    try std.testing.expectEqual(null, candidateLines(&matcher, &selector, crowded).probe);
     for (data.len / 25..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "xxxx\n");
-    try std.testing.expect(re.candidateLines(&selector, crowded).probe != null);
-    try std.testing.expect(re.candidateLines(&selector, "ms=1\nms=2\n").probe != null);
+    try std.testing.expect(candidateLines(&matcher, &selector, crowded).probe != null);
+    try std.testing.expect(candidateLines(&matcher, &selector, "ms=1\nms=2\n").probe != null);
 }
 
 test "filtered lines and boolean searches agree with the first match" {
@@ -1180,11 +1221,24 @@ test "filtered lines and boolean searches agree with the first match" {
             var re: Regex = .{};
             try re.compile(pattern, fold);
             var selector: Filter.Selector = .{};
-            var filtered = re.candidateLines(&selector, &input);
+            var scanner: Matcher = .init(&re);
+            var filtered = candidateLines(&scanner, &selector, &input);
             var matcher: Matcher = .init(&re);
             var locator: Locator = .init(&re);
             var expected = std.mem.splitScalar(u8, input[0 .. input.len - 1], '\n');
             var number: usize = 0;
+            if (filtered.probe == null) {
+                while (expected.next()) |line| {
+                    number += 1;
+                    if (re.find(line) == null) continue;
+                    var found = filtered.nextNumbered().?;
+                    while (!filtered.confirmed() and !matcher.matches(found)) found = filtered.nextNumbered().?;
+                    try std.testing.expectEqual(number, filtered.number);
+                    try std.testing.expectEqualSlices(u8, line, found);
+                }
+                while (filtered.nextNumbered()) |line| try std.testing.expect(!filtered.confirmed() and !matcher.matches(line));
+                continue;
+            }
             var candidate = filtered.nextNumbered();
             while (expected.next()) |line| {
                 number += 1;
@@ -1422,4 +1476,64 @@ test "a full state table is reused until states cost more than they save" {
     }
     try std.testing.expect(!renewed.dfa.gave_up and renewals != 0);
     try std.testing.expect(strict.dfa.gave_up);
+}
+
+test "reading several lines at once finds the same lines in the same order" {
+    var prng: std.Random.DefaultPrng = .init(17);
+    const random = prng.random();
+    const data = try std.testing.allocator.alloc(u8, 400 * 1024);
+    defer std.testing.allocator.free(data);
+    const pieces = [_][]const u8{ "a", "b", "ab", "x9", "_", " ", "-", "foo", "12", "\n", "\n", "\r", "aaaaaaaaaaaaaaaaaaaaaaaaaa" };
+    for ([_]struct { usize, []const []const u8 }{
+        .{ 0, &.{} },
+        .{ 300, &.{ "é", "猫", "🚀" } },
+        .{ 3000, &.{ "é", "\xff", "\xe7\x8c", "\xa9" } },
+        .{ 90_000, &.{"é"} },
+    }) |case| {
+        const rare, const others = case;
+        var len: usize = 0;
+        while (len < data.len) {
+            const odd = rare != 0 and random.uintLessThan(usize, rare) == 0;
+            const choices = if (odd) others else &pieces;
+            const piece = choices[random.uintLessThan(usize, choices.len)];
+            const n = @min(piece.len, data.len - len);
+            @memcpy(data[len..][0..n], piece[0..n]);
+            len += n;
+            if (odd and rare > 10_000) {
+                const long = @min(100_000, data.len - len);
+                @memset(data[len..][0..long], 'a');
+                len += long;
+            }
+        }
+        data[data.len - 1] = '\n';
+        for ([_][]const u8{
+            "\\w+\\s\\w+\\d", "[ab]+$", "^[^x]*$", "(a|b|foo)(_|-)\\d", "\\b\\w{3}\\b", "^$", "[ab].{10}[_-]$", "[^a]\\d+[^b]", "(?R)\\w$", "[ax-z]\\d\\W",
+            "[é_]\\d",
+            "^\\s",
+        }) |pattern| {
+            var re: Regex = .{};
+            try re.compile(pattern, false);
+            var matcher: Matcher = .init(&re);
+            var checker: Matcher = .init(&re);
+            matcher.progress.mode = .lanes;
+            for ([_][]const u8{ data, data[data.len - 5000 ..], data[data.len - 1 ..] }) |part| {
+                _ = Lanes.begin(&matcher.progress, 0);
+                var lines: Filter.Lines = .{ .data = part, .matcher = &matcher };
+                var expected = std.mem.splitScalar(u8, part[0 .. part.len - 1], '\n');
+                var number: usize = 0;
+                var found = lines.nextNumbered();
+                while (expected.next()) |line| {
+                    number += 1;
+                    while (found != null and !lines.confirmed() and !checker.matches(found.?)) found = lines.nextNumbered();
+                    if (!checker.matches(line)) continue;
+                    try std.testing.expectEqual(number, lines.number);
+                    try std.testing.expectEqual(line.ptr, found.?.ptr);
+                    try std.testing.expectEqual(line.len, found.?.len);
+                    found = lines.nextNumbered();
+                }
+                while (found != null and !lines.confirmed() and !checker.matches(found.?)) found = lines.nextNumbered();
+                try std.testing.expectEqual(null, found);
+            }
+        }
+    }
 }
