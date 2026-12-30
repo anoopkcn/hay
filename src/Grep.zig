@@ -290,7 +290,14 @@ fn Readers(comptime Sink: type) type {
                 if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
                 if (pool.sink.keep(path, .from(stat))) return;
             }
-            const file = Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false }) catch return;
+            const handle = std.posix.openat(Io.Dir.cwd().handle, path, .{
+                .ACCMODE = .RDONLY,
+                .CLOEXEC = true,
+                .NOCTTY = true,
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+            }, 0) catch return;
+            const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
             defer file.close(io);
             const stat = file.stat(io) catch return;
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;

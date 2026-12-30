@@ -475,6 +475,16 @@ class Cli(unittest.TestCase):
                         if child.poll() is None:
                             child.kill()
 
+    def test_grep_skips_files_replaced_by_named_pipes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data"
+            path.write_text("needle")
+            with self.session(".", "-gs", "-m", "0", cwd=tmp) as child:
+                self.assertEqual(len(self.session_pages(child, 1, "needle")[-1]["results"]), 1)
+                path.unlink()
+                os.mkfifo(path)
+                self.assertEqual(self.session_pages(child, 2, "need")[-1]["results"], [])
+
     def test_grep_burst(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "data").write_text("read file\n" * 20000 + "last result")
