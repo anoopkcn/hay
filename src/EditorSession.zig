@@ -495,7 +495,8 @@ const Page = struct {
     }
 
     pub fn scoreFile(p: *Page, matcher: *match.Matcher, path: []const u8, data: []const u8) !void {
-        var lines = p.query.candidateLines(data);
+        var selector: match.Regex.Filter.Selector = .{};
+        var lines = p.query.candidateLines(&selector, data);
         var regex = p.query.regexMatcher();
         while (lines.nextNumbered()) |line| {
             if (p.canceled.load(.monotonic)) return;

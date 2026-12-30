@@ -408,6 +408,7 @@ pub const Filter = struct {
     const State = struct {
         output: Io.Writer.Allocating,
         locator: ?match.Regex.Locator,
+        selector: match.Regex.Filter.Selector = .{},
         locked: bool = false,
 
         fn init(gpa: Allocator, query: *const match.Query) State {
@@ -424,7 +425,7 @@ pub const Filter = struct {
     };
 
     fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8) !void {
-        var lines = s.query.candidateLines(data);
+        var lines = s.query.candidateLines(&state.selector, data);
         const out = &state.output.writer;
         defer if (state.locked) {
             state.locked = false;

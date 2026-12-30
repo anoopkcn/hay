@@ -19,7 +19,7 @@ pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, option
 
 fn printLines(lines: []const u8, text: []const u8, out: *Io.Writer, comptime options: Options) !bool {
     var rest = lines;
-    while (find(rest, text, options.ignore_case, null)) |at| {
+    while (find(rest, text, options.ignore_case)) |at| {
         const start = afterLastNewline(rest[0..at]);
         const end = std.mem.findScalarPos(u8, rest, at + text.len, '\n').? + 1;
         const line = rest[start..end];
@@ -35,16 +35,72 @@ fn printLines(lines: []const u8, text: []const u8, out: *Io.Writer, comptime opt
 
 pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
     return switch (ignore_case) {
-        inline else => |fold| find(line, text, fold, null),
+        inline else => |fold| find(line, text, fold),
     };
 }
 
-pub fn firstEither(line: []const u8, text: []const u8, other: []const u8, ignore_case: bool) ?usize {
-    std.debug.assert(text.len == other.len);
-    return switch (ignore_case) {
-        inline else => |fold| find(line, text, fold, other),
+pub const Choices = struct {
+    pub const max_count = 8;
+    pub const max_len = 16;
+
+    texts: [max_count][max_len]u8 = undefined,
+    count: usize = 0,
+    len: usize,
+    first_bytes: Bytes = .{},
+    last_bytes: Bytes = .{},
+
+    const Bytes = struct {
+        values: [max_count]u8 = undefined,
+        count: usize = 0,
+
+        fn add(b: *Bytes, byte: u8) void {
+            if (std.mem.findScalar(u8, b.values[0..b.count], byte) != null) return;
+            @memset(b.values[b.count..], byte);
+            b.count += 1;
+        }
     };
-}
+
+    pub fn add(c: *Choices, text: []const u8, ignore_case: bool) void {
+        const copy = &c.texts[c.count];
+        for (copy[0..c.len], text) |*to, from| to.* = if (ignore_case) std.ascii.toLower(from) else from;
+        for (c.texts[0..c.count]) |*other| if (std.mem.eql(u8, other[0..c.len], copy[0..c.len])) return;
+        c.count += 1;
+        c.first_bytes.add(copy[0]);
+        c.last_bytes.add(copy[c.len - 1]);
+    }
+
+    pub fn comparisons(c: *const Choices) usize {
+        return c.first_bytes.count + c.last_bytes.count;
+    }
+
+    pub fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
+        const text = c.texts[0][0..c.len];
+        if (c.count == 1) return first(bytes, text, ignore_case);
+        const others = c.texts[1..if (c.differOnlyAtEnd()) 1 else c.count];
+        inline for (.{ 1, 2, 4, 8 }) |firsts| if (c.first_bytes.count <= firsts) {
+            inline for (.{ 1, 2, 4, 8 }) |lasts| if (c.last_bytes.count <= lasts) {
+                const needle: Needle(firsts, lasts) = .{
+                    .text = text,
+                    .others = others,
+                    .first_bytes = c.first_bytes.values[0..firsts].*,
+                    .last_bytes = c.last_bytes.values[0..lasts].*,
+                };
+                return switch (ignore_case) {
+                    inline else => |fold| search(bytes, needle, fold),
+                };
+            };
+        };
+        unreachable;
+    }
+
+    fn differOnlyAtEnd(c: *const Choices) bool {
+        if (c.len == 1) return true;
+        for (c.texts[1..c.count]) |*other| {
+            if (!std.mem.eql(u8, other[0 .. c.len - 1], c.texts[0][0 .. c.len - 1])) return false;
+        }
+        return true;
+    }
+};
 
 pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: usize, ignore_case: bool) !void {
     var highlight: Highlight = .{ .out = out, .line = line };
@@ -68,109 +124,102 @@ pub fn afterLastNewline(bytes: []const u8) usize {
     return if (std.mem.findScalarLast(u8, bytes[0..end], '\n')) |i| i + 1 else 0;
 }
 
+fn Needle(comptime firsts: usize, comptime lasts: usize) type {
+    return struct {
+        text: []const u8,
+        others: []const [Choices.max_len]u8 = &.{},
+        first_bytes: [firsts]u8,
+        last_bytes: [lasts]u8,
+    };
+}
+
 inline fn matchesByte(block: Block, byte: u8, comptime ignore_case: bool) @Vector(width, bool) {
     const mask: u8 = if (ignore_case and std.ascii.isAlphabetic(byte)) 0x20 else 0;
     return (block | @as(Block, @splat(mask))) == @as(Block, @splat(byte | mask));
 }
 
-inline fn equalsEither(candidate: []const u8, a: []const u8, b: []const u8, comptime fold: bool) bool {
-    if (fold) return std.ascii.eqlIgnoreCase(candidate, a) or std.ascii.eqlIgnoreCase(candidate, b);
-    return std.mem.eql(u8, candidate, a) or std.mem.eql(u8, candidate, b);
+inline fn matchesAny(at: [*]const u8, bytes: anytype, comptime ignore_case: bool) @Vector(width, bool) {
+    const block: Block = at[0..width].*;
+    var hits: @Vector(width, bool) = @splat(false);
+    inline for (bytes) |byte| hits |= matchesByte(block, byte, ignore_case);
+    return hits;
 }
 
-inline fn find(bytes: []const u8, text: []const u8, comptime ignore_case: bool, other: ?[]const u8) ?usize {
-    const alt = other orelse {
-        if (!ignore_case and text.len == 1) return std.mem.findScalar(u8, bytes, text[0]);
-        return search(bytes, text, text, ignore_case, .one);
-    };
-    const last = text.len - 1;
-    if (last != 0 and std.mem.eql(u8, text[0..last], alt[0..last])) return search(bytes, text, alt, ignore_case, .last_differs);
-    return search(bytes, text, alt, ignore_case, .either);
+inline fn equal(a: []const u8, b: []const u8, comptime ignore_case: bool) bool {
+    return if (ignore_case) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
-const Alternatives = enum { one, last_differs, either };
-
-inline fn candidates(
-    at: [*]const u8,
-    text: []const u8,
-    alt: []const u8,
-    comptime ignore_case: bool,
-    comptime kind: Alternatives,
-) @Vector(width, bool) {
-    const last = text.len - 1;
-    const first_bytes: Block = at[0..width].*;
-    const last_bytes: Block = at[last..][0..width].*;
-    const starts = matchesByte(first_bytes, text[0], ignore_case);
-    const ends = matchesByte(last_bytes, text[last], ignore_case);
-    return switch (kind) {
-        .one => starts & ends,
-        .last_differs => starts & (ends | matchesByte(last_bytes, alt[last], ignore_case)),
-        .either => (starts & ends) |
-            (matchesByte(first_bytes, alt[0], ignore_case) & matchesByte(last_bytes, alt[last], ignore_case)),
-    };
+inline fn find(bytes: []const u8, text: []const u8, comptime ignore_case: bool) ?usize {
+    if (!ignore_case and text.len == 1) return std.mem.findScalar(u8, bytes, text[0]);
+    return search(bytes, Needle(1, 1){
+        .text = text,
+        .first_bytes = .{text[0]},
+        .last_bytes = .{text[text.len - 1]},
+    }, ignore_case);
 }
 
-fn search(
-    bytes: []const u8,
-    text: []const u8,
-    alt: []const u8,
-    comptime ignore_case: bool,
-    comptime kind: Alternatives,
-) ?usize {
+inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: bool) @Vector(width, bool) {
+    return matchesAny(at, needle.first_bytes, ignore_case) &
+        matchesAny(at + needle.text.len - 1, needle.last_bytes, ignore_case);
+}
+
+fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize {
+    const text = needle.text;
     if (text.len > bytes.len) return null;
-    const last = text.len - 1;
-    const starts = bytes.len - last;
+    const starts = bytes.len - text.len + 1;
     var pos: usize = 0;
     while (pos + 4 * width <= starts) : (pos += 4 * width) {
         const at = bytes.ptr + pos;
-        const a = candidates(at, text, alt, ignore_case, kind);
-        const b = candidates(at + width, text, alt, ignore_case, kind);
-        const c = candidates(at + 2 * width, text, alt, ignore_case, kind);
-        const d = candidates(at + 3 * width, text, alt, ignore_case, kind);
+        const a = candidates(at, needle, ignore_case);
+        const b = candidates(at + width, needle, ignore_case);
+        const c = candidates(at + 2 * width, needle, ignore_case);
+        const d = candidates(at + 3 * width, needle, ignore_case);
         if (!@reduce(.Or, (a | b) | (c | d))) continue;
         const join = std.simd.join;
-        if (verify(bytes, pos, join(join(a, b), join(c, d)), text, alt, ignore_case, kind)) |found| return found;
+        if (verify(bytes, pos, join(join(a, b), join(c, d)), needle, ignore_case)) |found| return found;
     }
     while (pos + width <= starts) : (pos += width) {
-        const hits = candidates(bytes.ptr + pos, text, alt, ignore_case, kind);
+        const hits = candidates(bytes.ptr + pos, needle, ignore_case);
         if (!@reduce(.Or, hits)) continue;
-        if (verify(bytes, pos, hits, text, alt, ignore_case, kind)) |at| return at;
+        if (verify(bytes, pos, hits, needle, ignore_case)) |at| return at;
     }
     if (pos == starts) return null;
     if (starts >= width) {
         pos = starts - width;
-        const hits = candidates(bytes.ptr + pos, text, alt, ignore_case, kind);
+        const hits = candidates(bytes.ptr + pos, needle, ignore_case);
         if (!@reduce(.Or, hits)) return null;
-        return verify(bytes, pos, hits, text, alt, ignore_case, kind);
+        return verify(bytes, pos, hits, needle, ignore_case);
     }
     while (pos < starts) : (pos += 1) {
-        if (equalsEither(bytes[pos..][0..text.len], text, alt, ignore_case)) return pos;
+        const last = bytes[pos + text.len - 1];
+        for (needle.last_bytes) |byte| {
+            if (equal(&.{last}, &.{byte}, ignore_case)) break;
+        } else continue;
+        for (needle.first_bytes) |byte| {
+            if (equal(&.{bytes[pos]}, &.{byte}, ignore_case)) break;
+        } else continue;
+        if (confirms(bytes[pos..], needle, ignore_case)) return pos;
     }
     return null;
 }
 
-inline fn verify(
-    bytes: []const u8,
-    pos: usize,
-    hits: anytype,
-    text: []const u8,
-    alt: []const u8,
-    comptime ignore_case: bool,
-    comptime kind: Alternatives,
-) ?usize {
-    const last = text.len - 1;
+inline fn verify(bytes: []const u8, pos: usize, hits: anytype, needle: anytype, comptime ignore_case: bool) ?usize {
     var mask: @Int(.unsigned, @typeInfo(@TypeOf(hits)).vector.len) = @bitCast(hits);
     while (mask != 0) : (mask &= mask - 1) {
         const at = pos + @ctz(mask);
-        if (last < 2) return at;
-        const inner = bytes[at + 1 ..][0 .. last - 1];
-        if (kind == .either) {
-            if (equalsEither(bytes[at..][0..text.len], text, alt, ignore_case)) return at;
-        } else if (ignore_case) {
-            if (std.ascii.eqlIgnoreCase(inner, text[1..last])) return at;
-        } else if (std.mem.eql(u8, inner, text[1..last])) return at;
+        if (confirms(bytes[at..], needle, ignore_case)) return at;
     }
     return null;
+}
+
+inline fn confirms(bytes: []const u8, needle: anytype, comptime ignore_case: bool) bool {
+    const text = needle.text;
+    if (needle.others.len == 0) {
+        return text.len < 3 or equal(bytes[1 .. text.len - 1], text[1 .. text.len - 1], ignore_case);
+    }
+    if (equal(bytes[0..text.len], text, ignore_case)) return true;
+    for (needle.others) |*other| if (equal(bytes[0..text.len], other[0..text.len], ignore_case)) return true;
+    return false;
 }
 
 pub fn skipUntil(bytes: []const u8, stops: [3]u8, stop_non_ascii: bool) usize {
@@ -229,50 +278,47 @@ test "ignoring case only folds ASCII letters" {
     }
 }
 
-test "searching for two alternatives finds the earlier one at every vector offset" {
-    var data: [width * 3 + 5]u8 = undefined;
-    for (0..data.len - 4) |start| {
-        @memset(&data, '.');
-        @memcpy(data[start..][0..5], "DeBuG");
-        try std.testing.expectEqual(start, firstEither(&data, "ERROR", "debug", true).?);
-        try std.testing.expect(firstEither(&data, "ERROR", "debug", false) == null);
-        if (start >= 5) {
-            @memcpy(data[start - 5 ..][0..5], "ERROR");
-            try std.testing.expectEqual(start - 5, firstEither(&data, "ERROR", "debug", true).?);
-        }
-        data[start + 2] = 'x';
-        try std.testing.expect(firstEither(data[start..], "DEBUG", "DeBuG", true) == null);
-    }
-}
-
-test "searching for alternatives agrees with checking every position" {
+test "searching for several texts agrees with checking every position" {
     var prng: std.Random.DefaultPrng = .init(7);
     const random = prng.random();
     var data: [width * 9 + 7]u8 = undefined;
-    for (0..4000) |iteration| {
-        for (&data) |*byte| byte.* = "abAB."[random.uintLessThan(usize, 5)];
+    for (0..12000) |iteration| {
+        const alphabet = if (iteration % 3 == 0) "abAB." else "abcdefghijABCDEFGHIJ.";
+        for (&data) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
         const bytes = data[0..random.uintAtMost(usize, data.len)];
-        var texts: [2][5]u8 = undefined;
-        const len = 1 + iteration % texts[0].len;
-        for (&texts) |*text| {
-            for (text) |*byte| byte.* = "abAB"[random.uintLessThan(usize, 4)];
-        }
-        if (iteration % 2 == 0) @memcpy(texts[1][0 .. len - 1], texts[0][0 .. len - 1]);
-        const text = texts[0][0..len];
-        const alt = texts[1][0..len];
-        inline for (.{ false, true }) |ignore_case| {
-            var one: ?usize = null;
-            var either: ?usize = null;
-            var pos = bytes.len;
-            while (pos > 0) {
-                pos -= 1;
-                if (pos + len > bytes.len) continue;
-                if (equalsEither(bytes[pos..][0..len], text, text, ignore_case)) one = pos;
-                if (equalsEither(bytes[pos..][0..len], text, alt, ignore_case)) either = pos;
+        const count = 1 + iteration % Choices.max_count;
+        const len = 1 + random.uintLessThan(usize, 5);
+        for ([_]bool{ false, true }) |ignore_case| {
+            var texts: [Choices.max_count][5]u8 = undefined;
+            var choices: Choices = .{ .len = len };
+            for (texts[0..count], 0..) |*text, i| {
+                for (text) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len - 1)];
+                if (iteration % 2 == 0 and i != 0) @memcpy(text[0 .. len - 1], texts[0][0 .. len - 1]);
+                choices.add(text[0..len], ignore_case);
             }
-            try std.testing.expectEqual(one, first(bytes, text, ignore_case));
-            try std.testing.expectEqual(either, firstEither(bytes, text, alt, ignore_case));
+            const expected = for (0..bytes.len -| (len - 1)) |pos| {
+                const here = bytes[pos..][0..len];
+                for (texts[0..count]) |*text| {
+                    if (if (ignore_case) std.ascii.eqlIgnoreCase(here, text[0..len]) else std.mem.eql(u8, here, text[0..len])) break;
+                } else continue;
+                break pos;
+            } else null;
+            try std.testing.expectEqual(expected, choices.find(bytes, ignore_case));
         }
+    }
+}
+
+test "several texts are found at every vector offset" {
+    var choices: Choices = .{ .len = 5 };
+    for ([_][]const u8{ "error", "debug", "trace" }) |text| choices.add(text, true);
+    var data: [width * 6 + 5]u8 = undefined;
+    for (0..data.len - 4) |start| {
+        @memset(&data, '.');
+        @memcpy(data[start..][0..5], "DeBuG");
+        try std.testing.expectEqual(start, choices.find(&data, true));
+        try std.testing.expectEqual(null, choices.find(&data, false));
+        data[start + 2] = 'x';
+        try std.testing.expectEqual(null, choices.find(&data, true));
     }
 }
 

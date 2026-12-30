@@ -86,7 +86,7 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     const expr = try parser.expression(0);
     if (parser.syntax.rest.len != 0) return error.InvalidGroup;
     re.start = expr.start;
-    re.filter = expr.filter;
+    re.filter = .init(&expr.found.required, re.fold);
     re.nodes[expr.exit].next = try parser.emit(.accept, 0);
 
     var node = re.nodes[re.start];
@@ -154,7 +154,7 @@ const Parser = struct {
     re: *Regex,
     syntax: Syntax,
 
-    const Fragment = struct { start: u16, exit: u16, nullable: bool, filter: Filter = .{} };
+    const Fragment = struct { start: u16, exit: u16, nullable: bool, found: Filter.Found = .{} };
 
     fn emit(p: *Parser, op: Op, arg: u21) Error!u16 {
         const id = p.re.len;
@@ -181,7 +181,7 @@ const Parser = struct {
             .char, .any, .any_except_cr, .class, .negated_class => false,
             else => true,
         };
-        return .{ .start = id, .exit = id, .nullable = nullable };
+        return .{ .start = id, .exit = id, .nullable = nullable, .found = p.textsOf(p.re.nodes[id]) };
     }
 
     fn expression(p: *Parser, depth: usize) Error!Fragment {
@@ -194,16 +194,15 @@ const Parser = struct {
             p.re.nodes[right.exit].next = join;
             const split = try p.emit(.split, left.start);
             p.re.nodes[split].next = right.start;
-            const filter = Filter.alternation(&left.filter, &right.filter);
-            left = .{ .start = split, .exit = join, .nullable = left.nullable or right.nullable, .filter = filter };
+            const found = left.found.either(&right.found);
+            left = .{ .start = split, .exit = join, .nullable = left.nullable or right.nullable, .found = found };
         }
         return left;
     }
 
     fn sequence(p: *Parser, depth: usize) Error!Fragment {
         var result: ?Fragment = null;
-        var filter: Filter = .{};
-        var probe: Filter.Probe = .{};
+        var run_of_texts: Filter.Run = .{};
         while (p.syntax.peek()) |c| {
             if (c == '|' or c == ')') break;
             const first = p.re.len;
@@ -217,13 +216,7 @@ const Parser = struct {
                 break :group inner;
             } else try p.atom(c);
             const repeat = try p.syntax.repetition();
-            const required = repeat == null or repeat.?.min > 0;
-            const contiguous = required and part.start == part.exit and p.extendProbe(&probe, part.start);
-            if (!contiguous or repeat != null or probe.other != null) {
-                filter.add(probe);
-                probe = .{};
-                if (required) for (part.filter.probes[0..part.filter.count]) |inner| filter.add(inner);
-            }
+            run_of_texts.extend(&part.found, if (repeat) |r| r.min else 1, if (repeat) |r| r.max else 1);
             if (repeat) |r| {
                 if (!grouped and part.nullable) return error.InvalidRepeat;
                 part = try p.repeatFragment(first, part, r);
@@ -234,9 +227,8 @@ const Parser = struct {
                 prev.nullable = prev.nullable and part.nullable;
             } else result = part;
         }
-        filter.add(probe);
         var seq = result orelse try p.single(.jump, 0);
-        seq.filter = filter;
+        seq.found = run_of_texts.finish();
         return seq;
     }
 
@@ -296,29 +288,18 @@ const Parser = struct {
         return result;
     }
 
-    fn extendProbe(p: *Parser, probe: *Filter.Probe, id: u16) bool {
-        const node = p.re.nodes[id];
-        if (node.op == .char and node.arg < 128 and node.arg != '\n') {
-            probe.append(@intCast(node.arg));
-            return true;
+    fn textsOf(p: *const Parser, node: Node) Filter.Found {
+        var texts: Filter.Texts = .none;
+        switch (node.op) {
+            .char => if (!texts.addCharacter(node.arg)) return .{},
+            .class => for (p.re.ranges[node.arg..p.re.range_count]) |range| {
+                if (range.class != null or range.high - range.low >= Filter.Probe.max_count) return .{};
+                for (range.low..range.high + 1) |c| if (!texts.addCharacter(@intCast(c))) return .{};
+            },
+            .any, .any_except_cr, .negated_class => return .{},
+            else => texts = .nothing,
         }
-        if (node.op != .class or probe.len == 0 or probe.len == probe.bytes.len) return false;
-        const first = p.re.ranges[node.arg];
-        if (first.class != null or first.high >= 128 or first.high - first.low > 1) return false;
-        var last = first.high;
-        if (!first.last) {
-            const second = p.re.ranges[node.arg + 1];
-            if (first.low != first.high or !second.last or second.class != null or
-                second.high >= 128 or second.low != second.high) return false;
-            last = second.high;
-        }
-        if (first.low == '\n' or last == '\n') return false;
-        probe.append(@intCast(first.low));
-        if (last != first.low) {
-            probe.other = probe.bytes;
-            probe.other.?[probe.len - 1] = @intCast(last);
-        }
-        return true;
+        return .{ .texts = texts };
     }
 
     fn atom(p: *Parser, c: u8) Error!Fragment {
@@ -1114,7 +1095,7 @@ test "the prefilter can change required strings as the input changes" {
     var re: Regex = .{};
     try re.compile("svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}", false);
     var selector: Filter.Selector = .{};
-    const gap: [256 * 1024]u8 = @splat('\n');
+    const gap: [1024 * 1024]u8 = @splat('\n');
     const first = "svc-20 ms=100\nsvc-10 ms=900\n" ++ &gap;
     var lines_a = re.candidateLines(&selector, first);
     try std.testing.expectEqualStrings("svc-10 ms=900", lines_a.next().?);
@@ -1123,6 +1104,52 @@ test "the prefilter can change required strings as the input changes" {
     var lines_b = re.candidateLines(&selector, second);
     try std.testing.expectEqualStrings("svc-12 ms=833", lines_b.next().?);
     try std.testing.expect(lines_b.next() == null);
+}
+
+test "the prefilter joins text across groups, repeats and alternatives" {
+    var re: Regex = .{};
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "ms=(899|898|897)", &.{ "ms=899", "ms=898", "ms=897" } },
+        .{ "req=0{5}", &.{"req=00000"} },
+        .{ "\\bfoo\\b(bar)$", &.{"foobar"} },
+        .{ "(foo.*|ba[rz].+|qux)x*", &.{ "foo", "bar", "baz", "qux" } },
+        .{ "a+bcd", &.{"abcd"} },
+        .{ "(ab){2,}c", &.{"abab"} },
+        .{ "a{20}bc", &.{"aaaaaaaaaaaaaaaa"} },
+        .{ "level=(ERROR|WARN)", &.{ "level=ERRO", "level=WARN" } },
+        .{ "(if|while|for|switch) \\(", &.{ "if (", "le (", "or (", "ch (" } },
+        .{ "msg=é(mu|eta)", &.{ "msg=ému", "msg=éet" } },
+        .{ "(?i)Error|WARN", &.{ "erro", "warn" } },
+        .{ "a|", &.{} },
+        .{ "a{0}", &.{} },
+        .{ "x*|abc", &.{} },
+        .{ "[^a]\\w", &.{} },
+        .{ "[a-i]", &.{} },
+        .{ "\\x{fffd}", &.{} },
+        .{ "(a|b|c|d|e|f|g|h|i)", &.{} },
+    }) |case| {
+        try re.compile(case[0], false);
+        try std.testing.expectEqual(case[1].len != 0, re.filter.count != 0);
+        if (case[1].len == 0) continue;
+        const probe = &re.filter.probes[0];
+        try std.testing.expectEqual(case[1].len, probe.count);
+        for (case[1], probe.texts[0..probe.count]) |text, *found| {
+            try std.testing.expectEqualStrings(text, found[0..probe.len]);
+        }
+    }
+}
+
+test "the prefilter turns itself off when most lines have the required text" {
+    var re: Regex = .{};
+    try re.compile("ms=[0-9]+$", false);
+    var data: [80 * 1024]u8 = undefined;
+    for (0..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "ms=1\n");
+    const crowded = data[0 .. data.len / 5 * 5];
+    var selector: Filter.Selector = .{};
+    try std.testing.expectEqual(null, re.candidateLines(&selector, crowded).probe);
+    for (data.len / 25..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "xxxx\n");
+    try std.testing.expect(re.candidateLines(&selector, crowded).probe != null);
+    try std.testing.expect(re.candidateLines(&selector, "ms=1\nms=2\n").probe != null);
 }
 
 test "filtered lines and boolean searches agree with the first match" {

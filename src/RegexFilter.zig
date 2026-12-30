@@ -3,84 +3,202 @@ const std = @import("std");
 const literal = @import("literal.zig");
 
 const max_probes = 4;
+pub const Probe = literal.Choices;
+
 probes: [max_probes]Probe = undefined,
 count: usize = 0,
 
-pub const Probe = struct {
-    const Bytes = [16]u8;
+pub fn init(required: *const Required, fold: bool) RegexFilter {
+    var f: RegexFilter = .{ .count = required.count };
+    for (f.probes[0..f.count], required.sets[0..f.count]) |*probe, *set| {
+        const len = set.shortest();
+        probe.* = .{ .len = len };
+        var endings: Probe = .{ .len = len };
+        for (set.items[0..set.count]) |*text| {
+            probe.add(text.slice()[0..len], fold);
+            endings.add(text.slice()[text.len - len ..], fold);
+        }
+        if (endings.comparisons() < probe.comparisons()) probe.* = endings;
+    }
+    return f;
+}
 
-    bytes: Bytes = undefined,
-    len: usize = 0,
-    other: ?Bytes = null,
+pub const Texts = struct {
+    const Text = struct {
+        bytes: [Probe.max_len]u8 = undefined,
+        len: usize = 0,
 
-    pub fn append(p: *Probe, byte: u8) void {
-        if (p.len == p.bytes.len) return;
-        p.bytes[p.len] = byte;
-        p.len += 1;
+        fn slice(t: *const Text) []const u8 {
+            return t.bytes[0..t.len];
+        }
+    };
+
+    pub const none: Texts = .{ .count = 0 };
+    pub const nothing: Texts = .{};
+
+    items: [Probe.max_count]Text = @splat(.{}),
+    count: usize = 1,
+
+    pub fn add(t: *Texts, text: []const u8) bool {
+        for (t.items[0..t.count]) |*item| if (std.mem.eql(u8, item.slice(), text)) return true;
+        if (t.count == t.items.len or text.len > Probe.max_len) return false;
+        t.items[t.count].len = text.len;
+        @memcpy(t.items[t.count].bytes[0..text.len], text);
+        t.count += 1;
+        return true;
     }
 
-    pub fn find(p: *const Probe, data: []const u8, fold: bool) ?usize {
-        const text = p.bytes[0..p.len];
-        if (p.other) |*other| return literal.firstEither(data, text, other[0..p.len], fold);
-        return literal.first(data, text, fold);
+    pub fn addCharacter(t: *Texts, c: u21) bool {
+        if (c == '\n' or c == std.unicode.replacement_character) return false;
+        var bytes: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(c, &bytes) catch return false;
+        return t.add(bytes[0..len]);
+    }
+
+    fn joined(left: *const Texts, right: *const Texts) ?Texts {
+        var result: Texts = .none;
+        for (left.items[0..left.count]) |*a| for (right.items[0..right.count]) |*b| {
+            var bytes: [2 * Probe.max_len]u8 = undefined;
+            @memcpy(bytes[0..a.len], a.slice());
+            @memcpy(bytes[a.len..][0..b.len], b.slice());
+            if (!result.add(bytes[0 .. a.len + b.len])) return null;
+        };
+        return result;
+    }
+
+    fn either(left: *const Texts, right: *const Texts) ?Texts {
+        var result = left.*;
+        for (right.items[0..right.count]) |*text| if (!result.add(text.slice())) return null;
+        return result;
+    }
+
+    fn shortest(t: *const Texts) usize {
+        var len: usize = Probe.max_len;
+        for (t.items[0..t.count]) |*text| len = @min(len, text.len);
+        return len;
     }
 };
 
-pub fn add(f: *RegexFilter, probe: Probe) void {
-    if (probe.len == 0) return;
-    var i: usize = 0;
-    while (i < f.count and f.probes[i].len >= probe.len) : (i += 1) {
-        const p = &f.probes[i];
-        if (p.other == null and probe.other == null and std.mem.eql(u8, p.bytes[0..p.len], probe.bytes[0..probe.len])) return;
-    }
-    if (i == max_probes) return;
-    f.count = @min(f.count + 1, max_probes);
-    @memmove(f.probes[i + 1 .. f.count], f.probes[i .. f.count - 1]);
-    f.probes[i] = probe;
-}
+pub const Required = struct {
+    sets: [max_probes]Texts = undefined,
+    count: usize = 0,
 
-pub fn alternation(left: *const RegexFilter, right: *const RegexFilter) RegexFilter {
-    if (left.count == 0 or right.count == 0) return .{};
-    const a = &left.probes[0];
-    const b = &right.probes[0];
-    if (a.other != null or b.other != null) return .{};
-    var result: RegexFilter = .{};
-    result.add(.{ .bytes = a.bytes, .other = b.bytes, .len = @min(a.len, b.len) });
-    return result;
-}
+    fn add(r: *Required, set: *const Texts) void {
+        const len = set.shortest();
+        if (len == 0) return;
+        var i: usize = 0;
+        while (i < r.count) : (i += 1) {
+            const other = &r.sets[i];
+            const other_len = other.shortest();
+            if (other_len < len or (other_len == len and other.count > set.count)) break;
+            if (other.count == 1 and set.count == 1 and
+                std.mem.find(u8, other.items[0].slice(), set.items[0].slice()) != null) return;
+        }
+        if (i == max_probes) return;
+        r.count = @min(r.count + 1, max_probes);
+        @memmove(r.sets[i + 1 .. r.count], r.sets[i .. r.count - 1]);
+        r.sets[i] = set.*;
+    }
+};
+
+pub const Found = struct {
+    texts: ?Texts = null,
+    required: Required = .{},
+
+    pub fn either(left: *const Found, right: *const Found) Found {
+        var result: Found = .{};
+        if (left.texts) |*a| if (right.texts) |*b| {
+            result.texts = a.either(b);
+        };
+        if (result.texts) |*texts| {
+            result.required.add(texts);
+        } else if (left.required.count != 0 and right.required.count != 0) {
+            if (left.required.sets[0].either(&right.required.sets[0])) |set| result.required.add(&set);
+        }
+        return result;
+    }
+};
+
+pub const Run = struct {
+    required: Required = .{},
+    texts: Texts = .nothing,
+    whole: bool = true,
+
+    pub fn extend(r: *Run, part: *const Found, min: u16, max: ?u16) void {
+        const texts = if (part.texts) |*t| t else {
+            r.end();
+            if (min != 0) for (part.required.sets[0..part.required.count]) |*set| r.required.add(set);
+            return;
+        };
+        if (min == 0) return r.end();
+        for (0..@min(min, Probe.max_len)) |_| r.texts = r.texts.joined(texts) orelse next: {
+            r.end();
+            break :next texts.*;
+        };
+        if (min == max and min <= Probe.max_len) return;
+        r.end();
+        r.texts = texts.*;
+    }
+
+    fn end(r: *Run) void {
+        r.required.add(&r.texts);
+        r.texts = .nothing;
+        r.whole = false;
+    }
+
+    pub fn finish(r: *Run) Found {
+        r.required.add(&r.texts);
+        return .{ .texts = if (r.whole) r.texts else null, .required = r.required };
+    }
+};
 
 pub const Selector = struct {
-    const sample_size = 8192;
-    const sample_hits = 64;
-    const sample_interval = 256 * 1024;
+    const sample_size = 1024;
+    const samples = 8;
+    const sample_interval = 1024 * 1024;
 
-    selected: usize = 0,
+    selected: ?usize = null,
     remaining: usize = 0,
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
         if (f.count == 0) return null;
-        if (f.count == 1) return &f.probes[0];
         if (s.remaining == 0) {
-            const sample = data[0..@min(data.len, sample_size)];
-            var fewest: usize = sample_hits + 1;
-            for (f.probes[0..f.count], 0..) |*probe, i| {
-                var rest = sample;
-                var hits: usize = 0;
-                while (hits < fewest and hits < sample_hits) {
-                    const at = probe.find(rest, fold) orelse break;
-                    rest = rest[at + probe.len ..];
-                    hits += 1;
-                }
-                if (hits < fewest) {
-                    s.selected = i;
-                    fewest = hits;
-                    if (hits == 0) break;
-                }
-            }
+            s.selected = rarest(f, data[0..@min(data.len, sample_interval)], fold);
+            if (s.selected == null) return null;
             s.remaining = sample_interval;
         }
         s.remaining -|= data.len;
-        return &f.probes[s.selected];
+        return &f.probes[s.selected.?];
+    }
+
+    fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?usize {
+        const total = sampledLines(data, null, fold, std.math.maxInt(usize));
+        var fewest = total - total / 4 + 1;
+        var selected: ?usize = null;
+        for (f.probes[0..f.count], 0..) |*probe, i| {
+            const lines = sampledLines(data, probe, fold, fewest);
+            if (lines >= fewest) continue;
+            selected = i;
+            fewest = lines;
+            if (lines == 0) break;
+        }
+        return selected;
+    }
+
+    fn sampledLines(data: []const u8, probe: ?*const Probe, fold: bool, limit: usize) usize {
+        const stride = @max(sample_size, data.len / samples);
+        var lines: usize = 0;
+        var start: usize = 0;
+        while (start < data.len) : (start += stride) {
+            var rest = data[start..@min(start + sample_size, data.len)];
+            while (rest.len != 0 and lines < limit) {
+                const at = if (probe) |p| p.find(rest, fold) orelse break else 0;
+                lines += 1;
+                const end = std.mem.findScalarPos(u8, rest, at, '\n') orelse break;
+                rest = rest[end + 1 ..];
+            }
+        }
+        return lines;
     }
 };
 
