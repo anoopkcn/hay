@@ -12,6 +12,10 @@ const Prompt = @import("Prompt.zig");
 const Request = struct {
     id: u64,
     mode: ?[]const u8 = null,
+    literal: ?bool = null,
+    ignore_case: ?bool = null,
+    grep_memory: ?u32 = null,
+    max_file_size: ?u32 = null,
     query: []const u8 = "",
     refresh: bool = false,
     limit: usize = Session.page_size,
@@ -25,6 +29,7 @@ const Command = struct {
     limit: usize = Session.page_size,
     refresh: bool = false,
     matching: match.Options = .{},
+    grep_options: Grep.Options = .{},
     message: ?[]const u8 = null,
 
     fn parse(s: *const EditorSession, line: []const u8) Command {
@@ -42,6 +47,7 @@ const Command = struct {
             .limit = r.limit,
             .refresh = r.refresh,
             .matching = s.matching,
+            .grep_options = s.grep_options,
         };
         if (r.mode) |name| {
             const mode = std.meta.stringToEnum(enum { files, grep }, name) orelse
@@ -50,6 +56,9 @@ const Command = struct {
         }
         if (!cmd.matching.content and s.root.dir == null) return .{ .id = r.id, .message = "File search requires a directory" };
         if (cmd.matching.content and cmd.matching.history) return .{ .id = r.id, .message = "Cannot grep with --history" };
+        if (r.literal) |literal| cmd.matching.literal = literal;
+        if (r.ignore_case) |fold| cmd.matching.ignore_case = fold;
+        cmd.grep_options.setLimits(r.max_file_size, r.grep_memory);
         @memcpy(cmd.text[0..cmd.len], r.query);
         return cmd;
     }
@@ -79,6 +88,7 @@ const Cached = struct {
 const Index = struct {
     store: Store,
     session: Session,
+    matching: match.Options = .{},
     recent: [8]Cached = @splat(.{}),
     next: usize = 0,
 
@@ -244,9 +254,16 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
     }
     if (s.scanner != null) return null;
     if (s.contents) |*c| {
-        if (c.loader != null and (!c.initial or c.stale)) return null;
-        if (!c.stale) return &c.index;
-    } else {
+        if (c.loader != null and !c.initial) return null;
+        const reuse = std.meta.eql(c.grep.options, cmd.grep_options);
+        if (reuse and !c.stale) return &c.index;
+        if (c.loader != null) return null;
+        if (!reuse) {
+            c.deinit(s.io);
+            s.contents = null;
+        }
+    }
+    if (s.contents == null) {
         s.contents = .{ .index = undefined, .grep = undefined };
         const c = &s.contents.?;
         errdefer s.contents = null;
@@ -254,7 +271,7 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
         c.grep = .{
             .store = &c.index.store,
             .io = s.io,
-            .options = s.grep_options,
+            .options = cmd.grep_options,
             .progress = .{ .ctx = s, .notify = progress },
         };
     }
@@ -333,6 +350,10 @@ fn loop(s: *EditorSession) !void {
         };
         const index = try s.prepare(&cmd) orelse continue;
         const done = if (query.content) s.contents.?.loader == null else s.scanner == null;
+        if (!std.meta.eql(index.matching, cmd.matching)) {
+            index.invalidate();
+            index.matching = cmd.matching;
+        }
         if (query.content and query.isEmpty()) {
             index.session.reset();
             if (done) try s.reply(cmd.id, true, "[]");

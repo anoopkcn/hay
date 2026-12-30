@@ -447,6 +447,29 @@ class Cli(unittest.TestCase):
                 self.assertIn("error", self.session_pages(child, 1, "value", mode="grep")[-1])
                 self.assertEqual(self.session_pages(child, 2, "target")[-1]["results"], ["target"])
 
+    def test_session_request_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a-b-c").write_text("a-b-c")
+            (Path(tmp) / "ABC").write_text("ABC")
+            with self.session(".", "-sjli", cwd=tmp) as child:
+                seq = 0
+
+                def send(mode, **options):
+                    nonlocal seq
+                    seq += 1
+                    rows = self.session_pages(child, seq, "abc", mode=mode, **options)[-1]["results"]
+                    return rows if mode == "files" else [row["path"] for row in rows]
+
+                for mode in ("files", "grep"):
+                    self.assertEqual(send(mode), ["ABC"])
+                    self.assertEqual(send(mode, ignore_case=False), [])
+                    self.assertCountEqual(send(mode, literal=False), ["ABC", "a-b-c"])
+                    self.assertEqual(send(mode), ["ABC"])
+                self.assertEqual(send("grep", max_file_size=2), [])
+                self.assertEqual(send("grep"), ["ABC"])
+                (Path(tmp) / "ABC").write_text("other")
+                self.assertEqual(send("grep", grep_memory=0), [])
+
     def test_session_switch_during_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

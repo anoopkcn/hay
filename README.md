@@ -238,7 +238,7 @@ Use `--print` without a terminal. An empty or spaces-only fuzzy query streams al
 hay . --print 'zig std mem' | head
 ```
 
-A session reads its queries from stdin, so it cannot take `--query` or `--print`. You can use `-l` and `-i` to set the matching rules for the entire session.
+A session reads its queries from stdin, so it cannot take `--query` or `--print`. Use `-l` and `-i` to set the default matching rules.
 
 ### Repeated searches from Neovim
 
@@ -288,6 +288,8 @@ A grep request with `refresh` also checks for saved edits and reuses unchanged t
 | `mode` | Defaults to `files` for `hay . -sj` and `grep` for `hay . -gs`. A single file such as `hay src/main.zig -s` accepts only `grep`. With `--history`, only `files` is available. |
 | `query` | An empty query returns paths in discovery order for `files`. For `grep` it loads the cache and returns an empty page. |
 | `limit` | Return 1 to 128 results per page. The default is 128. |
+| `literal`, `ignore_case` | Override the matching flags for this request with `true` or `false`. |
+| `grep_memory`, `max_file_size` | Override `--grep-memory` in MiB and `--max-file-size` in bytes for this grep request. Use nonnegative integers. Hay rebuilds the content cache when either limit changes, including when you return to the defaults. |
 
 JSON sessions accept single-line queries up to 1,024 bytes. The picker's term limits apply only to fuzzy queries. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
 

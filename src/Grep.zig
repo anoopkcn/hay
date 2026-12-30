@@ -11,6 +11,11 @@ const Highlight = @import("Highlight.zig");
 pub const Options = struct {
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
+
+    pub fn setLimits(options: *Options, max_file_size: ?u32, memory_mib: ?u32) void {
+        if (max_file_size) |size| options.max_file_size = size;
+        if (memory_mib) |mib| options.memory = @as(usize, mib) << 20;
+    }
 };
 
 pub const Location = struct {

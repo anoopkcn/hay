@@ -302,8 +302,7 @@ fn run(init: std.process.Init) !void {
 
     const files = try options.openFiles(io);
     var config: Grep.Options = .{};
-    if (options.max_file_size) |size| config.max_file_size = size;
-    if (options.grep_memory) |mib| config.memory = @as(usize, mib) << 20;
+    config.setLimits(options.max_file_size, options.grep_memory);
     if (options.command == .session) {
         if (options.matching.content or options.json) {
             return EditorSession.serve(gpa, io, files.?, config, options.matching, out) catch |err| switch (err) {
