@@ -1,0 +1,407 @@
+const Regex = @This();
+const std = @import("std");
+const literal = @import("literal.zig");
+
+const max_len = @import("Prompt.zig").max_len;
+const max_nodes = 3 * max_len + 2;
+const max_depth = 64;
+
+pub const Error = error{
+    PatternTooLong,
+    TooDeep,
+    InvalidPattern,
+    InvalidGroup,
+    InvalidClass,
+    InvalidRange,
+    InvalidEscape,
+    InvalidRepeat,
+    UnsupportedRepeat,
+};
+
+pub fn errorMessage(err: Error) []const u8 {
+    return switch (err) {
+        error.PatternTooLong => std.fmt.comptimePrint("A regex can contain at most {d} bytes.", .{max_len}),
+        error.TooDeep => std.fmt.comptimePrint("Regex groups can nest up to {d} levels.", .{max_depth}),
+        error.InvalidPattern => "Expected a UTF-8 regex.",
+        error.InvalidGroup => "Unmatched parenthesis in regex.",
+        error.InvalidClass => "Empty or unclosed regex character class.",
+        error.InvalidRange => "Invalid range in regex character class.",
+        error.InvalidEscape => "Invalid or incomplete regex escape.",
+        error.InvalidRepeat => "Unexpected repetition operator in regex.",
+        error.UnsupportedRepeat => "Counted repeats are unsupported. Escape literal braces.",
+    };
+}
+
+pub const Match = struct { start: usize, end: usize };
+
+const Op = enum { char, any, class, negated_class, beginning, end, boundary, nonboundary, split, jump, accept };
+const Node = struct { op: Op, next: u16 = undefined, arg: u21 = 0 };
+const Range = struct {
+    low: u21,
+    high: u21,
+    shortcut: u8 = 0,
+    last: bool = true,
+
+    fn contains(r: Range, c: u21) bool {
+        if (r.shortcut == 0) return c >= r.low and c <= r.high;
+        const matches = switch (std.ascii.toLower(r.shortcut)) {
+            'd' => c >= '0' and c <= '9',
+            'w' => c < 128 and isWord(@intCast(c)),
+            's' => c < 128 and std.ascii.isWhitespace(@intCast(c)),
+            else => unreachable,
+        };
+        return matches != std.ascii.isUpper(r.shortcut);
+    }
+};
+
+nodes: [max_nodes]Node = undefined,
+ranges: [max_len]Range = undefined,
+len: u16 = 0,
+range_count: u16 = 0,
+start: u16 = undefined,
+fold: bool = false,
+prefix: [max_len]u8 = undefined,
+prefix_len: u16 = 0,
+anchored: bool = false,
+fixed: enum { no, substring, suffix } = .no,
+canceled: ?*const std.atomic.Value(bool) = null,
+
+pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
+    if (pattern.len > max_len) return error.PatternTooLong;
+    if (!std.unicode.utf8ValidateSlice(pattern)) return error.InvalidPattern;
+    re.* = .{ .fold = ignore_case };
+    var parser: Parser = .{ .re = re, .rest = pattern };
+    const expr = try parser.expression(0);
+    if (parser.rest.len != 0) return error.InvalidGroup;
+    re.start = expr.start;
+    re.nodes[expr.exit].next = parser.emit(.accept, 0);
+
+    var node = re.nodes[re.start];
+    re.anchored = node.op == .beginning;
+    if (re.anchored) node = re.nodes[node.next];
+    while (node.op == .char and node.arg < 128) {
+        re.prefix[re.prefix_len] = @intCast(node.arg);
+        re.prefix_len += 1;
+        node = re.nodes[node.next];
+    }
+    re.fixed = switch (node.op) {
+        .accept => .substring,
+        .end => if (re.nodes[node.next].op == .accept) .suffix else .no,
+        else => .no,
+    };
+}
+
+const Parser = struct {
+    re: *Regex,
+    rest: []const u8,
+
+    const Fragment = struct { start: u16, exit: u16 };
+
+    fn emit(p: *Parser, op: Op, arg: u21) u16 {
+        const id = p.re.len;
+        p.re.nodes[id] = .{ .op = op, .arg = arg };
+        p.re.len += 1;
+        return id;
+    }
+
+    fn single(p: *Parser, op: Op, arg: u21) Fragment {
+        const id = p.emit(op, arg);
+        return .{ .start = id, .exit = id };
+    }
+
+    fn take(p: *Parser, c: u8) bool {
+        if (p.rest.len == 0 or p.rest[0] != c) return false;
+        p.rest = p.rest[1..];
+        return true;
+    }
+
+    fn expression(p: *Parser, depth: usize) Error!Fragment {
+        if (depth > max_depth) return error.TooDeep;
+        var left = try p.sequence(depth);
+        while (p.take('|')) {
+            const right = try p.sequence(depth);
+            const join = p.emit(.jump, 0);
+            p.re.nodes[left.exit].next = join;
+            p.re.nodes[right.exit].next = join;
+            const split = p.emit(.split, left.start);
+            p.re.nodes[split].next = right.start;
+            left = .{ .start = split, .exit = join };
+        }
+        return left;
+    }
+
+    fn sequence(p: *Parser, depth: usize) Error!Fragment {
+        var result: ?Fragment = null;
+        while (p.rest.len != 0 and p.rest[0] != '|' and p.rest[0] != ')') {
+            const grouped = p.rest[0] == '(';
+            var part = try p.atom(depth);
+            if (p.rest.len != 0 and std.mem.findScalar(u8, "*+?", p.rest[0]) != null) {
+                if (!grouped) switch (p.re.nodes[part.start].op) {
+                    .beginning, .end, .boundary, .nonboundary => return error.InvalidRepeat,
+                    else => {},
+                };
+                const repeat = p.rest[0];
+                p.rest = p.rest[1..];
+                if (repeat != '?') {
+                    const loop = p.emit(.split, part.start);
+                    p.re.nodes[part.exit].next = loop;
+                    part.exit = loop;
+                }
+                if (repeat != '+') {
+                    const skip = p.emit(.split, part.start);
+                    const join = p.emit(.jump, 0);
+                    p.re.nodes[skip].next = join;
+                    p.re.nodes[part.exit].next = join;
+                    part = .{ .start = skip, .exit = join };
+                }
+            }
+            if (result) |*prev| {
+                p.re.nodes[prev.exit].next = part.start;
+                prev.exit = part.exit;
+            } else result = part;
+        }
+        return result orelse p.single(.jump, 0);
+    }
+
+    fn atom(p: *Parser, depth: usize) Error!Fragment {
+        switch (p.rest[0]) {
+            '*', '+', '?' => return error.InvalidRepeat,
+            '{', '}' => return error.UnsupportedRepeat,
+            '(' => {
+                p.rest = p.rest[1..];
+                const group = try p.expression(depth + 1);
+                if (!p.take(')')) return error.InvalidGroup;
+                return group;
+            },
+            '[' => return p.class(),
+            '.', '^', '$' => |c| {
+                p.rest = p.rest[1..];
+                return p.single(switch (c) {
+                    '.' => .any,
+                    '^' => .beginning,
+                    else => .end,
+                }, 0);
+            },
+            '\\' => if (p.rest.len > 1 and (p.rest[1] == 'b' or p.rest[1] == 'B')) {
+                const positive = p.rest[1] == 'b';
+                p.rest = p.rest[2..];
+                return p.single(if (positive) .boundary else .nonboundary, 0);
+            },
+            else => {},
+        }
+        const value = try p.readValue();
+        if (value.shortcut == 0) return p.single(.char, value.low);
+        const first = p.re.range_count;
+        p.re.ranges[first] = value;
+        p.re.range_count += 1;
+        return p.single(.class, first);
+    }
+
+    fn readValue(p: *Parser) Error!Range {
+        const escaped = p.take('\\');
+        if (p.rest.len == 0) return error.InvalidEscape;
+        const ch = decode(p.rest);
+        p.rest = p.rest[ch.len..];
+        const c: u21 = if (!escaped) ch.code else switch (ch.code) {
+            'd', 'D', 'w', 'W', 's', 'S' => return .{ .low = 0, .high = 0, .shortcut = @intCast(ch.code) },
+            't' => '\t',
+            'n' => '\n',
+            'r' => '\r',
+            else => if (ch.code < 128 and std.ascii.isAlphanumeric(@intCast(ch.code))) return error.InvalidEscape else ch.code,
+        };
+        return .{ .low = c, .high = c };
+    }
+
+    fn class(p: *Parser) Error!Fragment {
+        p.rest = p.rest[1..];
+        const negate = p.take('^');
+        const first = p.re.range_count;
+        while (p.rest.len != 0 and p.rest[0] != ']') {
+            var range = try p.readValue();
+            if (p.rest.len >= 2 and p.rest[0] == '-' and p.rest[1] != ']') {
+                p.rest = p.rest[1..];
+                const right = try p.readValue();
+                if (range.shortcut != 0 or right.shortcut != 0 or right.low < range.low) return error.InvalidRange;
+                range.high = right.low;
+            }
+            range.last = false;
+            p.re.ranges[p.re.range_count] = range;
+            p.re.range_count += 1;
+        }
+        if (!p.take(']') or p.re.range_count == first) return error.InvalidClass;
+        p.re.ranges[p.re.range_count - 1].last = true;
+        return p.single(if (negate) .negated_class else .class, first);
+    }
+};
+
+fn isWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+const Character = struct { code: u21, len: u3 };
+
+fn decode(bytes: []const u8) Character {
+    if (bytes[0] < 128) return .{ .code = bytes[0], .len = 1 };
+    const invalid: Character = .{ .code = 0xfffd, .len = 1 };
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return invalid;
+    if (bytes.len < len) return invalid;
+    return .{ .code = std.unicode.utf8Decode(bytes[0..len]) catch return invalid, .len = len };
+}
+
+fn inClass(re: *const Regex, first: u21, c: u21, other: u21) bool {
+    for (re.ranges[first..re.range_count]) |range| {
+        if (range.contains(c) or (other != c and range.contains(other))) return true;
+        if (range.last) break;
+    }
+    return false;
+}
+
+const Thread = struct { node: u16, start: usize };
+const List = struct {
+    items: [max_len + 1]Thread = undefined,
+    len: usize = 0,
+
+    fn add(list: *List, node: u16, start: usize) void {
+        list.items[list.len] = .{ .node = node, .start = start };
+        list.len += 1;
+    }
+};
+
+pub fn find(re: *const Regex, line: []const u8) ?Match {
+    const prefix = re.prefix[0..re.prefix_len];
+    if (line.len < prefix.len) return null;
+    var pos: usize = 0;
+    if (re.anchored or re.fixed == .suffix) {
+        if (re.fixed == .suffix) pos = line.len - prefix.len;
+        if (re.anchored and pos != 0) return null;
+        const candidate = line[pos..][0..prefix.len];
+        const equal = if (re.fold) std.ascii.eqlIgnoreCase(candidate, prefix) else std.mem.eql(u8, candidate, prefix);
+        if (!equal) return null;
+    } else if (prefix.len != 0) {
+        pos = literal.first(line, prefix, re.fold) orelse return null;
+    }
+    if (re.fixed != .no) return .{ .start = pos, .end = pos + prefix.len };
+    return re.run(line, pos);
+}
+
+fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
+    var lists: [2]List = .{ .{}, .{} };
+    var current = &lists[0];
+    var next = &lists[1];
+    var seen: [max_nodes]usize = undefined;
+    @memset(seen[0..re.len], std.math.maxInt(usize));
+    var pending: [max_len]u16 = undefined;
+    var best: ?Match = null;
+    var pos = from;
+    var check_at = if (re.canceled == null) std.math.maxInt(usize) else from;
+    while (true) {
+        if (pos >= check_at) {
+            if (re.canceled.?.load(.monotonic)) return null;
+            check_at = pos +| 256;
+        }
+        if (best == null and (!re.anchored or pos == 0)) current.add(re.start, pos);
+        next.len = 0;
+        const eof = pos == line.len;
+        const ch = if (eof) Character{ .code = 0, .len = 0 } else decode(line[pos..]);
+        const c = ch.code;
+        const other = if (re.fold and c < 128 and std.ascii.isAlphabetic(@intCast(c))) c ^ 32 else c;
+        threads: for (current.items[0..current.len]) |thread| {
+            var id = thread.node;
+            var count: usize = 0;
+            while (true) {
+                while (seen[id] != pos) {
+                    seen[id] = pos;
+                    const node = re.nodes[id];
+                    switch (node.op) {
+                        .accept => {
+                            best = .{ .start = thread.start, .end = pos };
+                            break :threads;
+                        },
+                        .split => {
+                            pending[count] = node.next;
+                            count += 1;
+                            id = @intCast(node.arg);
+                            continue;
+                        },
+                        .jump => {},
+                        .beginning => if (pos != 0) break,
+                        .end => if (!eof) break,
+                        .boundary, .nonboundary => {
+                            const boundary = (pos > 0 and isWord(line[pos - 1])) != (!eof and isWord(line[pos]));
+                            if (boundary != (node.op == .boundary)) break;
+                        },
+                        .char, .any, .class, .negated_class => {
+                            if (eof) break;
+                            const matches = switch (node.op) {
+                                .char => c == node.arg or other == node.arg,
+                                .any => true,
+                                else => re.inClass(node.arg, c, other) != (node.op == .negated_class),
+                            };
+                            if (matches) next.add(node.next, thread.start);
+                            break;
+                        },
+                    }
+                    id = node.next;
+                }
+                if (count == 0) break;
+                count -= 1;
+                id = pending[count];
+            }
+        }
+        if (eof or (next.len == 0 and (best != null or re.anchored))) return best;
+        pos += ch.len;
+        std.mem.swap(*List, &current, &next);
+    }
+}
+
+test "regex uses the earliest start, branch order and greedy repeats" {
+    var re: Regex = .{};
+    for ([_]struct { []const u8, []const u8, usize, usize }{
+        .{ "a|ab", "xab", 1, 2 },
+        .{ "main\\.zig$", "src/main.zig", 4, 12 },
+        .{ "ab|a", "xab", 1, 3 },
+        .{ "ab*c|b", "abbbc", 0, 5 },
+        .{ "ab*c|b", "abbb", 1, 2 },
+        .{ "(\\b|a)*a", "aa", 0, 1 },
+        .{ "(^foo)+", "foo", 0, 3 },
+        .{ "(ab|a)+b", "xxabab", 2, 6 },
+        .{ "foo.*bar", " foo bar bar!", 1, 12 },
+        .{ "^a?b+$", "bbb", 0, 3 },
+        .{ "(a*)*b", "aaab", 0, 4 },
+        .{ "a*", "bbb", 0, 0 },
+        .{ "^$", "", 0, 0 },
+        .{ "$", "é", 2, 2 },
+        .{ "^[犬-猫].é+$", "猫🚀éé", 0, 11 },
+        .{ "\\b[\\w-]+\\d\\b", "  a-b1!", 2, 6 },
+        .{ "[^a-z\\s]+", "a 77", 2, 4 },
+        .{ "\\[x\\]\\+\\.", "[x]+.", 0, 5 },
+    }) |case| {
+        try re.compile(case[0], false);
+        try std.testing.expectEqual(Match{ .start = case[2], .end = case[3] }, re.find(case[1]).?);
+    }
+}
+
+test "regex ignores ASCII case in ranges and negated classes" {
+    var re: Regex = .{};
+    try re.compile("^abc$", true);
+    try std.testing.expect(re.find("ABC") != null);
+    try std.testing.expect(re.find("xABC") == null);
+    try std.testing.expect(re.find("ABCx") == null);
+    try re.compile("^[a-f]+[^X]É$", true);
+    try std.testing.expect(re.find("ABcZÉ") != null);
+    try std.testing.expect(re.find("ABcxÉ") == null);
+    try std.testing.expect(re.find("abcZé") == null);
+}
+
+test "regex rejects unsupported syntax and bounds nested groups" {
+    var re: Regex = .{};
+    for ([_][]const u8{ "(", ")", "a(", "(a))", "[", "[]", "[^]", "[z-a]", "[a-\\d]", "a\\", "\\1", "(?=x)", "a**", "*", "a{2}", "a+?", "^*" }) |bad| {
+        if (re.compile(bad, false)) |_| return error.ExpectedFailure else |_| {}
+    }
+    try std.testing.expectError(error.TooDeep, re.compile(&@as([65]u8, @splat('(')), false));
+    try std.testing.expectError(error.PatternTooLong, re.compile(&@as([max_len + 1]u8, @splat('x')), false));
+    try re.compile(&@as([max_len]u8, @splat('|')), false);
+    try std.testing.expect(re.find("") != null);
+    try re.compile("^(a|aa)*b$", false);
+    try std.testing.expect(re.find(&@as([32768]u8, @splat('a'))) == null);
+}

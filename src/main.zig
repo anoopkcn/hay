@@ -582,5 +582,6 @@ test {
     _ = Terminal;
     _ = @import("input.zig");
     _ = @import("Prompt.zig");
+    _ = @import("Regex.zig");
     _ = @import("width.zig");
 }
