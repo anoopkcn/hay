@@ -243,7 +243,7 @@ hay-history-widget() {
   local selected num ret
   selected=$(fc -rl 1 |
     awk '{ cmd = $0; sub(/^ *[0-9]+[*]? +/, "", cmd); if (!seen[cmd]++) print }' |
-    hay -p --history -- "$LBUFFER")
+    hay -p --history -- "${LBUFFER//$'\n'/ }")
   ret=$?
   if [[ -n $selected ]]; then
     num=${selected[(w)1]}
@@ -266,7 +266,7 @@ __hay_history() {
     selected=$(HISTTIMEFORMAT='' history |
         awk '{ sub(/^ *[0-9]+[* ] /, ""); line[NR] = $0 }
              END { for (i = NR; i > 0; i--) if (!seen[line[i]]++) print line[i] }' |
-        hay -p --history -- "$READLINE_LINE") || return
+        hay -p --history -- "${READLINE_LINE//$'\n'/ }") || return
     READLINE_LINE=$selected
     READLINE_POINT=${#READLINE_LINE}
 }
