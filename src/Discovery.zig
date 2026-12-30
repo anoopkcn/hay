@@ -3,10 +3,12 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ignore = @import("Ignore.zig");
+const threads = @import("threads.zig");
 
 dir: ?Io.Dir,
 prefix: []const u8,
 options: Options,
+max_threads: usize = if (@import("builtin").os.tag == .macos) 6 else 12,
 
 pub const Options = struct {
     hidden: bool = false,
@@ -90,9 +92,7 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     if (pool.jobs.len == 0) return;
 
     var group: Io.Group = .init;
-    const max_workers = if (@import("builtin").os.tag == .macos) 6 else 12;
-    const count = @min(max_workers, std.Thread.getCpuCount() catch 1);
-    for (1..count) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    for (1..threads.count(source.max_threads)) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
     pool.work(&worker);
     try group.await(io);
     if (pool.failure) |err| return err;

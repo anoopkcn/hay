@@ -16,6 +16,7 @@ const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Chunk = Store.Chunk;
 const ScoreCache = @import("ScoreCache.zig");
+const threads = @import("threads.zig");
 
 gpa: Allocator,
 io: Io,
@@ -160,9 +161,9 @@ const Job = struct {
     floor: std.atomic.Value(u64) = .init(0),
 };
 
-/// `threads` of 0 uses every CPU.
-pub fn init(gpa: Allocator, io: Io, store: *const Store, threads: usize) Allocator.Error!Searcher {
-    const n = if (threads != 0) threads else std.Thread.getCpuCount() catch 1;
+/// A `count` of 0 uses every CPU that the thread limit allows.
+pub fn init(gpa: Allocator, io: Io, store: *const Store, count: usize) Allocator.Error!Searcher {
+    const n = if (count != 0) count else threads.count(std.math.maxInt(usize));
     const workers = try gpa.alloc(Worker, n);
     for (workers) |*w| w.* = .{};
     return .{ .gpa = gpa, .io = io, .store = store, .workers = workers };
@@ -602,9 +603,9 @@ const TestBed = struct {
     searcher: Searcher,
     canceled: std.atomic.Value(bool),
 
-    fn init(bed: *TestBed, threads: usize) !void {
+    fn init(bed: *TestBed, count: usize) !void {
         bed.store = try .init(testing.allocator);
-        bed.searcher = try .init(testing.allocator, testing.io, &bed.store, threads);
+        bed.searcher = try .init(testing.allocator, testing.io, &bed.store, count);
         bed.canceled = .init(false);
     }
 

@@ -1039,6 +1039,44 @@ class Cli(unittest.TestCase):
                 expected = [f"{name}:{i + 1}:{i % 40 + 10}:{'-' * (i % 40)} level=x ms={i} {'pad' * 8}" for i in range(counts[name])]
                 self.assertTrue(lines == expected, name)
 
+    def test_thread_limit(self):
+        def count_threads(pid):
+            if sys.platform == "linux":
+                return len(os.listdir(f"/proc/{pid}/task"))
+            return len(subprocess.check_output(["ps", "-M", str(pid)]).splitlines()) - 1
+
+        with tempfile.TemporaryDirectory() as root:
+            for i in range(40):
+                folder = Path(root, "tree", str(i % 8))
+                folder.mkdir(parents=True, exist_ok=True)
+                Path(folder, f"{i}.log").write_text("".join(f"level=x ms={j} {'pad' * 8}\n" for j in range(4000)))
+            large = Path(root, "large.log")
+            large.write_text("".join(f"level=x ms={j} {'pad' * 40}\n" for j in range(80000)))
+            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["-d", "tree", "ms="], ["-ed", "tree", "[a-z]+=[0-9]+ "],
+                         ["-fd", "tree", "lvl"], ["-f", "lvl"], ["--files", "-d", "tree"], ["--files", "-fd", "tree", "log"]):
+                with self.subTest(args=args):
+                    def search(*extra):
+                        with large.open("rb") as stdin:
+                            result = subprocess.run([hay, *extra, *args], cwd=root, stdin=stdin, capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        return sorted(result.stdout.splitlines())
+
+                    expected = search()
+                    for limit in (1, 2, 3):
+                        self.assertTrue(search("--threads", str(limit)) == expected, limit)
+            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["-d", "tree", "ms="], ["-ed", "tree", "[a-z]+=[0-9]+ "], ["-fd", "tree", "lvl"], ["-f", "lvl"]):
+                for limit in (1, 2, 3):
+                    with self.subTest(args=args, limit=limit), large.open("rb") as stdin:
+                        with subprocess.Popen([hay, f"--threads={limit}", *args], cwd=root, stdin=stdin, stdout=subprocess.PIPE) as child:
+                            self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                            time.sleep(0.05)
+                            self.assertLessEqual(count_threads(child.pid), limit)
+                            child.stdout.close()
+        for value in ("0", "-1", "x", ""):
+            result = subprocess.run([hay, "--threads", value, "x"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stderr, "hay: --threads needs a positive integer\n")
+
     def test_print_large_stdin_file_in_order(self):
         size = 1 << 20
         filler = (b"x" * 127 + b"\n") * (size // 128 - 1)

@@ -15,6 +15,7 @@ const Session = @import("Session.zig");
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
+const threads = @import("threads.zig");
 const version = @import("build_options").version;
 
 /// A panic must not leave the terminal in raw mode on the alternate screen.
@@ -40,6 +41,7 @@ const usage =
     \\  -H, --hidden                 Include hidden files and directories.
     \\  -I, --no-ignore              Skip ignore rules.
     \\  -S, --max-file-size <bytes>  Skip larger files (default 1048576).
+    \\      --threads <n>            Search with at most this many threads.
     \\
     \\  -p, --picker                 Pick matches interactively.
     \\  -r, --height <rows|percent>  Set the picker height (default 40%).
@@ -70,11 +72,12 @@ const Options = struct {
     json: bool = false,
     max_file_size: ?u32 = null,
     grep_memory: ?u32 = null,
+    threads: ?usize = null,
 
     const Command = enum { print, picker, session, version, help };
 
     const Target = struct { path: []const u8, kind: enum { dir, file, either } };
-    const Flag = enum { dir, file, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, session, json, height, history, hidden, no_ignore, help, version };
+    const Flag = enum { dir, file, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, threads, session, json, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "d", .dir },
@@ -93,6 +96,7 @@ const Options = struct {
         .{ "--max-file-size", .max_file_size },
         .{ "m", .grep_memory },
         .{ "--grep-memory", .grep_memory },
+        .{ "--threads", .threads },
         .{ "s", .session },
         .{ "--session", .session },
         .{ "j", .json },
@@ -170,7 +174,7 @@ const Options = struct {
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .session => options.setMode(.session),
-                .dir, .file, .height, .max_file_size, .grep_memory => {
+                .dir, .file, .height, .max_file_size, .grep_memory, .threads => {
                     if (parameter != null) fail("only one option in '{s}' can take a value", .{name});
                     parameter = flag;
                 },
@@ -218,6 +222,10 @@ const Options = struct {
                 inline .max_file_size, .grep_memory => |field| {
                     @field(options, @tagName(field)) = std.fmt.parseInt(u32, value, 10) catch
                         fail("{s} needs a nonnegative integer", .{name});
+                },
+                .threads => {
+                    options.threads = std.fmt.parseInt(usize, value, 10) catch 0;
+                    if (options.threads == 0) fail("--threads needs a positive integer", .{});
                 },
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
@@ -313,6 +321,7 @@ fn run(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var options: Options = .parse(@ptrCast(args));
+    threads.limit = options.threads;
     try options.selectInput(io, args.len == 1);
 
     var buffer: [64 * 1024]u8 = undefined;
@@ -507,8 +516,9 @@ const LineFilter = struct {
         const file = Io.File.stdin();
         const len = Store.mappableSize(io, file) orelse return;
         if (len < 8 << 20) return;
-        const count: usize = @min(12, std.Thread.getCpuCount() catch return);
-        if (count < 2) return;
+        const total = threads.count(if (threads.limit == null) 12 else 13);
+        if (total < 2) return;
+        const count = if (threads.limit == null) total else total - 1;
         const slots = std.heap.page_allocator.alloc(Pieces.Slot, 4 * count) catch return;
         defer std.heap.page_allocator.free(slots);
         for (slots) |*slot| slot.filled = .unset;
@@ -655,7 +665,7 @@ fn filter(
     color: bool,
 ) !u64 {
     if (store.lineCount() == 0) return 0;
-    const workers = @min(store.chunkSlice().len, std.Thread.getCpuCount() catch 1);
+    const workers = threads.count(store.chunkSlice().len);
     var searcher: Searcher = try .init(gpa, io, store, workers);
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.
@@ -766,6 +776,7 @@ test {
     _ = EditorSession;
     _ = Interface;
     _ = Terminal;
+    _ = threads;
     _ = @import("input.zig");
     _ = @import("Prompt.zig");
     _ = @import("Regex.zig");
