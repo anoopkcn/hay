@@ -1057,6 +1057,36 @@ class Cli(unittest.TestCase):
                     out = subprocess.check_output([hay, *args], stdin=source, timeout=10)
                     self.assertEqual(out, b"hit-first\n" * 96 + line + b"hit-last\n")
 
+    def test_print_lines_across_piece_boundaries(self):
+        piece = 256 << 10
+        lines = [b"start-%06d-%s-end\n" % (i, b"x" * (i * 7919 % 211)) for i in range(80000)]
+        data = b"".join(lines)
+        self.assertGreater(len(data), 8 << 20)
+        for shift in (0, 1, 2, piece - 1, piece, piece + 1):
+            first = b"x" * shift + b"\n" if shift else b""
+            rest = piece - (len(data) + len(first)) % piece
+            last = b"start-" + b"y" * (rest - 10) + b"-end"
+            for final in (last, last + b"\n", b""):
+                with self.subTest(shift=shift, final=len(final)), tempfile.TemporaryFile() as source:
+                    source.write(first + data + final)
+                    end = source.tell()
+                    expected = data + (last + b"\n" if final else b"")
+                    for args in (["-e", "^start-.*-end$"], ["start-"]):
+                        source.seek(0)
+                        self.assertEqual(subprocess.check_output([hay, *args], stdin=source, timeout=10), expected)
+                        self.assertEqual(source.tell(), end)
+
+    def test_print_large_stdin_file_stops_with_its_reader(self):
+        with tempfile.TemporaryFile() as source:
+            source.write(b"main\n" * (4 << 20))
+            source.seek(0)
+            with subprocess.Popen([hay, "main"], stdin=source, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                self.assertEqual(child.stdout.readline(), b"main\n")
+                child.stdout.close()
+                self.assertEqual(child.wait(timeout=10), 0)
+                self.assertEqual(child.stderr.read(), b"")
+
     def test_print_stops_reading_a_truncated_file(self):
         with tempfile.TemporaryFile() as source:
             block = (b"x" * 1023 + b"\n") * 1024

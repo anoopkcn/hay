@@ -65,6 +65,7 @@ prefix: [max_len]u8 = undefined,
 prefix_len: u16 = 0,
 anchored: bool = false,
 ascii_only: bool = true,
+looks_behind: bool = false,
 fixed: enum { no, substring, suffix } = .no,
 filter: Filter = .{},
 canceled: ?*const std.atomic.Value(bool) = null,
@@ -107,6 +108,10 @@ const Parser = struct {
         if (id == max_nodes) return error.ProgramTooLarge;
         const fold = p.syntax.flags.contains(.i);
         if (fold and (op == .char or op == .class or op == .negated_class)) p.re.fold = true;
+        switch (op) {
+            .cr_beginning, .boundary, .nonboundary => p.re.looks_behind = true,
+            else => {},
+        }
         p.re.nodes[id] = .{ .op = op, .arg = arg, .fold = fold };
         p.re.len += 1;
         return id;
@@ -368,28 +373,42 @@ pub const Matcher = struct {
 };
 
 const Dfa = struct {
-    const limit = 128;
+    const limit = 124;
     const unknown = limit;
     const matched = limit + 1;
     const dead = limit + 2;
     const restart = limit + 3;
+    const skip = 128;
     const non_ascii = 128;
     const eof = 129;
     const Before = enum { beginning, word, cr, other };
-    const State = struct { nodes: u64, before: Before, end: u8 = unknown, non_ascii_next: u8 = unknown };
+    const Loop = union(enum) {
+        unknown,
+        no,
+        stops: struct { bytes: [3]u8, non_ascii: bool },
+    };
+    const State = struct {
+        nodes: u64,
+        before: Before,
+        end: u8 = unknown,
+        non_ascii_next: u8 = unknown,
+        loop: Loop = .unknown,
+    };
+    const Next = union(enum) { matched, dead, restart, state: State };
 
     states: [limit]State = undefined,
     transitions: [limit][non_ascii]u8 = undefined,
     count: u8 = 0,
+    after_prefix: u8 = 0,
     full: bool = false,
 
     fn bit(id: u21) u64 {
         return @as(u64, 1) << @intCast(id);
     }
 
-    fn intern(d: *Dfa, nodes: u64, before: Before) u8 {
+    fn intern(d: *Dfa, wanted: State) u8 {
         for (d.states[0..d.count], 0..) |s, i| {
-            if (s.nodes == nodes and s.before == before) return @intCast(i);
+            if (s.nodes == wanted.nodes and s.before == wanted.before) return @intCast(i);
         }
         if (d.count == limit) {
             d.full = true;
@@ -397,12 +416,21 @@ const Dfa = struct {
         }
         const id = d.count;
         d.count += 1;
-        d.states[id] = .{ .nodes = nodes, .before = before };
+        d.states[id] = wanted;
         @memset(&d.transitions[id], unknown);
         return id;
     }
 
     fn step(d: *Dfa, re: *const Regex, state: u8, c: u8) u8 {
+        return switch (d.follow(re, state, c)) {
+            .matched => matched,
+            .dead => dead,
+            .restart => restart,
+            .state => |next| d.intern(next),
+        };
+    }
+
+    fn follow(d: *const Dfa, re: *const Regex, state: u8, c: u8) Next {
         const prev = d.states[state];
         const word = isWord(c);
         const boundary = (prev.before == .word) != word;
@@ -415,7 +443,7 @@ const Dfa = struct {
             seen |= bit(id);
             const node = re.nodes[id];
             switch (node.op) {
-                .accept => return matched,
+                .accept => return .matched,
                 .jump => {},
                 .split => pending |= bit(node.arg),
                 .beginning => if (prev.before != .beginning) continue,
@@ -431,15 +459,61 @@ const Dfa = struct {
             pending |= bit(node.next);
             pending &= ~seen;
         }
-        if (c == eof or next == 0) return dead;
-        if (c < non_ascii and !re.anchored and re.prefix_len != 0 and next == bit(re.start)) return restart;
-        return d.intern(next, if (word) .word else if (c == '\r') .cr else .other);
+        if (c == eof or next == 0) return .dead;
+        if (c < non_ascii and !re.anchored and re.prefix_len != 0 and next == bit(re.start)) return .restart;
+        const before: Before = if (!re.looks_behind) .other else if (word) .word else if (c == '\r') .cr else .other;
+        return .{ .state = .{ .nodes = next, .before = before } };
+    }
+
+    fn stays(d: *const Dfa, re: *const Regex, state: u8, c: u8) bool {
+        const s = d.states[state];
+        return switch (d.follow(re, state, c)) {
+            .state => |next| next.nodes == s.nodes and next.before == s.before,
+            else => false,
+        };
+    }
+
+    fn findLoop(d: *Dfa, re: *const Regex, state: u8) void {
+        d.states[state].loop = .no;
+        var stops: [3]u8 = undefined;
+        var count: usize = 0;
+        for (0..non_ascii) |c| {
+            if (d.stays(re, state, @intCast(c))) continue;
+            if (count == stops.len) return;
+            stops[count] = @intCast(c);
+            count += 1;
+        }
+        if (count == 0) return;
+        @memset(stops[count..], stops[0]);
+        d.states[state].loop = .{ .stops = .{
+            .bytes = stops,
+            .non_ascii = !re.ascii_only or !d.stays(re, state, non_ascii),
+        } };
+        for (d.transitions[0..d.count], 0..) |*row, from| {
+            if (from == state) continue;
+            for (row) |*next| if (next.* == state) {
+                next.* |= skip;
+            };
+        }
+    }
+
+    fn skipLoop(d: *const Dfa, state: u8, bytes: []const u8) []const u8 {
+        return switch (d.states[state].loop) {
+            .stops => |stops| bytes[literal.skipUntil(bytes, stops.bytes, stops.non_ascii)..],
+            else => bytes,
+        };
     }
 
     fn search(d: *Dfa, re: *const Regex, bytes: []const u8) ?bool {
-        if (d.count == 0) _ = d.intern(bit(re.start), .beginning);
-        var state: u8 = 0;
-        var rest = bytes;
+        if (d.count == 0) {
+            _ = d.intern(.{ .nodes = bit(re.start), .before = .beginning });
+            for (re.prefix[0..re.prefix_len]) |c| {
+                d.after_prefix = d.step(re, d.after_prefix, c);
+                if (d.full) return null;
+            }
+        }
+        var state = d.after_prefix;
+        var rest = d.skipLoop(state, bytes[re.prefix_len..]);
         while (rest.len != 0) {
             if (re.canceled) |flag| if (flag.load(.monotonic)) return false;
             const block = rest[0..@min(rest.len, 4096)];
@@ -462,14 +536,25 @@ const Dfa = struct {
                 if (next == unknown) {
                     next = d.step(re, state, c);
                     if (d.full) return null;
+                    if (next == state) {
+                        if (d.states[state].loop == .unknown) d.findLoop(re, state);
+                    } else if (next < limit and d.states[next].loop == .stops) next |= skip;
                     d.transitions[state][c] = next;
+                }
+                if (next >= skip) {
+                    const from = state;
+                    state = next - skip;
+                    const tail = rest[i + 1 ..];
+                    rest = d.skipLoop(state, tail);
+                    if (tail.len - rest.len < 8 and tail.len >= literal.width) d.transitions[from][c] = state;
+                    break;
                 }
                 if (next == restart) {
                     const tail = rest[i + 1 ..];
                     const pos = literal.first(tail, re.prefix[0..re.prefix_len], re.fold) orelse return false;
                     if (pos < 16) d.transitions[state][c] = 0;
-                    rest = tail[pos..];
-                    state = 0;
+                    state = d.after_prefix;
+                    rest = d.skipLoop(state, tail[pos + re.prefix_len ..]);
                     break;
                 }
                 if (next >= limit) return next == matched;
@@ -776,6 +861,35 @@ test "restarting a regex keeps overlapping prefixes and later matches" {
             "aaabbAaabc",
             "ABCx....................abc!",
         }) |line| {
+            try std.testing.expectEqual(re.find(line) != null, matcher.matches(line));
+        }
+    }
+}
+
+test "skipping repeated characters agrees with the first match" {
+    var prng: std.Random.DefaultPrng = .init(99);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "ab", "x9", "X", "q", " ", "é", "\xff", "\r", "................", "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" };
+    for ([_][]const u8{
+        "ab.*x[0-9]",    "a.*b.*x",    "^.*x9$",      "ab[^x]*q",
+        "ab[^x]*é",
+        "ab.*\\bx",      "(?R)ab.*x$", "(?i)AB.*X9",  "[^q]*q[^x]*x9",
+        "ab(.*x|.*q)9?", "ab.*x.*ab",  "x[^ ]+ .*q$", "(?R)a.*(?m)^x",
+        "ab[^\\xe9]*x",  ".*",         "q.*",         "ab.*[^a-z]x",
+        "\\Bx.*\\B9",
+    }) |pattern| {
+        var re: Regex = .{};
+        try re.compile(pattern, false);
+        var matcher: Matcher = .{ .re = &re };
+        for (0..3000) |_| {
+            var buffer: [512]u8 = undefined;
+            var len: usize = 0;
+            for (0..random.uintLessThan(usize, 12)) |_| {
+                const piece = pieces[random.uintLessThan(usize, pieces.len)];
+                @memcpy(buffer[len..][0..piece.len], piece);
+                len += piece.len;
+            }
+            const line = buffer[0..len];
             try std.testing.expectEqual(re.find(line) != null, matcher.matches(line));
         }
     }

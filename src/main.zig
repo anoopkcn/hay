@@ -444,62 +444,115 @@ const LineFilter = struct {
     selector: match.Regex.Filter.Selector = .{},
     printed: bool = false,
 
-    const Job = struct {
-        const capacity = 2 << 20;
+    const Pieces = struct {
+        const size = 256 * 1024;
 
-        filter: LineFilter,
-        output: Io.Writer,
-        buffer: [capacity]u8,
+        filter: *const LineFilter,
+        io: Io,
+        file: Io.File,
+        len: usize,
+        slots: []Slot,
+        vacant: Io.Semaphore,
+        next: std.atomic.Value(usize) = .init(0),
 
-        fn run(job: *Job, data: []const u8) void {
-            std.debug.assert(!job.filter.color and data.len <= job.buffer.len);
-            job.output = .fixed(&job.buffer);
-            job.filter.out = &job.output;
-            job.filter.append(data) catch unreachable;
+        const Slot = struct {
+            filled: Io.Event = .unset,
+            read: usize,
+            head: usize,
+            tail: ?usize,
+            output: Io.Writer,
+            buffer: [size]u8,
+        };
+
+        fn work(p: *Pieces) void {
+            var lines = p.filter.*;
+            var buffer: [size]u8 = undefined;
+            while (true) {
+                p.vacant.waitUncancelable(p.io);
+                const piece = p.next.fetchAdd(1, .monotonic);
+                const start = piece * size;
+                if (start >= p.len) return;
+                const slot = &p.slots[piece % p.slots.len];
+                slot.read = p.file.readPositionalAll(p.io, buffer[0..@min(size, p.len - start)], start) catch 0;
+                slot.output = .fixed(&slot.buffer);
+                lines.out = &slot.output;
+                lines.fill(slot, buffer[0..slot.read]) catch unreachable;
+                slot.filled.set(p.io);
+            }
+        }
+
+        fn stop(p: *Pieces, group: *Io.Group, workers: usize) void {
+            p.next.store(p.len / size + 1, .monotonic);
+            for (0..workers) |_| p.vacant.post(p.io);
+            group.await(p.io) catch {};
         }
     };
 
-    fn filterMapped(self: *LineFilter, io: Io) !void {
+    fn fill(self: *LineFilter, slot: *Pieces.Slot, data: []const u8) !void {
+        const first = std.mem.findScalar(u8, data, '\n') orelse {
+            try self.out.writeAll(data);
+            slot.head = data.len;
+            slot.tail = null;
+            return;
+        };
+        slot.head = first + 1;
+        try self.out.writeAll(data[0..slot.head]);
+        const end = literal.afterLastNewline(data);
+        try self.append(data[slot.head..end]);
+        slot.tail = self.out.end;
+        try self.out.writeAll(data[end..]);
+    }
+
+    fn filterFile(self: *LineFilter, gpa: Allocator, io: Io) !void {
         const file = Io.File.stdin();
         const len = Store.mappableSize(io, file) orelse return;
         if (len < 8 << 20) return;
-        const count: usize = @min(12, std.Thread.getCpuCount() catch return, len / (1 << 20));
+        const count: usize = @min(12, std.Thread.getCpuCount() catch return);
         if (count < 2) return;
-        const input = posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return;
-        defer posix.munmap(input);
-        watchMappedInput();
-        const jobs = std.heap.page_allocator.alloc(Job, count) catch return;
-        defer std.heap.page_allocator.free(jobs);
-        for (jobs) |*job| job.filter = self.*;
+        const slots = std.heap.page_allocator.alloc(Pieces.Slot, 4 * count) catch return;
+        defer std.heap.page_allocator.free(slots);
+        for (slots) |*slot| slot.filled = .unset;
+        const initial = self.*;
+        var pieces: Pieces = .{
+            .filter = &initial,
+            .io = io,
+            .file = file,
+            .len = len,
+            .slots = slots,
+            .vacant = .{ .permits = slots.len },
+        };
+        var group: Io.Group = .init;
+        var workers: usize = 0;
+        while (workers < count) : (workers += 1) group.concurrent(io, Pieces.work, .{&pieces}) catch break;
+        if (workers == 0) return;
+        defer pieces.stop(&group, workers);
 
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(gpa);
         var offset: usize = 0;
-        while (len - offset >= read_size) {
-            const size = @min(Job.capacity, std.math.divCeil(usize, len - offset, count) catch unreachable);
-            var group: Io.Group = .init;
-            var used: usize = 0;
-            for (jobs) |*job| {
-                const rest = input[offset..];
-                const end = literal.afterLastNewline(rest[0..@min(size, rest.len)]);
-                if (end == 0) break;
-                const data = rest[0..end];
-                offset += end;
-                used += 1;
-                if (used == jobs.len) {
-                    job.run(data);
-                } else {
-                    group.concurrent(io, Job.run, .{ job, data }) catch job.run(data);
+        while (offset < len) {
+            const slot = &slots[offset / Pieces.size % slots.len];
+            if (!slot.filled.isSet()) {
+                try self.out.flush();
+                slot.filled.waitUncancelable(io);
+            }
+            if (slot.read < @min(Pieces.size, len - offset)) break;
+            offset += slot.read;
+            const output = slot.output.buffered();
+            try line.appendSlice(gpa, output[0..slot.head]);
+            if (slot.tail) |tail| {
+                try self.append(line.items);
+                if (tail != slot.head) {
+                    try self.out.writeAll(output[slot.head..tail]);
+                    self.printed = true;
                 }
+                line.clearRetainingCapacity();
+                try line.appendSlice(gpa, output[tail..]);
             }
-            try group.await(io);
-            if (used == 0 or (file.length(io) catch return) < len) return;
-            if (Store.seek(file, offset, .start) == null) return;
-            for (jobs[0..used]) |*job| {
-                if (job.output.end == 0) continue;
-                try self.out.writeAll(job.output.buffered());
-                self.printed = true;
-            }
-            try self.out.flush();
+            slot.filled.reset();
+            pieces.vacant.post(io);
         }
+        if (Store.seek(file, offset - line.items.len, .start) == null) return error.Unseekable;
     }
 
     fn readInput(self: *LineFilter, gpa: Allocator, io: Io) !void {
@@ -507,7 +560,7 @@ const LineFilter = struct {
             self.printed = try copyInput(io, self.out);
             return;
         }
-        if (!self.color) try self.filterMapped(io);
+        if (!self.color) try self.filterFile(gpa, io);
         var input: std.ArrayList(u8) = .empty;
         defer input.deinit(gpa);
         while (true) {
