@@ -17,11 +17,11 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 
 ## Performance
 
-| Benchmark | rg 16.0.0 | Hay 0.9.1 |
+| Benchmark | rg 16.0.0 | Hay 0.9.2 |
 |---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 25.9 ms | 7.77 ms |
-| The same search with default settings (hay uses 12 cores) | 25.2 ms | 2.55 ms |
-| The same search in a folder, with the log split into 72 files | 9.62 ms | 3.55 ms |
+| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 24.5 ms | 7.31 ms |
+| The same search with default settings (hay uses 12 cores) | 24.8 ms | 2.39 ms |
+| The same search in a folder, with the log split into 72 files | 9.27 ms | 3.08 ms |
 
 rg searches a single file on one core. In the folder search, which also uses default settings, both tools search several files at once.
 
@@ -36,11 +36,11 @@ In each row, both tools printed the same lines. Times are medians of 100 local r
 
 This table compares fuzzy ranking in hay and [fzf](https://github.com/junegunn/fzf):
 
-| Fuzzy search | fzf 0.77.0 | Hay 0.9.1 |
+| Fuzzy search | fzf 0.77.0 | Hay 0.9.2 |
 |---|---:|---:|
-| `main` in 1 million file paths | 264 ms | 11.1 ms |
-| `cmpnt9zig` in 1 million file paths | 47.2 ms | 5.93 ms |
-| `main` in 20,000 file paths | 7.17 ms | 1.53 ms |
+| `main` in 1 million file paths | 267 ms | 11.1 ms |
+| `cmpnt9zig` in 1 million file paths | 47.1 ms | 5.88 ms |
+| `main` in 20,000 file paths | 7.15 ms | 1.53 ms |
 
 The first row compares these two commands:
 
