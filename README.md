@@ -1,6 +1,8 @@
 # hay
 
-`hay` is an extremely fast command-line search tool. it is up to 10 times faster than `rg`. `hay` also includes a fuzzy picker for files and lines, and it can search the shell history, of course it is faster than `fzf`.
+`hay` is an extremely fast command-line search tool. Like `rg` but faster.
+`hay` also includes a fuzzy picker for files and lines, and it can search the shell history. Like `fzf` but faster.
+`hay` also find entries in your file system. Like `fd` but faster.
 
 ```sh
 hay 'main'
@@ -13,7 +15,7 @@ git ls-files | hay -p
 
 Run `hay` for help.
 
-hay uses only Zig's standard library and runs on macOS and Linux.
+`hay` has no dependencies and uses only Zig's standard library and runs on macOS and Linux.
 
 ## Performance
 
@@ -23,7 +25,7 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 | The same search with default settings (hay uses 12 cores) | 24.8 ms | 2.39 ms |
 | The same search in a folder, with the log split into 72 files | 9.27 ms | 3.08 ms |
 
-rg searches a single file on one core. In the folder search, which also uses default settings, both tools search several files at once.
+`rg` searches a single file on one core. In the folder search, which also uses default settings, both tools search several files at once.
 
 The one-core row compares these two commands:
 
@@ -51,7 +53,7 @@ fzf --filter=main < paths.txt
 
 Both tools use several cores and matched the same lines, though they may rank them in a different order. Times are medians of 50 runs on a generated list of paths, measured in the same way as the table above. They do not show how fast the interactive pickers respond.
 
-## How hay compares with rg
+## How `hay` compares with `rg`
 
 | Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
 |---|---|---|
@@ -160,7 +162,6 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-f`, `--fuzzy` | Rank fuzzy matches by score. |
 | `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-f`. |
 | `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
-| `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents.<br>The default is 1048576. |
 | `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>The picker and sessions use a few more threads,<br>because they read input while they search. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |
@@ -168,6 +169,7 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
+| `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window<br>such as `40%`, which is the default.<br>`100%` takes the whole window. |
 | `-R`, `--history` | Use fuzzy ranking for shell history given newest first.<br>Ties go to the earlier line, and paths earn no file name bonus.<br>Incompatible with content searches. |
 | `-V`, `--version` | Print the version. |
