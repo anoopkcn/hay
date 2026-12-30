@@ -382,12 +382,7 @@ fn run(init: std.process.Init) !void {
     } else {
         // The store maps a regular file, and loses pages of it when another
         // process cuts the file short. Reading one of those raises this signal.
-        const action: posix.Sigaction = .{
-            .handler = .{ .handler = onLostInput },
-            .mask = posix.sigemptyset(),
-            .flags = 0,
-        };
-        posix.sigaction(.BUS, &action, null);
+        watchMappedInput();
         try store.readAll(io, .stdin());
     }
 
@@ -397,6 +392,15 @@ fn run(init: std.process.Init) !void {
     };
     out.flush() catch writeFailed(&stdout);
     std.process.exit(if (printed > 0) 0 else exit_no_match);
+}
+
+fn watchMappedInput() void {
+    const action: posix.Sigaction = .{
+        .handler = .{ .handler = onLostInput },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.BUS, &action, null);
 }
 
 fn onLostInput(_: posix.SIG) callconv(.c) void {
@@ -410,6 +414,8 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
 }
 
 const LineFilter = struct {
+    const read_size = 64 * 1024;
+
     out: *Io.Writer,
     query: *const match.Query,
     color: bool,
@@ -417,12 +423,70 @@ const LineFilter = struct {
     selector: match.Regex.Filter.Selector = .{},
     printed: bool = false,
 
+    const Job = struct {
+        const capacity = 2 << 20;
+
+        filter: LineFilter,
+        output: Io.Writer,
+        buffer: [capacity]u8,
+
+        fn run(job: *Job, data: []const u8) void {
+            std.debug.assert(!job.filter.color and data.len <= job.buffer.len);
+            job.output = .fixed(&job.buffer);
+            job.filter.out = &job.output;
+            job.filter.append(data) catch unreachable;
+        }
+    };
+
+    fn filterMapped(self: *LineFilter, io: Io) !void {
+        const file = Io.File.stdin();
+        const len = Store.mappableSize(io, file) orelse return;
+        if (len < 8 << 20) return;
+        const count: usize = @min(12, std.Thread.getCpuCount() catch return, len / (1 << 20));
+        if (count < 2) return;
+        const input = posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return;
+        defer posix.munmap(input);
+        watchMappedInput();
+        const jobs = std.heap.page_allocator.alloc(Job, count) catch return;
+        defer std.heap.page_allocator.free(jobs);
+        for (jobs) |*job| job.filter = self.*;
+
+        var offset: usize = 0;
+        while (len - offset >= read_size) {
+            const size = @min(Job.capacity, std.math.divCeil(usize, len - offset, count) catch unreachable);
+            var group: Io.Group = .init;
+            var used: usize = 0;
+            for (jobs) |*job| {
+                const rest = input[offset..];
+                const end = literal.afterLastNewline(rest[0..@min(size, rest.len)]);
+                if (end == 0) break;
+                const data = rest[0..end];
+                offset += end;
+                used += 1;
+                if (used == jobs.len) {
+                    job.run(data);
+                } else {
+                    group.concurrent(io, Job.run, .{ job, data }) catch job.run(data);
+                }
+            }
+            try group.await(io);
+            if (used == 0 or (file.length(io) catch return) < len) return;
+            if (Store.seek(file, offset, .start) == null) return;
+            for (jobs[0..used]) |*job| {
+                if (job.output.end == 0) continue;
+                try self.out.writeAll(job.output.buffered());
+                self.printed = true;
+            }
+            try self.out.flush();
+        }
+    }
+
     fn readInput(self: *LineFilter, gpa: Allocator, io: Io) !void {
         if (self.query.isEmpty()) {
             self.printed = try copyInput(io, self.out);
             return;
         }
-        const read_size = 64 * 1024;
+        if (!self.color) try self.filterMapped(io);
         var input: std.ArrayList(u8) = .empty;
         defer input.deinit(gpa);
         while (true) {

@@ -244,11 +244,8 @@ pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
 /// file short, reading a line that was lost ends this process with SIGBUS.
 fn mapFile(s: *Store, io: Io, file: Io.File) !void {
     if (s.slabs.items.len != 0) return;
-    const stat = file.stat(io) catch return;
-    if (stat.kind != .file) return;
-    if ((seek(file, 0, .current) orelse return) != 0) return;
-    if (stat.size < s.piece_len or stat.size > std.math.maxInt(u32) - match.pad) return;
-    const len: usize = @intCast(stat.size);
+    const len = mappableSize(io, file) orelse return;
+    if (len < s.piece_len or len > std.math.maxInt(u32) - match.pad) return;
 
     // The slab is memory first and the file is mapped over its start, so
     // that the padding after the last line is readable whatever the file's
@@ -265,10 +262,16 @@ fn mapFile(s: *Store, io: Io, file: Io.File) !void {
     _ = seek(file, len, .start);
 }
 
+pub fn mappableSize(io: Io, file: Io.File) ?usize {
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or (seek(file, 0, .current) orelse return null) != 0) return null;
+    return std.math.cast(usize, stat.size);
+}
+
 /// Moves the file position to `offset` from the start of the file or from
 /// where it is, and returns the new position. Returns null for a file that
 /// has no position.
-fn seek(file: Io.File, offset: u64, from: enum { start, current }) ?u64 {
+pub fn seek(file: Io.File, offset: u64, from: enum { start, current }) ?u64 {
     switch (builtin.os.tag) {
         .linux => {
             const linux = std.os.linux;

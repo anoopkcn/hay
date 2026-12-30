@@ -948,6 +948,60 @@ class Cli(unittest.TestCase):
                     self.assertEqual([(h["line"], h["column"]) for h in hits], [(16385, 4), (16388, 1)])
                     self.assertEqual(hits[1]["matches"], list(range(len(second))))
 
+    def test_print_large_stdin_file_in_order(self):
+        size = 1 << 20
+        filler = (b"x" * 127 + b"\n") * (size // 128 - 1)
+        with tempfile.TemporaryFile() as source:
+            expected = []
+            for i in range(26):
+                line = f"hit-{i:02} ".encode() + b"x" * 120 + b"\n"
+                source.write(filler + line)
+                expected.append(line)
+            source.write(b"skip\nhit-26 last")
+            expected.append(b"hit-26 last\n")
+            end = source.tell()
+            for args, offset, lines in (
+                (["-ep", r"^hit-\d\d "], 0, expected),
+                (["-ilp", "HIT-"], 0, expected),
+                (["-lp", "hit-"], size, expected[1:]),
+                (["-ep", "^missing"], 0, []),
+            ):
+                with self.subTest(args=args):
+                    source.seek(offset)
+                    result = subprocess.run([hay, *args], stdin=source, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if lines else 1, result.stderr)
+                    self.assertEqual(result.stdout, b"".join(lines))
+                    self.assertEqual(source.tell(), end)
+
+    def test_print_large_stdin_file_with_long_lines(self):
+        line = b"hit-" + b"y" * (3 << 20) + b"\n"
+        data = (b"hit-first\n" + b"x" * 65535 + b"\n") * 96 + line + b"hit-last"
+        with tempfile.TemporaryFile() as source:
+            source.write(data)
+            for args in (["-ep", "^hit-"], ["-lp", "hit-"]):
+                with self.subTest(args=args):
+                    source.seek(0)
+                    out = subprocess.check_output([hay, *args], stdin=source, timeout=10)
+                    self.assertEqual(out, b"hit-first\n" * 96 + line + b"hit-last\n")
+
+    def test_print_stops_reading_a_truncated_file(self):
+        with tempfile.TemporaryFile() as source:
+            block = (b"x" * 1023 + b"\n") * 1024
+            for _ in range(32):
+                source.write(block)
+            source.write(b"x last line\n")
+            source.seek(0)
+            with subprocess.Popen([hay, "-lp", "x"], stdin=source, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                self.assertEqual(os.read(child.stdout.fileno(), 1), b"x")
+                os.ftruncate(source.fileno(), 0)
+                out, err = child.communicate(timeout=10)
+                self.assertNotIn(b"x last line", out)
+                if child.returncode != 0:
+                    self.assertEqual(child.returncode, 2, err)
+                    self.assertIn(b"cut short", err)
+
     def test_regex_streams_before_eof(self):
         self.start("-ep", "^x+y$")
         self.feed(b"xxy\nx")
