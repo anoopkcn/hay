@@ -27,7 +27,7 @@ Both tools printed the same 28,166 lines. Times are medians of 10 local runs on 
 
 | Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
 |---|---|---|
-| Pick a file under `src/` | `hay --files src` | `rg --files src` lists paths |
+| List files under `src/` | `hay --files -d src` | `rg --files src` |
 | Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` prints matching lines |
 | Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` |
 | Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking |
