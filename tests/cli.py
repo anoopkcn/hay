@@ -795,6 +795,13 @@ class Cli(unittest.TestCase):
                     output.seek(0)
                     self.assertEqual(output.read(), data)
 
+    def test_ranked_output_across_buffer_boundaries(self):
+        sizes = (65535, 65536, 65537, 131073)
+        lines = [b"main" + b"x" * (size - 4) for size in sizes]
+        data = b"\n".join(reversed(lines))
+        result = subprocess.check_output([hay, "-p", "main"], input=data, timeout=5)
+        self.assertEqual(result, b"\n".join(lines) + b"\n")
+
     def test_picker_without_color(self):
         self.start("-q", "ab", env=color_env(NO_COLOR="1"))
         self.feed(b"a-b\n")

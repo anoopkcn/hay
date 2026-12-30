@@ -503,8 +503,16 @@ fn filter(
             @prefetch(later.ptr, .{});
             @prefetch(later.ptr + 64, .{});
         }
-        try out.writeAll(store.line(hit.line()));
-        try out.writeByte('\n');
+        const line = store.line(hit.line());
+        const space = out.unusedCapacitySlice();
+        if (space.len > line.len) {
+            @memcpy(space[0..line.len], line);
+            space[line.len] = '\n';
+            out.advance(line.len + 1);
+        } else {
+            try out.writeAll(line);
+            try out.writeByte('\n');
+        }
     }
     return hits.len;
 }
