@@ -23,15 +23,15 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 
 Both tools printed the same 28,166 lines. Times are medians of 10 local runs on a 12-core Apple M6 with the log redirected to stdin and output sent to `/dev/null`. Hay could use all 12 cores.
 
-## How hay compares with rg and fzf
+## How hay compares with rg
 
-| Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | [fzf](https://github.com/junegunn/fzf) |
-|---|---|---|---|
-| Pick a file under `src/` | `hay --files src` | `rg --files src` lists paths | `fzf --walker-root=src` |
-| Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` prints matching lines | `rg -n 'fn main' src \| fzf` lets you pick from rg's matches |
-| Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` | `fzf -e +x +i +s -f main` |
-| Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking | `fzf -f srcmain` |
-| Search with a regular expression | `hay -ed src 'fn [a-z]+'` | `rg 'fn [a-z]+' src` | Use a command such as `rg` to supply matches |
+| Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
+|---|---|---|
+| Pick a file under `src/` | `hay --files src` | `rg --files src` lists paths |
+| Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` prints matching lines |
+| Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` |
+| Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking |
+| Search with a regular expression | `hay -ed src 'fn [a-z]+'` | `rg 'fn [a-z]+' src` |
 
 ## Install
 
