@@ -313,6 +313,24 @@ fn firstBits(n: usize) u64 {
     return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
 }
 
+fn regexCandidates(chunk: *const Chunk, count: u32, re: *const match.Regex) ?Words {
+    if (count == 0) return null;
+    var selector: match.Regex.Filter.Selector = .{};
+    const end = chunk.offsets[count] - 1;
+    const data = chunk.slab[chunk.offsets[0]..end];
+    const probe = selector.choose(&re.filter, data, re.fold) orelse return null;
+    var words: Words = @splat(0);
+    var i: usize = 0;
+    while (i < count) {
+        const start = chunk.offsets[i];
+        const at = probe.find(chunk.slab[start..end], re.fold) orelse break;
+        while (chunk.offsets[i + 1] <= start + at) i += 1;
+        words[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        i += 1;
+    }
+    return words;
+}
+
 fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
@@ -329,7 +347,12 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
     }
     const narrow = job.query.content and known_count == count;
     const indexed = if (job.query.content and job.use_masks and !narrow) chunk.index else null;
-    const candidates_by_word = if (indexed) |index| index.intersect(chunk, job.query.mask) else undefined;
+    const candidates_by_word: ?Words = if (indexed) |index|
+        index.intersect(chunk, job.query.mask)
+    else if (!ranked and job.query.regex != null and known_count == 0)
+        regexCandidates(chunk, count, job.query.regex.?)
+    else
+        null;
 
     const sample = if (job.cache) |cache| cache.sampleChunk(job.io, c, count, job.reuse) else null;
     var block: ?*ScoreCache.Block = null;
@@ -353,8 +376,8 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
             if (job.canceled.load(.monotonic)) return;
             candidates &= ~chunk.retired[word];
         }
-        if (indexed != null) {
-            candidates &= candidates_by_word[word];
+        if (candidates_by_word) |*words| {
+            candidates &= words[word];
         } else if (job.use_masks and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
             // One comparison per line rejects those that lack a query
             // character.

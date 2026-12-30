@@ -495,14 +495,12 @@ const Page = struct {
     }
 
     pub fn scoreFile(p: *Page, matcher: *match.Matcher, path: []const u8, data: []const u8) !void {
-        var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
-        var n: u64 = 0;
-        while (lines.next()) |line| {
+        var lines = p.query.candidateLines(data);
+        while (lines.nextNumbered()) |line| {
             if (p.canceled.load(.monotonic)) return;
-            n += 1;
             const score = matcher.score(p.query, line) orelse continue;
             if (score < p.floor.load(.monotonic)) continue;
-            var hit: Item = .{ .loc = .{ .path = path, .line = n }, .text = line, .score = score };
+            var hit: Item = .{ .loc = .{ .path = path, .line = lines.number }, .text = line, .score = score };
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             var pos = p.len;

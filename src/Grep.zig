@@ -367,12 +367,10 @@ pub const Filter = struct {
     failed: bool = false,
 
     fn consume(s: *Filter, path: []const u8, _: Stamp, data: []const u8) !void {
-        var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
-        var number: usize = 0;
+        var lines = s.query.candidateLines(data);
         var locked = false;
         defer if (locked) s.mutex.unlock(s.io);
-        while (lines.next()) |line| {
-            number += 1;
+        while (lines.nextNumbered()) |line| {
             const span = s.query.findRange(line) orelse continue;
             if (!locked) {
                 s.mutex.lockUncancelable(s.io);
@@ -380,7 +378,7 @@ pub const Filter = struct {
                 if (s.failed) return error.WriteFailed;
             }
             errdefer s.failed = true;
-            try s.out.print("{s}:{d}:{d}:", .{ path, number, span.start + 1 });
+            try s.out.print("{s}:{d}:{d}:", .{ path, lines.number, span.start + 1 });
             try s.query.writeLine(line, span, s.out, s.color);
             s.printed = true;
         }

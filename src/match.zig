@@ -289,6 +289,12 @@ pub const Query = struct {
         return q.len != 0;
     }
 
+    pub fn candidateLines(q: *const Query, data: []const u8) Regex.Filter.Lines {
+        var selector: Regex.Filter.Selector = .{};
+        if (q.regex) |re| return re.candidateLines(&selector, data);
+        return .{ .data = data, .probe = null, .fold = false };
+    }
+
     pub fn findRange(q: *const Query, line: []const u8) ?Regex.Match {
         if (q.regex) |re| return re.find(line);
         const text = q.literal_text orelse "";

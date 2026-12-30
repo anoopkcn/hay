@@ -1,6 +1,7 @@
 const Regex = @This();
 const std = @import("std");
 const literal = @import("literal.zig");
+pub const Filter = @import("RegexFilter.zig");
 
 const max_len = @import("Prompt.zig").max_len;
 const max_nodes = 3 * max_len + 2;
@@ -64,6 +65,7 @@ prefix: [max_len]u8 = undefined,
 prefix_len: u16 = 0,
 anchored: bool = false,
 fixed: enum { no, substring, suffix } = .no,
+filter: Filter = .{},
 canceled: ?*const std.atomic.Value(bool) = null,
 
 pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
@@ -74,6 +76,7 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     const expr = try parser.expression(0);
     if (parser.rest.len != 0) return error.InvalidGroup;
     re.start = expr.start;
+    re.filter = expr.filter;
     re.nodes[expr.exit].next = parser.emit(.accept, 0);
 
     var node = re.nodes[re.start];
@@ -95,7 +98,7 @@ const Parser = struct {
     re: *Regex,
     rest: []const u8,
 
-    const Fragment = struct { start: u16, exit: u16 };
+    const Fragment = struct { start: u16, exit: u16, filter: Filter = .{} };
 
     fn emit(p: *Parser, op: Op, arg: u21) u16 {
         const id = p.re.len;
@@ -125,22 +128,32 @@ const Parser = struct {
             p.re.nodes[right.exit].next = join;
             const split = p.emit(.split, left.start);
             p.re.nodes[split].next = right.start;
-            left = .{ .start = split, .exit = join };
+            const filter = Filter.alternation(&left.filter, &right.filter);
+            left = .{ .start = split, .exit = join, .filter = filter };
         }
         return left;
     }
 
     fn sequence(p: *Parser, depth: usize) Error!Fragment {
         var result: ?Fragment = null;
+        var filter: Filter = .{};
+        var probe: Filter.Probe = .{};
         while (p.rest.len != 0 and p.rest[0] != '|' and p.rest[0] != ')') {
             const grouped = p.rest[0] == '(';
             var part = try p.atom(depth);
-            if (p.rest.len != 0 and std.mem.findScalar(u8, "*+?", p.rest[0]) != null) {
+            const repeat = if (p.rest.len == 0) 0 else p.rest[0];
+            const optional = repeat == '*' or repeat == '?';
+            const contiguous = !optional and part.start == part.exit and p.extendProbe(&probe, part.start);
+            if (!contiguous or repeat == '+' or probe.other != null) {
+                filter.add(probe);
+                probe = .{};
+                if (!optional) for (part.filter.probes[0..part.filter.count]) |inner| filter.add(inner);
+            }
+            if (optional or repeat == '+') {
                 if (!grouped) switch (p.re.nodes[part.start].op) {
                     .beginning, .end, .boundary, .nonboundary => return error.InvalidRepeat,
                     else => {},
                 };
-                const repeat = p.rest[0];
                 p.rest = p.rest[1..];
                 if (repeat != '?') {
                     const loop = p.emit(.split, part.start);
@@ -160,7 +173,35 @@ const Parser = struct {
                 prev.exit = part.exit;
             } else result = part;
         }
-        return result orelse p.single(.jump, 0);
+        filter.add(probe);
+        var seq = result orelse p.single(.jump, 0);
+        seq.filter = filter;
+        return seq;
+    }
+
+    fn extendProbe(p: *Parser, probe: *Filter.Probe, id: u16) bool {
+        const node = p.re.nodes[id];
+        if (node.op == .char and node.arg < 128 and node.arg != '\n') {
+            probe.append(@intCast(node.arg));
+            return true;
+        }
+        if (node.op != .class or probe.len == 0 or probe.len == probe.bytes.len) return false;
+        const first = p.re.ranges[node.arg];
+        if (first.shortcut != 0 or first.high >= 128 or first.high - first.low > 1) return false;
+        var last = first.high;
+        if (!first.last) {
+            const second = p.re.ranges[node.arg + 1];
+            if (first.low != first.high or !second.last or second.shortcut != 0 or
+                second.high >= 128 or second.low != second.high) return false;
+            last = second.high;
+        }
+        if (first.low == '\n' or last == '\n') return false;
+        probe.append(@intCast(first.low));
+        if (last != first.low) {
+            probe.other = probe.bytes;
+            probe.other.?[probe.len - 1] = @intCast(last);
+        }
+        return true;
     }
 
     fn atom(p: *Parser, depth: usize) Error!Fragment {
@@ -284,6 +325,10 @@ pub fn find(re: *const Regex, line: []const u8) ?Match {
     return re.run(line, pos);
 }
 
+pub fn candidateLines(re: *const Regex, selector: *Filter.Selector, data: []const u8) Filter.Lines {
+    return .{ .data = data, .probe = selector.choose(&re.filter, data, re.fold), .fold = re.fold };
+}
+
 fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
     var lists: [2]List = .{ .{}, .{} };
     var current = &lists[0];
@@ -404,4 +449,62 @@ test "regex rejects unsupported syntax and bounds nested groups" {
     try std.testing.expect(re.find("") != null);
     try re.compile("^(a|aa)*b$", false);
     try std.testing.expect(re.find(&@as([32768]u8, @splat('a'))) == null);
+}
+
+test "the prefilter can change required strings as the input changes" {
+    var re: Regex = .{};
+    try re.compile("svc-(0[0-9]|1[0-5]).*ms=[89][0-9][0-9]", false);
+    var selector: Filter.Selector = .{};
+    const gap: [256 * 1024]u8 = @splat('\n');
+    const first = "svc-20 ms=100\nsvc-10 ms=900\n" ++ &gap;
+    var lines_a = re.candidateLines(&selector, first);
+    try std.testing.expectEqualStrings("svc-10 ms=900", lines_a.next().?);
+    try std.testing.expect(lines_a.next() == null);
+    const second = "ms=800\nms=900\nsvc-12 ms=833\n";
+    var lines_b = re.candidateLines(&selector, second);
+    try std.testing.expectEqualStrings("svc-12 ms=833", lines_b.next().?);
+    try std.testing.expect(lines_b.next() == null);
+}
+
+test "the prefilter retains every matching line" {
+    var prng: std.Random.DefaultPrng = .init(321);
+    const random = prng.random();
+    var input: [8192]u8 = undefined;
+    const alphabet = "abXYab89_ .\n\n";
+    for (&input) |*c| c.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+    const tail = "\n\néXa9a\nX\xffb.\nX\x00a\nabc89\nxyAB8\n9xy\nx9\nabXY9\n";
+    @memcpy(input[input.len - tail.len ..], tail);
+    for ([_][]const u8{
+        "^$",            "a|ab",            "a|",          "a*ab",
+        "(a|aa)*b",      "(a?)*",           "(a*)+b$",     "^(a|b)+$",
+        "a(b|x)?y",      "(ab[89])*XY",     "^ab.*XY[89]", "ab[8-9].*",
+        "[a-z]+XY[89]?", "ab[89]+a",        "ab[8]9",      "((a|b)x)+y",
+        "[^X]+b",        "ab[a-z]",         "ab|XY",       "ab[89]|XY",
+        "\\b(a|b)\\B",   "(^|\\b)X\\w*\\b", "\\B$",        "^\\D+\\s",
+        "a.+b.+X.+8.+9", "X.\\w",           "ab|bcd|XY",   "XY|ab[89]?",
+        "ab\\n",         "XY[8\\n]",        "\\.a",        "a\\b|\\B_",
+        "ab[aé]",
+        "éX",
+        "X\u{fffd}b",
+    }) |pattern| {
+        for ([_]bool{ false, true }) |fold| {
+            var re: Regex = .{};
+            try re.compile(pattern, fold);
+            var selector: Filter.Selector = .{};
+            var filtered = re.candidateLines(&selector, &input);
+            var expected = std.mem.splitScalar(u8, input[0 .. input.len - 1], '\n');
+            var number: usize = 0;
+            var candidate = filtered.nextNumbered();
+            while (expected.next()) |line| {
+                number += 1;
+                const found = re.find(line) != null;
+                if (found) try std.testing.expect(candidate != null and filtered.number == number);
+                if (candidate != null and filtered.number == number) {
+                    try std.testing.expectEqualSlices(u8, line, candidate.?);
+                    candidate = filtered.nextNumbered();
+                }
+            }
+            try std.testing.expect(candidate == null);
+        }
+    }
 }

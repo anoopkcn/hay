@@ -413,6 +413,7 @@ const LineFilter = struct {
     out: *Io.Writer,
     query: *const match.Query,
     color: bool,
+    selector: match.Regex.Filter.Selector = .{},
     printed: bool = false,
 
     fn readInput(self: *LineFilter, gpa: Allocator, io: Io) !void {
@@ -448,7 +449,7 @@ const LineFilter = struct {
         if (self.query.isEmpty()) {
             try self.out.writeAll(data);
         } else if (self.query.regex) |re| {
-            var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+            var lines = re.candidateLines(&self.selector, data);
             var found = false;
             while (lines.next()) |line| {
                 const span = re.find(line) orelse continue;

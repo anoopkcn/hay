@@ -929,6 +929,25 @@ class Cli(unittest.TestCase):
             out = subprocess.check_output([hay, "source", "-ep", "$"], input=b"", cwd=tmp, timeout=5)
             self.assertEqual(out.splitlines()[1], b"source:2:5:skip")
 
+    def test_regex_prefilter_keeps_lines_columns_and_order(self):
+        pattern = r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9][0-9]"
+        miss = b"svc-01 ms=100\n"
+        first = "é svc-12 ms=900".encode()
+        second = b"svc-01 ms=801 ms=990"
+        data = (miss * 16384 + first + b"\n" + b"ms=900 svc-02\n" +
+                b"svc-10 " + b"a" * 65536 + b" ms=100\n" + second)
+        out = subprocess.check_output([hay, "-ep", pattern], input=data, timeout=5)
+        self.assertEqual(out, first + b"\n" + second + b"\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log").write_bytes(data)
+            out = subprocess.check_output([hay, "log", "-ep", pattern], cwd=tmp, timeout=5)
+            self.assertEqual(out, b"log:16385:4:" + first + b"\nlog:16388:1:" + second + b"\n")
+            for budget in (256, 0):
+                with self.session("log", "-es", "-m", str(budget), cwd=tmp) as child:
+                    hits = self.session_pages(child, 1, pattern)[-1]["results"]
+                    self.assertEqual([(h["line"], h["column"]) for h in hits], [(16385, 4), (16388, 1)])
+                    self.assertEqual(hits[1]["matches"], list(range(len(second))))
+
     def test_regex_streams_before_eof(self):
         self.start("-ep", "^x+y$")
         self.feed(b"xxy\nx")
