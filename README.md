@@ -15,25 +15,41 @@ hay uses only Zig's standard library and runs on macOS and Linux. It takes inspi
 
 ## Performance
 
-Each command read the same file of 1,000,000 generated ASCII paths (81,040,519 bytes) on stdin and printed every match to `/dev/null`. Times are medians of 12 runs from process startup to exit. They exclude directory scans and interactive use.
+Each command read a regular file redirected to stdin and printed every match to `/dev/null`. Times are medians of 12 runs from process startup to exit. They exclude directory scans and interactive use. Input from a pipe follows a different path.
 
-| Search | Matches | hay 0.5.1 (source) | [rg 16.0.0](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) | [fzf 0.77.0](https://github.com/junegunn/fzf/releases/tag/v0.77.0) |
+The tests ran on 2026-12-30 on a 12-core Apple M6 running macOS 27.3. All Hay builds used Zig 0.17.1 and `zig build --release`. Both tables show results for commit `027d89f`. The regex table also includes [hay 0.6.0](https://github.com/anoopkcn/hay/releases/tag/v0.6.0) and commit `e80ab8a`, which cached regex transitions but still searched the log on one core.
+
+### One million paths
+
+The input contained 1,000,000 generated ASCII paths (81,040,519 bytes).
+
+| Search | Matches | hay `027d89f` | [rg 16.0.0](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) | [fzf 0.77.0](https://github.com/junegunn/fzf/releases/tag/v0.77.0) |
 |---|---:|---:|---:|---:|
-| Literal `main` | 125,000 | 10.2 ms | 13.1 ms | 155.0 ms |
-| Literal `module-987654` | 1 | 8.1 ms | 9.4 ms | 99.3 ms |
-| Literal `main`, ignoring case | 375,000 | 14.1 ms | 28.0 ms | 351.1 ms |
-| Fuzzy `srcmain` | 375,000 | 16.6 ms | N/A | 292.4 ms |
-| Fuzzy `main zig` | 125,000 | 10.6 ms | N/A | 142.6 ms |
-| Fuzzy `987654` | 57 | 7.2 ms | N/A | 37.6 ms |
+| Literal `main` | 125,000 | 5.1 ms | 13.6 ms | 167.9 ms |
+| Literal `module-987654` | 1 | 4.4 ms | 8.7 ms | 91.9 ms |
+| Literal `main`, ignoring case | 375,000 | 5.4 ms | 25.0 ms | 305.2 ms |
+| Fuzzy `srcmain` | 375,000 | 15.5 ms | N/A | 292.8 ms |
+| Fuzzy `main zig` | 125,000 | 9.6 ms | N/A | 143.9 ms |
+| Fuzzy `987654` | 57 | 6.0 ms | N/A | 31.3 ms |
 
-Literal searches produced identical output byte for byte. For fuzzy searches, the benchmark sorted the output to verify that the same lines matched, then timed each tool with its own ranking. The table shows N/A for ripgrep because it does not rank fuzzy matches.
+Literal searches produced identical output byte for byte. For fuzzy searches, the benchmark sorted the output to verify that the same lines matched, then timed each tool with its own ranking. Ripgrep does not rank fuzzy matches.
 
-The tests ran on 2026-12-29 on a 12-core Apple M6 running macOS 27.3. The source build used `zig build --release` with Zig 0.17.1 at commit `82cb491`. The other columns use the latest macOS arm64 release binaries available that day.
+### Regex searches on a 50 MB log
+
+The first pattern finds requests to services 00 through 15 that took at least 800 ms. Hay printed all 28,166 matches in 4.1 ms, down from 11.6 ms at `e80ab8a`. With several cores working in parallel, total CPU time rose from 10.7 ms to 14.4 ms.
+
+| Pattern | Matches | hay `027d89f` | hay `e80ab8a` | hay 0.6.0 | rg 16.0.0 |
+|---|---:|---:|---:|---:|---:|
+| `svc-(0[0-9]\|1[0-5]).*ms=[89][0-9]{2}` | 28,166 | 4.1 ms | 11.6 ms | 238.3 ms | 24.6 ms |
+| `ERROR.*ms=[89][0-9]{2}` | 2,782 | 3.7 ms | 8.2 ms | 30.6 ms | 7.8 ms |
+| `ERROR\|DEBUG` | 50,117 | 3.9 ms | 8.6 ms | 312.8 ms | 10.9 ms |
+
+The generated log contained 500,000 lines (50,347,177 bytes) and matched the [checksum published by Blood](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L85-L93). All four commands produced identical output for each pattern. Only the two older Hay builds needed `[0-9][0-9]` in place of `[0-9]{2}`.
 
 <details>
-<summary>Reproduce the comparison</summary>
+<summary>Reproduce the comparisons</summary>
 
-Generate the input in an empty directory with Python 3.
+Generate the input files in an empty directory with Python 3.
 
 ```sh
 python3 - <<'PY' > paths.txt
@@ -45,13 +61,34 @@ for i in range(1_000_000):
 PY
 ```
 
-Replace `QUERY` with the text from the table. Quote queries that contain spaces. Clear any `FZF_*` and `RIPGREP_*` environment settings. After checking the output, run each command once to warm up, then time 12 rounds with `< paths.txt > /dev/null`. Rotate which command runs first in each round.
+```sh
+python3 - <<'PY' > log.txt
+words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu".split()
+levels = {0: "ERROR", 1: "WARN", 2: "DEBUG"}
+a, b = 7, 11
+for i in range(500_000):
+    a = (251 * a + 11) % 32749
+    b = (241 * b + 7) % 32719
+    r = a * 32719 + b
+    level = levels.get(r % 20, "INFO")
+    extra = " NEEDLE_A" if i % 997 == 0 else ""
+    print(f"2026-12-10T12:{i // 60 % 60:02}:{i % 60:02}Z level={level} "
+          f"svc=svc-{r % 32:02} host=node-{r % 128:03} req={i:07} "
+          f"ms={r % 900 + 1:03} trace={r:08x} msg={words[r % 12]}{extra}")
+PY
+```
+
+Clear any `FZF_*` and `RIPGREP_*` environment settings. For the path searches, replace `QUERY` with the text from the table and quote queries that contain spaces. Use `< paths.txt` for input.
 
 | Tool | Literal | Literal, ignoring case | Ranked fuzzy |
 |---|---|---|---|
-| hay (source) | `hay -lp QUERY` | `hay -ilp QUERY` | `hay -p QUERY` |
+| hay | `hay -lp QUERY` | `hay -ilp QUERY` | `hay -p QUERY` |
 | rg | `rg --no-config -F QUERY` | `rg --no-config -Fi QUERY` | N/A |
 | fzf | `fzf -e +x +i +s -f QUERY` | `fzf -e +x -i +s -f QUERY` | `fzf -f QUERY` |
+
+For the log searches, use `hay -ep 'PATTERN' < log.txt` with each Hay build and `rg --no-config 'PATTERN' < log.txt`. Use the pattern from the table for `027d89f` and ripgrep. For Hay 0.6.0 and `e80ab8a`, replace `[0-9]{2}` with `[0-9][0-9]`.
+
+Check the output first. Then redirect stdout to `/dev/null`, run each command once to warm up and time 12 rounds. Rotate which command runs first in each round.
 
 </details>
 
@@ -65,7 +102,7 @@ The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot
 
 For `-lp` and `-ep` without color, Hay can map a regular file of at least 8 MiB redirected to stdin. It splits the input at line boundaries, searches up to 12 pieces at a time and buffers up to 24 MiB of output to print matches in order. Hay reads pipes, smaller files and partially read files as a stream.
 
-For regex searches, Hay looks for strings that every match must contain. A line matching `ERROR.*ms=[89]` must contain `ERROR` and either `ms=8` or `ms=9`. Hay samples the input to see which condition rules out more lines. It uses vector instructions to skip those lines and checks the full pattern on the rest.
+For regex searches, Hay samples the input to find which required strings rule out the most lines. In the log above, every line contains `svc-`, but only 56,233 contain `ms=8` or `ms=9`. Checking for those strings first lets Hay skip the full regex on nearly 89% of the lines.
 
 When Hay only needs to know whether a line matches, it caches transitions between regex states. For an ASCII pattern, all non-ASCII characters share one transition per state. If a partial match fails and the pattern must start with a literal string, Hay can jump to the next occurrence of that string. For larger patterns, a full cache or exact match positions, Hay tracks possible matches character by character.
 
@@ -79,7 +116,7 @@ When Hay only needs to know whether a line matches, it caches transitions betwee
 | Rank fuzzy matches from stdin | `hay -p srcmain` | No fuzzy ranking | `fzf -f srcmain` |
 | Search with a regular expression | `hay src -gep 'fn [a-z]+'` | `rg 'fn [a-z]+' src` | Use a command such as `rg` to supply matches |
 
-The [benchmarks](#performance) compare how quickly these tools search one million paths.
+The [benchmarks](#performance) compare searches over one million paths and a 50 MB log.
 
 ## Install
 
