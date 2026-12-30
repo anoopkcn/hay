@@ -81,6 +81,7 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
         .source = source,
         .root_len = root.len + 1,
         .sink = sink,
+        .unstarted = threads.count(source.max_threads) - 1,
     };
     defer {
         while (pool.jobs.popFront()) |job| gpa.free(job.path);
@@ -91,10 +92,8 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     try pool.scan(&worker, dir, .{ .path = root, .ignore = ignore });
     if (pool.jobs.len == 0) return;
 
-    var group: Io.Group = .init;
-    for (1..threads.count(source.max_threads)) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
     pool.work(&worker);
-    try group.await(io);
+    try pool.group.await(io);
     if (pool.failure) |err| return err;
 }
 
@@ -153,6 +152,8 @@ fn Workers(comptime Sink: type) type {
         source: Discovery,
         root_len: usize,
         sink: Sink,
+        unstarted: usize,
+        group: Io.Group = .init,
         jobs: std.Deque(Job) = .empty,
         mutex: Io.Mutex = .init,
         ready: Io.Condition = .init,
@@ -173,7 +174,10 @@ fn Workers(comptime Sink: type) type {
             while (pool.failure == null) {
                 if (pool.jobs.popFront()) |job| {
                     pool.active += 1;
+                    const starting = @min(pool.jobs.len, pool.unstarted);
+                    pool.unstarted -= starting;
                     pool.mutex.unlock(pool.io);
+                    for (0..starting) |_| pool.group.concurrent(pool.io, run, .{pool}) catch break;
                     const result = pool.visit(worker, job);
                     pool.gpa.free(job.path);
                     pool.mutex.lockUncancelable(pool.io);

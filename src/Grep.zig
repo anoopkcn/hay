@@ -223,7 +223,6 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .source = source,
         .canceled = canceled,
     };
-    var group: Io.Group = .init;
     const count = threads.count(max_readers);
     const limited = threads.limit != null;
     const workers = switch (source) {
@@ -239,8 +238,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         pool.walker = worker;
         return source.tree.walk(gpa, io, &pool);
     }
-    if (walking and !limited) try group.concurrent(io, Pool.run, .{&pool});
-    for (1..workers) |_| group.concurrent(io, Pool.run, .{&pool}) catch break;
+    pool.unstarted = .init(if (walking and !limited) workers else workers - 1);
     const result = if (source == .tree) walk: {
         var tree = source.tree;
         if (limited) tree.max_threads = 1;
@@ -248,7 +246,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
     } else {};
     pool.jobs.close(io);
     if (!walking or limited) pool.run();
-    try group.await(io);
+    try pool.group.await(io);
     while (pool.jobs.getOneUncancelable(io)) |path| gpa.free(path) else |_| {}
     if (pool.failure) |err| return err;
     try result;
@@ -267,6 +265,10 @@ fn Readers(comptime Sink: type) type {
         jobs: Io.Queue([]const u8),
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
+        waiting: std.atomic.Value(usize) = .init(0),
+        unstarted: std.atomic.Value(usize) = .init(0),
+        reading: bool = false,
+        group: Io.Group = .init,
         canceled: ?*const std.atomic.Value(bool),
         mutex: Io.Mutex = .init,
         failure: ?anyerror = null,
@@ -294,9 +296,21 @@ fn Readers(comptime Sink: type) type {
             return if (pool.canceled) |flag| flag.load(.monotonic) else false;
         }
 
+        fn startReader(pool: *Pool) !void {
+            var left = pool.unstarted.load(.monotonic);
+            while (left != 0) {
+                left = pool.unstarted.cmpxchgWeak(left, left - 1, .monotonic, .monotonic) orelse
+                    return pool.group.concurrent(pool.io, run, .{pool});
+            }
+        }
+
         fn nextPath(pool: *Pool) ?[]const u8 {
             switch (pool.source) {
-                .tree => return pool.jobs.getOneUncancelable(pool.io) catch null,
+                .tree => {
+                    const path = pool.jobs.getOneUncancelable(pool.io) catch return null;
+                    _ = pool.waiting.fetchSub(1, .monotonic);
+                    return path;
+                },
                 .paths => |paths| {
                     const i = pool.next.fetchAdd(1, .monotonic);
                     return if (i < paths.len) paths[i] else null;
@@ -323,8 +337,11 @@ fn Readers(comptime Sink: type) type {
                     if (!pool.stopped()) try pool.read(path, worker);
                     continue;
                 }
+                if (!pool.reading) try pool.startReader();
+                pool.reading = true;
                 const copy = try pool.gpa.dupe(u8, path);
                 errdefer pool.gpa.free(copy);
+                _ = pool.waiting.fetchAdd(1, .monotonic);
                 try pool.jobs.putOne(pool.io, copy);
             }
         }
@@ -334,6 +351,7 @@ fn Readers(comptime Sink: type) type {
             defer worker.destroy(pool.gpa);
             while (pool.nextPath()) |path| {
                 defer if (pool.source == .tree) pool.gpa.free(path);
+                if (pool.source != .tree or pool.waiting.load(.monotonic) != 0) pool.startReader() catch {};
                 if (pool.stopped()) {
                     if (pool.source == .tree) continue;
                     return;
