@@ -301,12 +301,13 @@ fn loadBytes(comptime len: usize, bytes: []const u8) @Vector(len, u8) {
 
 const ScanBlock = struct {
     bytes: Scan,
-    skip: std.math.Log2Int(ScanMask),
+    start: usize,
+    live: ScanMask,
 
     fn matching(block: ScanBlock, char: u8, fold: u8) ScanMask {
         const bytes = block.bytes | @as(Scan, @splat(fold));
         const matched: ScanMask = @bitCast(bytes == @as(Scan, @splat(char)));
-        return matched >> block.skip;
+        return matched & block.live;
     }
 
     fn eqMask(block: ScanBlock, t: *const Term, i: usize) ScanMask {
@@ -316,7 +317,11 @@ const ScanBlock = struct {
 
 fn loadScan(hay: []const u8, at: usize) ScanBlock {
     const start = @min(at, hay.len -| scan_len);
-    return .{ .bytes = loadBytes(scan_len, hay[start..]), .skip = @intCast(at - start) };
+    return .{
+        .bytes = loadBytes(scan_len, hay[start..]),
+        .start = start,
+        .live = ~@as(ScanMask, 0) << @intCast(at - start),
+    };
 }
 
 /// The reject scan. Finds the term's characters in order, one vector of the
@@ -326,17 +331,16 @@ fn locateTerm(t: *const Term, hay: []const u8, span: *Span) bool {
     var i: usize = 0;
     var at: usize = 0;
     scan: while (at < hay.len) : (at += scan_len) {
-        const v = loadScan(hay, at);
-        var live: ScanMask = ~@as(ScanMask, 0);
+        var v = loadScan(hay, at);
         while (true) {
-            const hits = v.eqMask(t, i) & live;
+            const hits = v.eqMask(t, i);
             if (hits == 0) break;
             const lane = @ctz(hits);
-            span.first[i] = @intCast(at + lane);
+            span.first[i] = @intCast(v.start + lane);
             i += 1;
             if (i == t.len) break :scan;
             // Later characters must come after this one.
-            live &= ~@as(ScanMask, 1) << @intCast(lane);
+            v.live = ~@as(ScanMask, 1) << @intCast(lane);
         }
     }
     return i == t.len;
@@ -382,14 +386,17 @@ fn locateCharacters(t: *const Term, hay: []const u8, comptime reverse: bool, pos
 fn findEnd(t: *const Term, hay: []const u8, span: *Span) void {
     if (t.continuations != 0) return locateLast(t, hay, span);
     const last = t.len - 1;
-    var at: usize = (hay.len - 1) / scan_len * scan_len;
-    while (true) : (at -= scan_len) {
-        const hits = loadScan(hay, at).eqMask(t, last);
-        if (hits != 0) {
-            span.end = @intCast(at + scan_len - @clz(hits));
-            return;
-        }
+    span.end = @intCast(lastMatchEnd(hay, t.chars[last], t.fold[last]));
+}
+
+fn lastMatchEnd(hay: []const u8, char: u8, fold: u8) usize {
+    var at = hay.len;
+    while (at > 0) {
+        at -|= scan_len;
+        const hits = loadScan(hay, at).matching(char, fold);
+        if (hits != 0) return at + scan_len - @clz(hits);
     }
+    return 0;
 }
 
 /// The reject scan run from the end of the line: sets `span.last` and
@@ -403,20 +410,19 @@ fn locateLast(t: *const Term, hay: []const u8, span: *Span) void {
     var i: usize = t.len;
     var at: usize = (hay.len - 1) / scan_len * scan_len;
     while (true) : (at -= scan_len) {
-        const v = loadScan(hay, at);
-        var live: ScanMask = ~@as(ScanMask, 0);
+        var v = loadScan(hay, at);
         while (true) {
-            const hits = v.eqMask(t, i - 1) & live;
+            const hits = v.eqMask(t, i - 1);
             if (hits == 0) break;
             const lane = scan_len - 1 - @as(usize, @clz(hits));
-            span.last[i - 1] = @intCast(at + lane);
+            span.last[i - 1] = @intCast(v.start + lane);
             i -= 1;
             if (i == 0) {
                 span.end = span.last[t.len - 1] + 1;
                 return;
             }
             // Earlier characters must come before this one.
-            live &= (@as(ScanMask, 1) << @intCast(lane)) - 1;
+            v.live &= (@as(ScanMask, 1) << @intCast(lane)) - 1;
         }
     }
 }
@@ -441,9 +447,10 @@ fn bestSingle(t: *const Term, hay: []const u8, first: usize) struct { score: u32
     var best_at = first;
     var at = first;
     scan: while (at < hay.len) : (at += scan_len) {
-        var hits = loadScan(hay, at).eqMask(t, 0);
+        const v = loadScan(hay, at);
+        var hits = v.eqMask(t, 0);
         while (hits != 0) : (hits &= hits - 1) {
-            const position = at + @ctz(hits);
+            const position = v.start + @ctz(hits);
             const bonus = bonusAt(hay, position);
             if (bonus > best) {
                 best = bonus;
@@ -613,9 +620,10 @@ pub const PrefixScores = struct {
         var gap_source: u32 = 0;
         var at: usize = span.first[last];
         while (at < span.end) : (at += scan_len) {
-            var bits = loadScan(hay, at).eqMask(t, last);
+            const v = loadScan(hay, at);
+            var bits = v.eqMask(t, last);
             while (bits != 0) : (bits &= bits - 1) {
-                const pos = at + @ctz(bits);
+                const pos = v.start + @ctz(bits);
                 const j: u32 = @intCast(pos - origin);
                 const bonus = bonusAt(hay, pos);
                 while (k < row.len and row.positions[k] < j - 1) : (k += 1) {
@@ -931,14 +939,7 @@ fn pathOf(hay: []const u8) []const u8 {
 
 /// Where the file name starts in a path: after its last "/", or at 0.
 fn nameStart(path: []const u8) usize {
-    var at = path.len;
-    while (at > 0) {
-        // The block that holds the last byte not looked at yet.
-        at = (at - 1) / scan_len * scan_len;
-        const hits = loadScan(path, at).matching('/', 0);
-        if (hits != 0) return at + scan_len - @clz(hits);
-    }
-    return 0;
+    return lastMatchEnd(path, '/', 0);
 }
 
 /// `nameStart`, or 0 for a query that gives no file name bonus, which
@@ -1137,16 +1138,19 @@ pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
 fn equalsName(q: *const Query, name: []const u8) bool {
     if (q.len != 1) return false;
     const t = &q.terms[0];
-    var span: Span = .{};
-    if (t.len == name.len) return locateTerm(t, name, &span);
     // The term can only equal the name without its extension when the dot
     // comes right after as many characters as the term has. Most names fail
     // that test, which costs one comparison.
-    if (name.len <= t.len or name[t.len] != '.') return false;
-    const extension = name[t.len + 1 ..];
-    if (extension.len > max_extension) return false;
-    if (std.mem.findScalar(u8, extension, '.') != null) return false;
-    return locateTerm(t, name[0..t.len], &span);
+    if (name.len != t.len) {
+        if (name.len < t.len or name[t.len] != '.') return false;
+        const extension = name[t.len + 1 ..];
+        if (extension.len > max_extension) return false;
+        if (std.mem.findScalar(u8, extension, '.') != null) return false;
+    }
+    for (name[0..t.len], 0..) |c, i| {
+        if (!t.eql(i, c)) return false;
+    }
+    return true;
 }
 
 /// A line that contains "/" is treated as a path, and its last component as
@@ -1690,6 +1694,13 @@ test "vector tails stop at every line boundary" {
         try testing.expectEqual(len - 1, matcher.spans[0].first[1]);
         try testing.expect(!matcher.locate(&miss, line));
         try testing.expectEqual(matcher.scoreReference(&query, line), matcher.score(&query, line));
+        line[len - 1] = 'a';
+        line[len / 2] = 'z';
+        try testing.expect(!matcher.locate(&miss, line));
+        try testing.expect(matcher.locate(&query, line));
+        _ = matcher.boundLocated(&query, line, lineMask(line));
+        try testing.expectEqual(len / 2, matcher.spans[0].last[1]);
+        try testing.expectEqual(len / 2 - 1, matcher.spans[0].last[0]);
     }
 }
 
