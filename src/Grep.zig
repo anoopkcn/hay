@@ -411,7 +411,7 @@ pub const Filter = struct {
         fn init(gpa: Allocator, query: *const match.Query) State {
             return .{
                 .output = .init(gpa),
-                .locator = if (query.regexMatcher()) |matcher| .{ .matcher = matcher } else null,
+                .locator = if (query.regex) |re| .init(re) else null,
             };
         }
 
