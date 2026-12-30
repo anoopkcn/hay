@@ -19,8 +19,8 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 
 | Benchmark | rg 16.0.0 | Hay 0.9.0 |
 |---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 24.84 ms | 7.51 ms |
-| The same search with default settings \* | 25.03 ms | 2.48 ms |
+| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 23.9 ms | 7.10 ms |
+| The same search with default settings \* | 23.9 ms | 2.30 ms |
 
 \* hay uses 12 cores. rg uses one core to search a single file.
 
