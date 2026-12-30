@@ -8,6 +8,8 @@ const match = @import("match.zig");
 const Highlight = @import("Highlight.zig");
 const threads = @import("threads.zig");
 
+const max_readers = if (@import("builtin").os.tag == .macos) 12 else 8;
+
 pub const Options = struct {
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
@@ -222,7 +224,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .canceled = canceled,
     };
     var group: Io.Group = .init;
-    const count = threads.count(8);
+    const count = threads.count(max_readers);
     const limited = threads.limit != null;
     const workers = switch (source) {
         .tree => |tree| if (tree.dir == null) 1 else count,
