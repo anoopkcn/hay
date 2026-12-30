@@ -77,6 +77,7 @@ fold: bool = false,
 prefix: [max_len]u8 = undefined,
 prefix_len: u16 = 0,
 anchored: bool = false,
+ascii_only: bool = true,
 fixed: enum { no, substring, suffix } = .no,
 filter: Filter = .{},
 canceled: ?*const std.atomic.Value(bool) = null,
@@ -255,6 +256,7 @@ const Parser = struct {
         const escaped = p.take('\\');
         if (p.rest.len == 0) return error.InvalidEscape;
         const ch = decode(p.rest);
+        if (ch.code >= 128) p.re.ascii_only = false;
         p.rest = p.rest[ch.len..];
         const c: u21 = if (!escaped) ch.code else switch (ch.code) {
             'd', 'D', 'w', 'W', 's', 'S' => return .{ .low = 0, .high = 0, .shortcut = @intCast(ch.code) },
@@ -367,12 +369,14 @@ const Dfa = struct {
     const unknown = limit;
     const matched = limit + 1;
     const dead = limit + 2;
-    const eof = 128;
+    const restart = limit + 3;
+    const non_ascii = 128;
+    const eof = 129;
     const Before = enum { beginning, word, other };
-    const State = struct { nodes: u64, before: Before, end: u8 = unknown };
+    const State = struct { nodes: u64, before: Before, end: u8 = unknown, non_ascii_next: u8 = unknown };
 
     states: [limit]State = undefined,
-    transitions: [limit][eof]u8 = undefined,
+    transitions: [limit][non_ascii]u8 = undefined,
     count: u8 = 0,
     full: bool = false,
 
@@ -424,6 +428,7 @@ const Dfa = struct {
             pending &= ~seen;
         }
         if (c == eof or next == 0) return dead;
+        if (c < non_ascii and !re.anchored and re.prefix_len != 0 and next == bit(re.start)) return restart;
         return d.intern(next, if (word) .word else .other);
     }
 
@@ -434,21 +439,38 @@ const Dfa = struct {
         while (rest.len != 0) {
             if (re.canceled) |flag| if (flag.load(.monotonic)) return false;
             const block = rest[0..@min(rest.len, 4096)];
-            for (block) |c| {
-                if (c >= eof) return null;
-                const next = d.transitions[state][c];
+            for (block, 0..) |c, i| {
+                if (c >= non_ascii) {
+                    if (!re.ascii_only) return null;
+                    const dest = &d.states[state].non_ascii_next;
+                    if (dest.* == unknown) dest.* = d.step(re, state, non_ascii);
+                    if (d.full) return null;
+                    state = dest.*;
+                    if (state >= limit) return state == matched;
+                    rest = rest[i + decode(rest[i..]).len ..];
+                    break;
+                }
+                var next = d.transitions[state][c];
                 if (next < limit) {
                     state = next;
                     continue;
                 }
-                if (next != unknown) return next == matched;
-                const dest = d.step(re, state, c);
-                if (d.full) return null;
-                d.transitions[state][c] = dest;
-                state = dest;
-                if (state >= limit) return state == matched;
-            }
-            rest = rest[block.len..];
+                if (next == unknown) {
+                    next = d.step(re, state, c);
+                    if (d.full) return null;
+                    d.transitions[state][c] = next;
+                }
+                if (next == restart) {
+                    const tail = rest[i + 1 ..];
+                    const pos = literal.first(tail, re.prefix[0..re.prefix_len], re.fold) orelse return false;
+                    if (pos < 16) d.transitions[state][c] = 0;
+                    rest = tail[pos..];
+                    state = 0;
+                    break;
+                }
+                if (next >= limit) return next == matched;
+                state = next;
+            } else rest = rest[block.len..];
         }
         const end = &d.states[state].end;
         if (end.* == unknown) end.* = d.step(re, state, eof);
@@ -630,6 +652,48 @@ test "filtered lines and boolean searches agree with the first match" {
             try std.testing.expect(candidate == null);
         }
     }
+}
+
+test "restarting a regex keeps overlapping prefixes and later matches" {
+    var re: Regex = .{};
+    for ([_][]const u8{ "aba[0-9]$", "a+bc", "abc\\b", "abc.*abc", "ab[0-9]+d" }) |pattern| {
+        try re.compile(pattern, true);
+        var matcher: Matcher = .{ .re = &re };
+        for ([_][]const u8{
+            "abaX.....................aba1",
+            "ababa1",
+            "abaXabaxABA0",
+            "abéaba9",
+            "abxaba",
+            "ab12ab13d",
+            "abcabc",
+            "aaabbAaabc",
+            "ABCx....................abc!",
+        }) |line| {
+            try std.testing.expectEqual(re.find(line) != null, matcher.matches(line));
+        }
+    }
+}
+
+test "ASCII regex transitions consume one code point across block boundaries" {
+    var re: Regex = .{};
+    const pad: [4095]u8 = @splat('a');
+    try re.compile("^a+.b$", false);
+    var matcher: Matcher = .{ .re = &re };
+    inline for (.{ "é", "猫", "🚀", "\xff" }) |char| {
+        try std.testing.expect(matcher.dfa.search(&re, &pad ++ char ++ "b").?);
+        try std.testing.expect(!matcher.dfa.search(&re, &pad ++ char).?);
+    }
+    try re.compile("^\\w\\b[^a-z]\\W\\D\\S$", true);
+    matcher = .{ .re = &re };
+    try std.testing.expect(matcher.dfa.search(&re, "aé🚀猫\xff").?);
+    try std.testing.expect(!matcher.dfa.search(&re, "aA🚀猫\xff").?);
+
+    try re.compile("^[a-é]$", false);
+    matcher = .{ .re = &re };
+    try std.testing.expect(matcher.dfa.search(&re, "猫") == null);
+    try std.testing.expect(!matcher.matches("猫"));
+    try std.testing.expect(matcher.matches("é"));
 }
 
 test "boolean searches fall back on large programs and a full DFA cache" {
