@@ -13,6 +13,7 @@ const Request = struct {
     id: u64,
     mode: ?[]const u8 = null,
     literal: ?bool = null,
+    regex: ?bool = null,
     ignore_case: ?bool = null,
     grep_memory: ?u32 = null,
     max_file_size: ?u32 = null,
@@ -56,7 +57,17 @@ const Command = struct {
         }
         if (!cmd.matching.content and s.root.dir == null) return .{ .id = r.id, .message = "File search requires a directory" };
         if (cmd.matching.content and cmd.matching.history) return .{ .id = r.id, .message = "Cannot grep with --history" };
-        if (r.literal) |literal| cmd.matching.literal = literal;
+        if (r.literal == true and r.regex == true)
+            return .{ .id = r.id, .message = "Choose either literal or regex" };
+        if (r.literal == true) {
+            cmd.matching.kind = .literal;
+        } else if (r.regex == true) {
+            cmd.matching.kind = .regex;
+        } else if ((r.literal == false and cmd.matching.kind == .literal) or
+            (r.regex == false and cmd.matching.kind == .regex))
+        {
+            cmd.matching.kind = .fuzzy;
+        }
         if (r.ignore_case) |fold| cmd.matching.ignore_case = fold;
         cmd.grep_options.setLimits(r.max_file_size, r.grep_memory);
         @memcpy(cmd.text[0..cmd.len], r.query);
@@ -307,6 +318,8 @@ fn read(s: *EditorSession) void {
 
 fn loop(s: *EditorSession) !void {
     var current: ?Command = null;
+    var program: match.Regex = undefined;
+    var parsed: ?match.Query = null;
     var refresh = false;
     var eof = false;
     while (!eof or current != null) {
@@ -326,10 +339,11 @@ fn loop(s: *EditorSession) !void {
             .progress => if (current == null or !current.?.matching.content) continue,
             .request => |cmd| {
                 current = cmd;
+                parsed = null;
                 refresh = refresh or cmd.refresh;
             },
         }
-        const cmd = current orelse continue;
+        const cmd = if (current) |*c| c else continue;
         if (refresh and s.scanner == null) {
             s.replacement = try .init(s.gpa);
             try s.startScan(try s.root.reopen(s.io), &s.replacement.?);
@@ -342,13 +356,16 @@ fn loop(s: *EditorSession) !void {
             current = null;
             continue;
         }
-        const text = cmd.text[0..cmd.len];
-        const query = cmd.matching.parse(text) catch |err| {
-            try s.report(cmd.id, match.Query.errorMessage(err));
-            current = null;
-            continue;
-        };
-        const index = try s.prepare(&cmd) orelse continue;
+        if (parsed == null) {
+            parsed = cmd.matching.parse(cmd.text[0..cmd.len], &program) catch |err| {
+                try s.report(cmd.id, match.Query.errorMessage(err));
+                current = null;
+                continue;
+            };
+            if (parsed.?.regex != null) program.canceled = &s.canceled;
+        }
+        const query = &parsed.?;
+        const index = try s.prepare(cmd) orelse continue;
         const done = if (query.content) s.contents.?.loader == null else s.scanner == null;
         if (!std.meta.eql(index.matching, cmd.matching)) {
             index.invalidate();
@@ -358,7 +375,7 @@ fn loop(s: *EditorSession) !void {
             index.session.reset();
             if (done) try s.reply(cmd.id, true, "[]");
         } else {
-            try s.respond(index, cmd, &query, done);
+            try s.respond(index, cmd, query, done);
         }
         if (done) current = null;
     }
@@ -377,7 +394,7 @@ fn reply(s: *EditorSession, id: u64, done: bool, body: []const u8) !void {
     try s.out.flush();
 }
 
-fn respond(s: *EditorSession, index: *Index, cmd: Command, query: *const match.Query, done: bool) !void {
+fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const match.Query, done: bool) !void {
     const text = cmd.text[0..cmd.len];
     for (index.recent) |page| {
         if (cmd.limit == page.limit and std.mem.eql(u8, text, page.query)) return s.reply(cmd.id, done, page.body);
@@ -401,7 +418,7 @@ fn respond(s: *EditorSession, index: *Index, cmd: Command, query: *const match.Q
     }
 }
 
-fn writePaths(s: *EditorSession, cmd: Command, query: *const match.Query, out: *Io.Writer) !void {
+fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query, out: *Io.Writer) !void {
     var paths: [Session.page_size][]const u8 = undefined;
     var count: usize = 0;
     if (query.isEmpty()) {
@@ -420,7 +437,7 @@ fn writePaths(s: *EditorSession, cmd: Command, query: *const match.Query, out: *
     try std.json.Stringify.value(paths[0..count], .{}, out);
 }
 
-fn writeGrep(s: *EditorSession, contents: *Contents, cmd: Command, query: *const match.Query, out: *Io.Writer) !void {
+fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer) !void {
     const grep = &contents.grep;
     const text = cmd.text[0..cmd.len];
     const result = try contents.index.session.search(text, query, cmd.limit, &s.canceled) orelse return;
@@ -436,8 +453,8 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: Command, query: *const
         page.len += 1;
     }
     const matcher = &contents.index.session.searcher.workers[0].matcher;
-    const full_literal_page = query.literal_text != null and page.len == page.limit;
-    if (contents.loader == null and !full_literal_page and grep.overflow.count() != 0) {
+    const full_unranked_page = !query.isRanked() and page.len == page.limit;
+    if (contents.loader == null and !full_unranked_page and grep.overflow.count() != 0) {
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
             defer partial.deinit();
@@ -489,7 +506,7 @@ const Page = struct {
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             var pos = p.len;
-            if (p.query.literal_text == null) {
+            if (p.query.isRanked()) {
                 while (pos != 0 and hit.better(p.items[pos - 1])) pos -= 1;
                 if (pos == p.limit) continue;
             } else if (pos == p.limit) return;
@@ -507,15 +524,15 @@ const Page = struct {
     }
 
     fn write(p: *Page, matcher: *match.Matcher, out: *Io.Writer) !void {
-        var buffer: [Prompt.max_len]u32 = undefined;
+        var buffer: [4096]u32 = undefined;
         try out.writeByte('[');
         for (p.items[0..p.len], 0..) |item, i| {
             if (i != 0) try out.writeByte(',');
-            const positions = matcher.sortedPositions(p.query, item.text, &buffer);
-            const first = positions[0];
-            var start: usize = if (item.text.len > 4096) first -| 256 else 0;
+            const highlights = matcher.highlights(p.query, item.text, &buffer);
+            const first = highlights.first();
+            var start: usize = if (item.text.len > buffer.len) first -| 256 else 0;
             while (start != 0 and item.text[start] & 0xc0 == 0x80) start -= 1;
-            var end = @min(start + 4096, item.text.len);
+            var end = @min(start + buffer.len, item.text.len);
             while (end < item.text.len and item.text[end] & 0xc0 == 0x80) end -= 1;
             try std.json.Stringify.value(.{
                 .path = item.loc.path,
@@ -523,7 +540,7 @@ const Page = struct {
                 .column = first + 1,
                 .text = item.text[start..end],
                 .offset = if (start == 0) @as(?usize, null) else start,
-                .matches = positions,
+                .matches = highlights.offsets(buffer[0 .. end - first]),
             }, .{ .emit_null_optional_fields = false }, out);
         }
         try out.writeByte(']');

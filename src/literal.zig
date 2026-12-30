@@ -9,35 +9,6 @@ pub const Options = struct {
     ignore_case: bool = false,
 };
 
-pub fn filter(gpa: std.mem.Allocator, io: Io, text: []const u8, out: *Io.Writer, options: Options) !bool {
-    std.debug.assert(text.len > 0);
-    const read_size = 64 * 1024;
-    var input: std.ArrayList(u8) = .empty;
-    defer input.deinit(gpa);
-    var printed = false;
-    while (true) {
-        try input.ensureUnusedCapacity(gpa, read_size);
-        const buffer = input.unusedCapacitySlice()[0..read_size];
-        const n = Io.File.stdin().readStreaming(io, &.{buffer}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        const carried = input.items.len;
-        input.items.len += n;
-        const complete = afterLastNewline(buffer[0..n]);
-        if (complete == 0) continue;
-        const end = carried + complete;
-        if (try printMatches(input.items[0..end], text, out, options)) {
-            printed = true;
-            try out.flush();
-        }
-        input.replaceRangeAssumeCapacity(0, end, &.{});
-    }
-    if (input.items.len == 0) return printed;
-    input.appendAssumeCapacity('\n');
-    return try printMatches(input.items, text, out, options) or printed;
-}
-
 pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, options: Options) !bool {
     return switch (options.ignore_case) {
         inline else => |ignore_case| switch (options.color) {
@@ -79,7 +50,7 @@ pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: us
     try highlight.finish();
 }
 
-fn afterLastNewline(bytes: []const u8) usize {
+pub fn afterLastNewline(bytes: []const u8) usize {
     var end = bytes.len;
     while (end >= width) {
         end -= width;

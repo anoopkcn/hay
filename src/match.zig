@@ -8,6 +8,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const literal = @import("literal.zig");
+const Highlight = @import("Highlight.zig");
+pub const Regex = @import("Regex.zig");
 
 pub const pad = 64;
 pub const max_term_len = 64;
@@ -195,14 +197,20 @@ pub const Term = struct {
     }
 };
 
+pub const Kind = enum { fuzzy, literal, regex };
+
 pub const Options = struct {
-    literal: bool = false,
+    kind: Kind = .fuzzy,
     ignore_case: bool = false,
     history: bool = false,
     content: bool = false,
 
-    pub fn parse(options: Options, text: []const u8) Query.Error!Query {
-        if (options.literal) return .{
+    pub fn parse(options: Options, text: []const u8, program: *Regex) Query.Error!Query {
+        if (options.kind == .regex and text.len != 0) {
+            try program.compile(text, options.ignore_case);
+            return .{ .regex = program, .content = options.content };
+        }
+        if (options.kind == .literal) return .{
             .literal_text = text,
             .ignore_case = options.ignore_case,
             .mask = lineMask(text),
@@ -214,6 +222,7 @@ pub const Options = struct {
 
 pub const Query = struct {
     literal_text: ?[]const u8 = null,
+    regex: ?*const Regex = null,
     ignore_case: bool = false,
     terms: [max_terms]Term = undefined,
     len: usize = 0,
@@ -224,12 +233,13 @@ pub const Query = struct {
     history: bool = false,
     content: bool = false,
 
-    pub const Error = error{ TooManyTerms, TermTooLong };
+    pub const Error = Regex.Error || error{ TooManyTerms, TermTooLong };
 
     pub fn errorMessage(err: Error) []const u8 {
         return switch (err) {
             error.TooManyTerms => std.fmt.comptimePrint("A query can contain at most {d} terms.", .{max_terms}),
             error.TermTooLong => std.fmt.comptimePrint("Each term can contain at most {d} bytes.", .{max_term_len}),
+            else => |e| Regex.errorMessage(e),
         };
     }
 
@@ -272,13 +282,32 @@ pub const Query = struct {
 
     pub fn isEmpty(q: *const Query) bool {
         if (q.literal_text) |text| return text.len == 0;
-        return q.len == 0;
+        return q.regex == null and q.len == 0;
     }
 
-    pub fn findLiteral(q: *const Query, line: []const u8) ?usize {
-        const text = q.literal_text.?;
-        if (text.len == 0) return 0;
-        return literal.first(line, text, q.ignore_case);
+    pub fn isRanked(q: *const Query) bool {
+        return q.len != 0;
+    }
+
+    pub fn findRange(q: *const Query, line: []const u8) ?Regex.Match {
+        if (q.regex) |re| return re.find(line);
+        const text = q.literal_text orelse "";
+        if (text.len == 0) return .{ .start = 0, .end = 0 };
+        const at = literal.first(line, text, q.ignore_case) orelse return null;
+        return .{ .start = at, .end = at + text.len };
+    }
+
+    pub fn writeLine(q: *const Query, line: []const u8, span: Regex.Match, out: *std.Io.Writer, color: bool) !void {
+        if (!color or span.start == span.end) {
+            try out.writeAll(line);
+        } else if (q.literal_text) |text| {
+            try literal.highlightLine(line, text, out, span.start, q.ignore_case);
+        } else {
+            var highlight: Highlight = .{ .out = out, .line = line };
+            try highlight.add(span.start, span.end - span.start);
+            try highlight.finish();
+        }
+        try out.writeByte('\n');
     }
 };
 
@@ -960,6 +989,23 @@ fn nameStartFor(q: *const Query, path: []const u8) usize {
     return if (q.history or q.content) 0 else nameStart(path);
 }
 
+pub const Highlights = struct {
+    range: ?Regex.Match = null,
+    positions: []const u32 = &.{},
+
+    pub fn first(h: Highlights) usize {
+        if (h.range) |r| return r.start;
+        return if (h.positions.len != 0) h.positions[0] else 0;
+    }
+
+    pub fn offsets(h: Highlights, buffer: []u32) []const u32 {
+        const r = h.range orelse return h.positions;
+        const result = buffer[0..@min(buffer.len, r.end - r.start)];
+        for (result, 0..) |*pos, i| pos.* = @intCast(r.start + i);
+        return result;
+    }
+};
+
 /// Scores lines against queries. Each thread needs its own.
 pub const Matcher = struct {
     scratch: Scratch = .{},
@@ -1035,7 +1081,7 @@ pub const Matcher = struct {
     /// Scores a line against every term of the query, or returns null when
     /// the line does not match.
     pub fn score(self: *Matcher, q: *const Query, hay: []const u8) ?u32 {
-        if (q.literal_text != null) return if (q.findLiteral(hay) != null) 0 else null;
+        if (!q.isRanked()) return if (q.findRange(hay) != null) 0 else null;
         if (!self.locate(q, hay)) return null;
         return self.scoreLocated(q, hay, false);
     }
@@ -1071,16 +1117,15 @@ pub const Matcher = struct {
         return n;
     }
 
-    pub fn sortedPositions(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) []const u32 {
-        if (q.literal_text) |text| {
-            const first = q.findLiteral(hay) orelse return &.{};
-            const positions_out = out[0..@min(out.len, text.len)];
-            for (positions_out, 0..) |*pos, i| pos.* = @intCast(first + i);
-            return positions_out;
-        }
+    pub fn highlights(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) Highlights {
+        if (!q.isRanked()) return .{ .range = q.findRange(hay) };
         const found = out[0..self.positions(q, hay, out)];
         std.mem.sortUnstable(u32, found, {}, std.sort.asc(u32));
-        return found;
+        return .{ .positions = found };
+    }
+
+    pub fn sortedPositions(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) []const u32 {
+        return self.highlights(q, hay, out).offsets(out);
     }
 };
 
@@ -1335,7 +1380,8 @@ test "matching is smart case" {
 test "ignore case applies to every fuzzy term" {
     var matcher: Matcher = .{};
     const options: Options = .{ .ignore_case = true };
-    const query = try options.parse("RdMe ZG");
+    var program: Regex = undefined;
+    const query = try options.parse("RdMe ZG", &program);
     const path = Padded.of("src/readme.zig");
     try testing.expect(matcher.score(&query, path.line()) != null);
     try testing.expect(matcher.score(&query, Padded.of("src/readme.txt").line()) == null);
@@ -1343,15 +1389,16 @@ test "ignore case applies to every fuzzy term" {
 
 test "literal matches keep spaces and report the first byte range" {
     var matcher: Matcher = .{};
-    const options: Options = .{ .literal = true, .ignore_case = true };
-    const query = try options.parse("A b");
+    const options: Options = .{ .kind = .literal, .ignore_case = true };
+    var program: Regex = undefined;
+    const query = try options.parse("A b", &program);
     try testing.expectEqual(0, matcher.score(&query, "éa B a b").?);
     try testing.expect(matcher.score(&query, "a  b") == null);
     var positions: [16]u32 = undefined;
     try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, matcher.sortedPositions(&query, "éa B a b", &positions));
-    const spaces = try options.parse("  ");
+    const spaces = try options.parse("  ", &program);
     try testing.expect(!spaces.isEmpty());
-    const empty = try options.parse("");
+    const empty = try options.parse("", &program);
     try testing.expect(empty.isEmpty());
     try testing.expectEqual(0, matcher.sortedPositions(&empty, "", &positions).len);
 }

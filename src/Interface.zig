@@ -60,6 +60,7 @@ search: Search = .{},
 
 prompt: Prompt,
 query: match.Query = .{},
+program: match.Regex = undefined,
 query_error: ?[]const u8 = null,
 /// The hits on display, best first. They are those of the last search that
 /// finished, which may be for an older query than the one in the prompt.
@@ -135,6 +136,8 @@ const Search = struct {
     pending: bool = false,
     text: [Prompt.max_len]u8 = undefined,
     text_len: usize = 0,
+    query: match.Query = .{},
+    program: match.Regex = undefined,
     generation: u64 = 0,
     limit: usize = 0,
 
@@ -176,7 +179,8 @@ pub fn run(
     store: *Store,
     files: ?Discovery,
     grep: ?*Grep,
-    query: []const u8,
+    text: []const u8,
+    initial: *const match.Query,
     height: Terminal.Height,
     matching: match.Options,
     color: bool,
@@ -201,7 +205,7 @@ pub fn run(
         .rows = height.resolve(size.rows),
         .out = undefined,
         .events = undefined,
-        .prompt = .init(query),
+        .prompt = .init(text),
         .matcher = try gpa.create(match.Matcher),
     };
     ui.out = terminal.tty.writerStreaming(io, &ui.out_buffer);
@@ -213,7 +217,7 @@ pub fn run(
     _ = try io.concurrent(runSearches, .{ui});
     defer ui.closing.store(true, .release);
 
-    ui.queryChanged();
+    if (ui.prompt.len == text.len) ui.setQuery(initial.*) else ui.queryChanged();
     try ui.draw();
     var batch: [16]Event = undefined;
     while (true) {
@@ -324,6 +328,7 @@ fn searchLoop(ui: *Interface) !void {
     var session: Session = try .init(ui.gpa, io, ui.store);
     defer session.deinit();
     var text_buffer: [Prompt.max_len]u8 = undefined;
+    var program: match.Regex = undefined;
 
     while (true) {
         s.mutex.lockUncancelable(io);
@@ -334,9 +339,15 @@ fn searchLoop(ui: *Interface) !void {
         @memcpy(text, s.text[0..s.text_len]);
         const generation = s.generation;
         const limit = s.limit;
+        var query = s.query;
+        if (query.literal_text != null) query.literal_text = text;
+        if (query.regex != null) {
+            program = s.program;
+            program.canceled = &s.canceled;
+            query.regex = &program;
+        }
         s.mutex.unlock(io);
 
-        const query = ui.matching.parse(text) catch unreachable;
         if (query.isEmpty()) {
             session.reset();
             continue;
@@ -509,8 +520,8 @@ fn toggleMark(ui: *Interface, line: LineIndex) !void {
     var mark: Selection = .{ .line = line };
     if (ui.grep != null) {
         var buffer: [Prompt.max_len]u32 = undefined;
-        const positions = ui.matcher.sortedPositions(&ui.query, ui.store.line(line), &buffer);
-        if (positions.len != 0) mark.column = positions[0] + 1;
+        const hits = ui.matcher.highlights(&ui.query, ui.store.line(line), &buffer);
+        mark.column = @intCast(hits.first() + 1);
     }
     try ui.marks.append(ui.gpa, mark);
 }
@@ -533,11 +544,16 @@ fn invalidQuery(ui: *Interface, message: []const u8) void {
 }
 
 fn queryChanged(ui: *Interface) void {
+    const query = ui.matching.parse(ui.prompt.text(), &ui.program) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
+    ui.setQuery(query);
+}
+
+fn setQuery(ui: *Interface, query: match.Query) void {
     ui.selected = 0;
     ui.top = 0;
     ui.chosen = null;
     ui.limit = @max(min_limit, 2 * ui.listRows());
-    ui.query = ui.matching.parse(ui.prompt.text()) catch |err| return ui.invalidQuery(match.Query.errorMessage(err));
+    ui.query = query;
     ui.query_error = null;
     ui.startSearch();
 }
@@ -554,6 +570,8 @@ fn startSearch(ui: *Interface) void {
     s.canceled.store(true, .monotonic);
     @memcpy(s.text[0..text.len], text);
     s.text_len = text.len;
+    s.query = ui.query;
+    if (ui.query.regex) |re| s.program = re.*;
     s.generation = ui.generation;
     s.limit = ui.limit;
     s.pending = true;
@@ -613,7 +631,7 @@ fn draw(ui: *Interface) !void {
     // there would erase the character just written.
     try w.writeAll(style.clear_to_end);
     try w.writeAll(if (ui.color) style.prompt ++ prompt_lead ++ style.reset else prompt_lead);
-    _ = try writeClipped(w, ui.prompt.text(), &.{}, skipped, room + 1);
+    _ = try writeClipped(w, ui.prompt.text(), .{}, skipped, room + 1);
 
     // The counter: marked lines in parentheses if there are any, then
     // matches and total lines, then dots while input is still arriving.
@@ -651,7 +669,7 @@ fn draw(ui: *Interface) !void {
             shown = .{
                 .line = line,
                 .location = if (ui.grep) |grep| grep.location(index) else null,
-                .positions = if (empty or (!ui.color and ui.grep == null)) &.{} else ui.matcher.sortedPositions(&ui.query, line, &positions),
+                .highlights = if (empty or (!ui.color and ui.grep == null)) .{} else ui.matcher.highlights(&ui.query, line, &positions),
                 .selected = item == ui.selected,
                 .marked = ui.markIndex(index) != null,
             };
@@ -682,8 +700,7 @@ fn draw(ui: *Interface) !void {
 const Row = struct {
     line: ?[]const u8 = null,
     location: ?Grep.Location = null,
-    /// The bytes of the line to show as matched, sorted.
-    positions: []const u32 = &.{},
+    highlights: match.Highlights = .{},
     selected: bool = false,
     marked: bool = false,
 
@@ -702,11 +719,11 @@ const Row = struct {
             const number = std.fmt.bufPrint(&buf, ":{d}: ", .{loc.line}) catch unreachable;
             const path_width = space / 2 -| number.len;
             const skip = columns(loc.path) -| path_width;
-            space -= try writeClipped(w, loc.path, &.{}, skip, path_width);
-            space -= try writeClipped(w, number, &.{}, 0, space);
+            space -= try writeClipped(w, loc.path, .{}, skip, path_width);
+            space -= try writeClipped(w, number, .{}, 0, space);
         }
-        const skip = if (row.location != null and row.positions.len > 0) columns(line[0..row.positions[0]]) -| (space / 2) else 0;
-        _ = try writeClipped(w, line, if (color) row.positions else &.{}, skip, space);
+        const skip = if (row.location != null) columns(line[0..row.highlights.first()]) -| (space / 2) else 0;
+        _ = try writeClipped(w, line, if (color) row.highlights else .{}, skip, space);
         try w.writeAll(style.reset);
     }
 };
@@ -715,7 +732,7 @@ const Row = struct {
 fn columns(text: []const u8) usize {
     var null_writer: Io.Writer.Discarding = .init(&.{});
     const no_limit = std.math.maxInt(usize);
-    return writeClipped(&null_writer.writer, text, &.{}, 0, no_limit) catch unreachable;
+    return writeClipped(&null_writer.writer, text, .{}, 0, no_limit) catch unreachable;
 }
 
 /// One character of a line as the screen shows it.
@@ -755,17 +772,17 @@ const Glyph = struct {
 };
 
 /// Writes `text` without its first `skip` columns, and stops before column
-/// `skip + max_cols`. The bytes at `positions`, which are sorted, are shown as
-/// matched. Control characters and bytes that are not UTF-8 are shown in a
+/// `skip + max_cols`. Control characters and bytes that are not UTF-8 are shown in a
 /// harmless form, so that no input can send commands to the terminal.
 /// Returns the columns written.
 fn writeClipped(
     w: *Io.Writer,
     text: []const u8,
-    positions: []const u32,
+    highlights: match.Highlights,
     skip: usize,
     max_cols: usize,
 ) Io.Writer.Error!usize {
+    const positions = highlights.positions;
     var col: usize = 0;
     var next_position: usize = 0;
     var matched = false;
@@ -776,7 +793,10 @@ fn writeClipped(
         if (col + glyph.cols > skip +| max_cols) break;
 
         while (next_position < positions.len and positions[next_position] < i) next_position += 1;
-        const is_match = next_position < positions.len and positions[next_position] < end;
+        const is_match = if (highlights.range) |r|
+            r.start < end and r.end > i
+        else
+            next_position < positions.len and positions[next_position] < end;
         // Skip zero-width marks at the left edge so they do not attach to
         // whatever precedes this slice.
         if (col >= skip and (glyph.cols > 0 or col > skip)) {
@@ -811,7 +831,7 @@ fn expectClipped(
 ) !void {
     var buffer: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    _ = try writeClipped(&w, text, positions, skip, max_cols);
+    _ = try writeClipped(&w, text, .{ .positions = positions }, skip, max_cols);
     try testing.expectEqualStrings(expected, w.buffered());
 }
 

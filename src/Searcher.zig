@@ -210,6 +210,7 @@ pub fn search(
     assert(!same_query or base != null);
     const reuse = query.len != 0 and base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
     if (s.cache) |*cache| cache.term = null;
+    const use_masks = s.use_masks and query.regex == null;
     const chunks = s.store.chunkSlice();
     try out.reserve(s.gpa, chunks.len);
     out.chunk_count = @intCast(chunks.len);
@@ -224,7 +225,7 @@ pub fn search(
         s.chunk_starts.items[i] = total_lines;
         const n = chunk.count.load(.acquire);
         total_lines += n;
-        if (query.content and s.use_masks and n == Chunk.max_lines and chunk.index == null) {
+        if (query.content and use_masks and n == Chunk.max_lines and chunk.index == null) {
             chunk.index = try s.store.gpa.create(Chunk.Index);
             chunk.index.?.ready = 0;
         }
@@ -255,7 +256,7 @@ pub fn search(
         .same_query = same_query,
         .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
-        .use_masks = s.use_masks,
+        .use_masks = use_masks,
         .cache = if (eligible and s.cache != null) &s.cache.? else null,
         .reuse = reuse,
         .io = s.io,
@@ -303,7 +304,7 @@ fn work(job: *Job, w: *Worker) void {
     while (!job.canceled.load(.monotonic)) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.chunks.len) return;
-        if (job.query.literal_text != null) searchChunk(job, w, c, true) else searchChunk(job, w, c, false);
+        if (job.query.isRanked()) searchChunk(job, w, c, true) else searchChunk(job, w, c, false);
     }
 }
 
@@ -312,7 +313,7 @@ fn firstBits(n: usize) u64 {
     return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
 }
 
-fn searchChunk(job: *Job, w: *Worker, c: usize, comptime literal: bool) void {
+fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
     const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
@@ -372,8 +373,8 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime literal: bool) void {
             const pos = first + bit;
             const line = chunk.line(pos);
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
-            if (literal) {
-                if (job.query.findLiteral(line) == null) continue;
+            if (!ranked) {
+                if (job.query.findRange(line) == null) continue;
                 found |= @as(u64, 1) << bit;
                 const hit: Hit = .init(0, 0, index);
                 if (hit.rank() < floor) continue;

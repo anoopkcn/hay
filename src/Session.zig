@@ -38,9 +38,10 @@ const Result = struct {
 };
 
 pub fn search(s: *Session, text: []const u8, query: *const match.Query, limit: usize, canceled: *const std.atomic.Value(bool)) !?Result {
-    const extends = s.len != 0 and std.mem.startsWith(u8, text, s.text[0..s.len]);
-    const base = if (extends) &s.previous else null;
-    const same = extends and s.len == text.len and s.limit == limit;
+    const prefix = s.len != 0 and std.mem.startsWith(u8, text, s.text[0..s.len]);
+    const unchanged = prefix and s.len == text.len;
+    const base = if (unchanged or (prefix and query.regex == null)) &s.previous else null;
+    const same = unchanged and s.limit == limit;
     const hits = try s.searcher.search(query, base, &s.next, limit, same, canceled) orelse return null;
     std.mem.swap(Searcher.MatchSet, &s.next, &s.previous);
     s.limit = limit;
@@ -103,7 +104,8 @@ fn queryTooLong() void {
 fn respond(s: *Session, line: []const u8, out: *Io.Writer, matching: match.Options, recent: *Recent) !void {
     const text = std.mem.trimEnd(u8, line, "\r");
     if (text.len > Prompt.max_len) return queryTooLong();
-    const query = matching.parse(text) catch |err| {
+    var program: match.Regex = undefined;
+    const query = matching.parse(text, &program) catch |err| {
         std.debug.print("hay: {s}\n", .{match.Query.errorMessage(err)});
         return;
     };

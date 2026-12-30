@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
 const match = @import("match.zig");
-const literal = @import("literal.zig");
 const Highlight = @import("Highlight.zig");
 
 pub const Options = struct {
@@ -358,34 +357,31 @@ fn Readers(comptime Sink: type) type {
     };
 }
 
-pub const Literal = struct {
+pub const Filter = struct {
     io: Io,
     out: *Io.Writer,
-    text: []const u8,
-    options: literal.Options,
+    query: *const match.Query,
+    color: bool,
     mutex: Io.Mutex = .init,
     printed: bool = false,
     failed: bool = false,
 
-    fn consume(s: *Literal, path: []const u8, _: Stamp, data: []const u8) !void {
+    fn consume(s: *Filter, path: []const u8, _: Stamp, data: []const u8) !void {
         var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
         var number: usize = 0;
         var locked = false;
         defer if (locked) s.mutex.unlock(s.io);
         while (lines.next()) |line| {
             number += 1;
-            const at = if (s.text.len == 0) 0 else literal.first(line, s.text, s.options.ignore_case) orelse continue;
+            const span = s.query.findRange(line) orelse continue;
             if (!locked) {
                 s.mutex.lockUncancelable(s.io);
                 locked = true;
                 if (s.failed) return error.WriteFailed;
             }
             errdefer s.failed = true;
-            try s.out.print("{s}:{d}:{d}:", .{ path, number, at + 1 });
-            if (s.options.color and s.text.len != 0) {
-                try literal.highlightLine(line, s.text, s.out, at, s.options.ignore_case);
-            } else try s.out.writeAll(line);
-            try s.out.writeByte('\n');
+            try s.out.print("{s}:{d}:{d}:", .{ path, number, span.start + 1 });
+            try s.query.writeLine(line, span, s.out, s.color);
             s.printed = true;
         }
     }

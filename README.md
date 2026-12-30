@@ -6,6 +6,7 @@
 hay
 hay ~/develop -q main
 hay src -g rdcfg
+hay src -ge '^pub fn '
 hay src/main.zig -l main
 git ls-files | hay
 ```
@@ -60,7 +61,7 @@ For a ranked fuzzy search, hay can map a regular input file into memory. Input f
 
 When you extend a fuzzy query, the interface searches the previous matches and any new lines. Where many lines need scoring, hay saves partial scores for the next keystroke. It can reuse them when you append one ASCII character to a single ASCII term without changing case sensitivity.
 
-The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot reuse a score or allocate space. Caching preserves the result order. Literal searches and `--print` leave the cache off.
+The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot reuse a score or allocate space. Caching preserves the result order. Literal searches, regex searches and `--print` leave the cache off.
 
 ## How hay compares with rg and fzf
 
@@ -70,7 +71,7 @@ The cache grows on demand up to 16 MiB. Hay scores lines as usual when it cannot
 | Search file contents under `src/` | `hay src -g 'fn main'` opens a fuzzy picker | `rg -n 'fn main' src` prints matching lines | `rg -n 'fn main' src \| fzf` lets you pick from rg's matches |
 | Print lines containing `main` from stdin, in order | `hay -lp main` | `rg -F main` | `fzf -e +x +i +s -f main` |
 | Rank fuzzy matches from stdin | `hay -p srcmain` | No fuzzy ranking | `fzf -f srcmain` |
-| Search with a regular expression | No | `rg 'fn [a-z]+' src` | Use a command such as `rg` to supply matches |
+| Search with a regular expression | `hay src -gep 'fn [a-z]+'` | `rg 'fn [a-z]+' src` | Use a command such as `rg` to supply matches |
 
 The [benchmarks](#performance) compare how quickly these tools search one million paths.
 
@@ -119,9 +120,9 @@ Run `hay` in a terminal to pick a file under the current directory. Put a path f
 | `hay nvim/init.lua -g mytext` | Matches in `nvim/init.lua` only. You can also use `hay nvim/init.lua -q mytext`. |
 | `hay -g nvim` | Matches for `nvim` in files under the current directory. |
 
-For interactive searches and printed results, the text after `-g`, `-l`, `-i` or `-p` is a query, even when a file or directory has that name. Use `-q` to specify the query explicitly, as in `hay src -g -q -v` to search for `-v`. Use `./` for a path that starts with a dash.
+For interactive searches and printed results, the text after `-g`, `-l`, `-e`, `-i` or `-p` is a query, even when a file or directory has that name. Use `-q` to specify the query explicitly, as in `hay src -g -q -v` to search for `-v`. Use `./` for a path that starts with a dash.
 
-Press Enter to print a selection. Use `-p` to skip the picker and print all matches. Hay ranks fuzzy matches by score. Add `-l` for an exact substring in input order and `-i` to ignore ASCII case.
+Press Enter to print a selection. Use `-p` to skip the picker and print all matches. Hay ranks fuzzy matches by score. Use `-l` for an exact substring or `-e` for a regular expression. Both keep input order. Add `-i` to ignore ASCII case.
 
 ```sh
 hay src -p main
@@ -148,7 +149,7 @@ Hay scans directories in parallel. You can select a file as soon as it appears. 
 
 hay draws on the rows below the cursor, so earlier output stays in view, and it clears those rows when it exits. The prompt is on the first row and the best match is directly below it. The list fills in while input is still arriving.
 
-On a terminal, hay highlights matches in green. Fuzzy searches highlight the characters that contributed to each match. Literal searches highlight the first occurrence in the picker and every occurrence with `--print`. Hay adds no color to selected lines or redirected output, including pipes. Set `NO_COLOR` or `TERM=dumb` to disable color.
+On a terminal, hay highlights matches in green. Fuzzy searches highlight the characters that contributed to each match. Literal searches highlight the first occurrence in the picker and every occurrence with `--print`. Regex searches highlight the first match on each line. Hay adds no color to selected lines or redirected output, including pipes. Set `NO_COLOR` or `TERM=dumb` to disable color.
 
 ### Search file contents
 
@@ -156,7 +157,7 @@ Hay searches each line independently. For example, `rdcfg` matches `readConfig(v
 
 Each result has the form `path:line:column:text`. The line number and the byte column of the first match both start at 1. For example, `src/main.zig:24:3:  readConfig(value)` points to the `r` after two spaces.
 
-Directory searches use the same hidden file and ignore rules as file search. You can name a hidden or ignored file directly. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp`, each worker reads one file at a time. For repeated searches in an editor, use a [JSON session](#repeated-searches-from-neovim).
+Directory searches use the same hidden file and ignore rules as file search. You can name a hidden or ignored file directly. Hay reads saved UTF-8 files up to 1 MiB and skips unreadable files, invalid UTF-8 paths and files containing a NUL byte. Set `--max-file-size` in bytes to change the limit. The picker and ranked searches keep the searchable text in memory. With `-glp` or `-gep`, each worker reads one file at a time. For repeated searches in an editor, use a [JSON session](#repeated-searches-from-neovim).
 
 ### Literal search
 
@@ -171,6 +172,29 @@ hay -lp -q -v < commands.txt
 ```
 
 The search text must fit on one line. The picker and sessions accept up to 1,024 bytes, including spaces. With `-lp`, hay accepts longer queries and prints each matching line once as input arrives. An empty literal matches every line in the picker and with `--print`.
+
+### Regular expressions
+
+Use `-e` or `--regex` to search paths, file contents or lines from stdin. Quote the pattern so the shell passes it to Hay unchanged. For example, `foo.bar` matches both `foo-bar` and `foo.bar`. Use `foo\.bar` to match the dot itself.
+
+```sh
+hay src -e '\.(zig|zon)$'
+hay src -ge '^pub fn [a-zA-Z_]+\('
+hay src -giep '\b(todo|fixme)\b'
+git ls-files | hay -ep '^tests/.*\.py$'
+```
+
+Regex searches are case-sensitive by default. Add `-i` to ignore ASCII case. Hay searches each line separately and returns it once, in input order. An empty pattern matches every line in the picker and with `--print`.
+
+Hay uses the earliest match on the line. When several alternatives match at the same position, the first one wins. For example, `foo|foobar` highlights `foo` in `foobar`.
+
+- `.` matches one UTF-8 character. Brackets match one character from a set or range, as in `[abc]`, `[0-9]` or `[^/]`.
+- `^` and `$` match the start and end of the line. Use `^$` to find empty lines.
+- Use `*` for zero or more repetitions, `+` for one or more and `?` for an optional match. Each applies to the preceding character, class or group and takes as much text as the rest of the pattern allows.
+- Parentheses group expressions. A vertical bar separates alternatives, as in `read(File|Dir)`.
+- `\d`, `\w` and `\s` match ASCII digits, word characters and whitespace. Word characters include letters, digits and the underscore. The uppercase forms match the opposite sets. Use `\b` for a word boundary and `\B` for any other position.
+
+Use a single line of UTF-8 with up to 1,024 bytes and 64 levels of nested groups. Hay rejects counted repetitions such as `{3}`, lazy repetitions, backreferences and lookarounds. An invalid command-line pattern exits with status 2. In the picker, you can keep editing an incomplete pattern.
 
 ### Fuzzy queries
 
@@ -215,7 +239,8 @@ Marks survive changes to the query, and marked lines are printed in input order.
 | `-g`, `--grep` | Search file contents in a directory. A single file selects this mode automatically. |
 | `-q`, `--query <text>` | Set the query for the picker or for `--print`. |
 | `-l`, `--literal` | Match an exact substring and keep input order. |
-| `-i`, `--ignore-case` | Ignore ASCII case for fuzzy or literal matches. |
+| `-e`, `--regex` | Match a regular expression and keep input order. You cannot combine this with `-l`. |
+| `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
 | `-p`, `--print` | Print all matches without opening the picker. |
 | `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents. The default is 1048576. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions. The default is 256. |
@@ -238,7 +263,7 @@ Use `--print` without a terminal. An empty or spaces-only fuzzy query streams al
 hay . --print 'zig std mem' | head
 ```
 
-A session reads its queries from stdin, so it cannot take `--query` or `--print`. Use `-l` and `-i` to set the default matching rules.
+A session reads its queries from stdin, so it cannot take `--query` or `--print`. Use `-l` or `-e` to change the default matching mode. Add `-i` to ignore ASCII case.
 
 ### Repeated searches from Neovim
 
@@ -266,7 +291,7 @@ To search the project for a line of code, send the next request to the same proc
 {"id":2,"done":true,"results":[{"path":"main.zig","line":24,"column":3,"text":"  readConfig(value)","matches":[2,5,6,9,11]}]}
 ```
 
-The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For literal queries, `matches` covers the first occurrence. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
+The `line` and `column` fields start at 1. Each value in `matches` is a byte offset from the start of the original line, starting at 0. For literal and regex queries, `matches` covers the first occurrence within the preview. A match that consumes no text leaves `matches` empty. For example, `$` sets `column` to one past the last byte of the line. For long lines Hay returns up to 4096 bytes of UTF-8 around the first match. Subtract `offset` (0 if absent) from a match position to highlight it in `text`. Ignore positions outside that preview.
 
 Each reply replaces the previous page for its `id`. Hay can send partial results while it loads files. A newer request can cancel an older one, even across modes. Ignore stale IDs and wait for `"done":true` before opening a selection. Closing stdin ends the process and frees both caches.
 
@@ -288,8 +313,15 @@ A grep request with `refresh` also checks for saved edits and reuses unchanged t
 | `mode` | Defaults to `files` for `hay . -sj` and `grep` for `hay . -gs`. A single file such as `hay src/main.zig -s` accepts only `grep`. With `--history`, only `files` is available. |
 | `query` | An empty query returns paths in discovery order for `files`. For `grep` it loads the cache and returns an empty page. |
 | `limit` | Return 1 to 128 results per page. The default is 128. |
-| `literal`, `ignore_case` | Override the matching flags for this request with `true` or `false`. |
+| `literal`, `regex` | Set either flag to `true` to select that mode for one request. Setting both to `true` is an error. Set the default mode's flag to `false` to use fuzzy matching. |
+| `ignore_case` | Override ASCII case folding for this request with `true` or `false`. |
 | `grep_memory`, `max_file_size` | Override `--grep-memory` in MiB and `--max-file-size` in bytes for this grep request. Use nonnegative integers. Hay rebuilds the content cache when either limit changes, including when you return to the defaults. |
+
+For example, send this request to find Zig paths. JSON requires a second backslash to escape the first one.
+
+```json
+{"id":4,"mode":"files","regex":true,"query":"\\.zig$"}
+```
 
 JSON sessions accept single-line queries up to 1,024 bytes. The picker's term limits apply only to fuzzy queries. Invalid queries return a final page with an `error` message and empty `results`. If Hay cannot parse the request or the JSON line exceeds its 8192-byte input buffer, the error uses ID 0. You can send another request on the same connection.
 
@@ -305,7 +337,7 @@ Start `hay ~/develop --session` and keep the process open. Hay scans the directo
 printf 'main\nREADME\n' | hay ~/develop --session
 ```
 
-Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order and literal matches in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query produces an empty reply and a diagnostic on stderr. The next query still works.
+Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order. Literal and regex matches appear in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query or invalid pattern produces an empty reply and a diagnostic on stderr. The next query still works.
 
 The list stays fixed for the life of the process. Restart it to see created, renamed or deleted files and changes to ignore rules. Closing stdin ends the session. Hay saves nothing to disk. Ordinary file searches still scan on every launch.
 
@@ -391,7 +423,7 @@ If another tool binds Ctrl-R in the same file, as fzf's shell integration does, 
 
 These features are left out on purpose, to keep hay small:
 
-- regex matching and fzf's query operators, such as `'exact`, `^`, `$` and `!`
+- fzf's query operators in fuzzy mode, such as `'exact`, `^`, `$` and `!`
 - a preview window
 - a history file or any other stored state
 - configurable key bindings and colors

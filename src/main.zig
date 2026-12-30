@@ -37,13 +37,15 @@ const usage =
     \\
     \\Pass a directory to list files or a file to search its lines.
     \\With no path, hay reads piped input or lists the current directory.
-    \\Put the path first. You can omit -q after -g, -l, -i or -p.
+    \\Put the path first. You can omit -q after -g, -l, -e, -i or -p.
     \\Combine flags as in -glp to print literal matches in files.
     \\
     \\  -g, --grep           Search file contents. Defaults to the current
     \\                       directory. Results use path:line:column:text.
     \\  -q, --query <text>   Set the query. The default is an empty prompt.
     \\  -l, --literal        Match a case-sensitive substring in input order.
+    \\  -e, --regex          Match a regular expression in input order.
+    \\                       Use either --regex or --literal.
     \\  -i, --ignore-case    Ignore ASCII case, including uppercase queries.
     \\  -p, --print          Print all matches without opening the picker.
     \\  -s, --session        Read queries from stdin. By default, print up
@@ -65,6 +67,7 @@ const usage =
     \\
     \\  hay src -g main           Search inside files under src.
     \\  hay src/main.zig -q main  Search only src/main.zig.
+    \\  hay src -ge '^pub fn '    Pick public functions in src.
     \\  hay -gilp main            Print literal matches, ignoring ASCII case.
     \\
     \\Use -q for a query starting with - and ./ for a path starting with -.
@@ -72,7 +75,7 @@ const usage =
     \\disable color.
     \\
     \\Fuzzy queries accept up to eight terms of 64 bytes each. The interactive
-    \\prompt holds up to 1024 bytes including spaces.
+    \\prompt and regex patterns hold up to 1024 bytes including spaces.
     \\
     \\Enter prints the line under the cursor. Tab marks a line, and Enter then
     \\prints the marked lines instead.
@@ -100,7 +103,7 @@ const Options = struct {
 
     const Command = enum { interactive, print, session, version, help };
 
-    const Flag = enum { query, print, literal, ignore_case, grep, max_file_size, grep_memory, session, json, height, history, hidden, no_ignore, help, version };
+    const Flag = enum { query, print, literal, regex, ignore_case, grep, max_file_size, grep_memory, session, json, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
         .{ "q", .query },
@@ -109,6 +112,8 @@ const Options = struct {
         .{ "--print", .print },
         .{ "l", .literal },
         .{ "--literal", .literal },
+        .{ "e", .regex },
+        .{ "--regex", .regex },
         .{ "i", .ignore_case },
         .{ "--ignore-case", .ignore_case },
         .{ "g", .grep },
@@ -148,7 +153,7 @@ const Options = struct {
 
     fn expectsQuery(options: Options) bool {
         return options.command != .session and (options.command == .print or options.matching.content or
-            options.matching.literal or options.matching.ignore_case or options.query != null);
+            options.matching.kind != .fuzzy or options.matching.ignore_case or options.query != null);
     }
 
     fn parseGroup(options: *Options, name: []const u8, attached: bool) ?Flag {
@@ -163,7 +168,7 @@ const Options = struct {
             rest = rest[key.len..];
             const flag = flags.get(key) orelse fail("unknown option '{s}'. Try --help.", .{name});
             switch (flag) {
-                .grep, .literal, .ignore_case, .print => accepts_query = true,
+                .grep, .literal, .regex, .ignore_case, .print => accepts_query = true,
                 else => {},
             }
             switch (flag) {
@@ -171,7 +176,12 @@ const Options = struct {
                 .history => options.matching.history = true,
                 .ignore_case => options.matching.ignore_case = true,
                 .grep => options.matching.content = true,
-                .literal => options.matching.literal = true,
+                .literal, .regex => {
+                    const kind: match.Kind = if (flag == .literal) .literal else .regex;
+                    if (options.matching.kind != .fuzzy and options.matching.kind != kind)
+                        fail("use only one of --literal and --regex", .{});
+                    options.matching.kind = kind;
+                },
                 .print => options.setMode(.print),
                 .json => options.json = true,
                 .hidden => options.files.hidden = true,
@@ -328,12 +338,11 @@ fn run(init: std.process.Init) !void {
         !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb");
     const color_stdout = allow_color and try Io.File.stdout().isTty(io);
     const text = options.query orelse "";
-    const query = options.matching.parse(text) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
-    if (options.command == .print and (query.literal_text != null or query.isEmpty())) {
-        const needle = query.literal_text orelse "";
-        const style: literal.Options = .{ .color = color_stdout, .ignore_case = options.matching.ignore_case };
-        if (!options.matching.content) return streamFilter(gpa, io, files, needle, &stdout, style);
-        var sink: Grep.Literal = .{ .io = io, .out = out, .text = needle, .options = style };
+    var program: match.Regex = undefined;
+    const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
+    if (options.command == .print and !query.isRanked()) {
+        if (!options.matching.content) return streamFilter(gpa, io, files, &query, &stdout, color_stdout);
+        var sink: Grep.Filter = .{ .io = io, .out = out, .query = &query, .color = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config.max_file_size, &sink, null) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),
             else => |e| return e,
@@ -347,7 +356,7 @@ fn run(init: std.process.Init) !void {
     const grep = if (options.matching.content) &corpus else null;
     if (options.command == .interactive) {
         if (text.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
-        const finder = Interface.run(gpa, io, &store, files, grep, text, options.height, options.matching, allow_color);
+        const finder = Interface.run(gpa, io, &store, files, grep, text, &query, options.height, options.matching, allow_color);
         const outcome = finder catch |err| switch (err) {
             error.NoTerminal => fail("no terminal to draw on. Use --print without one.", .{}),
             else => |e| return e,
@@ -400,43 +409,71 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
     }
 }
 
-const FileOutput = struct {
+const LineFilter = struct {
     out: *Io.Writer,
-    text: []const u8,
-    options: literal.Options,
+    query: *const match.Query,
+    color: bool,
     printed: bool = false,
 
-    fn print(self: *FileOutput, gpa: Allocator, io: Io, source: Discovery) !bool {
-        try source.walk(gpa, io, self);
-        return self.printed;
-    }
-
-    pub fn append(self: *FileOutput, paths: []const u8) !void {
-        if (self.text.len == 0) {
-            try self.out.writeAll(paths);
-        } else if (!try literal.printMatches(paths, self.text, self.out, self.options)) {
+    fn readInput(self: *LineFilter, gpa: Allocator, io: Io) !void {
+        if (self.query.isEmpty()) {
+            self.printed = try copyInput(io, self.out);
             return;
         }
+        const read_size = 64 * 1024;
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(gpa);
+        while (true) {
+            try input.ensureUnusedCapacity(gpa, read_size);
+            const buffer = input.unusedCapacitySlice()[0..read_size];
+            const n = Io.File.stdin().readStreaming(io, &.{buffer}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => |e| return e,
+            };
+            const carried = input.items.len;
+            input.items.len += n;
+            const complete = literal.afterLastNewline(buffer[0..n]);
+            if (complete == 0) continue;
+            const end = carried + complete;
+            try self.append(input.items[0..end]);
+            input.replaceRangeAssumeCapacity(0, end, &.{});
+        }
+        if (input.items.len != 0) {
+            input.appendAssumeCapacity('\n');
+            try self.append(input.items);
+        }
+    }
+
+    pub fn append(self: *LineFilter, data: []const u8) !void {
+        if (self.query.isEmpty()) {
+            try self.out.writeAll(data);
+        } else if (self.query.regex) |re| {
+            var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+            var found = false;
+            while (lines.next()) |line| {
+                const span = re.find(line) orelse continue;
+                try self.query.writeLine(line, span, self.out, self.color);
+                found = true;
+            }
+            if (!found) return;
+        } else if (!try literal.printMatches(data, self.query.literal_text.?, self.out, .{
+            .color = self.color,
+            .ignore_case = self.query.ignore_case,
+        })) return;
         self.printed = true;
         try self.out.flush();
     }
 };
 
-fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, text: []const u8, stdout: *Io.File.Writer, options: literal.Options) !void {
-    const out = &stdout.interface;
-    var output: FileOutput = .{ .out = out, .text = text, .options = options };
-    const result = if (files) |source|
-        output.print(gpa, io, source)
-    else if (text.len == 0)
-        copyInput(io, out)
-    else
-        literal.filter(gpa, io, text, out, options);
-    const printed = result catch |err| switch (err) {
+fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
+    var output: LineFilter = .{ .out = &stdout.interface, .query = query, .color = color };
+    const result = if (files) |source| source.walk(gpa, io, &output) else output.readInput(gpa, io);
+    result catch |err| switch (err) {
         error.WriteFailed => writeFailed(stdout),
         else => |e| return e,
     };
-    out.flush() catch writeFailed(stdout);
-    std.process.exit(if (printed) 0 else exit_no_match);
+    output.out.flush() catch writeFailed(stdout);
+    std.process.exit(if (output.printed) 0 else exit_no_match);
 }
 
 fn copyInput(io: Io, out: *Io.Writer) !bool {
@@ -545,14 +582,14 @@ test "short flags combine in any order around one value" {
     for ([_][]const u8{ "-gil", "-gli", "-igl", "-ilg", "-lgi", "-lig" }) |group| {
         const options: Options = .parse(&.{ "hay", "src", group, "test" });
         try std.testing.expect(options.matching.content and options.matching.ignore_case);
-        try std.testing.expect(options.matching.literal);
+        try std.testing.expect(options.matching.kind == .literal);
         try std.testing.expectEqual(.interactive, options.command);
         try std.testing.expectEqualStrings("test", options.query.?);
         try std.testing.expectEqualStrings("src", options.path.?);
     }
     const printed: Options = .parse(&.{ "hay", "./-project", "-HIgilp=x=y" });
     try std.testing.expect(printed.files.hidden and printed.files.no_ignore);
-    try std.testing.expect(printed.matching.content and printed.matching.literal and printed.matching.ignore_case);
+    try std.testing.expect(printed.matching.content and printed.matching.kind == .literal and printed.matching.ignore_case);
     try std.testing.expectEqual(.print, printed.command);
     try std.testing.expectEqualStrings("x=y", printed.query.?);
     try std.testing.expectEqualStrings("./-project", printed.path.?);
