@@ -17,12 +17,13 @@ hay uses only Zig's standard library and runs on macOS and Linux.
 
 ## Performance
 
-| Benchmark | rg 16.0.0 | Hay 0.9.0 |
+| Benchmark | rg 16.0.0 | Hay 0.9.1 |
 |---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 23.9 ms | 7.10 ms |
-| The same search with default settings \* | 23.9 ms | 2.30 ms |
+| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core each | 25.9 ms | 7.77 ms |
+| The same search with default settings (hay uses 12 cores) | 25.2 ms | 2.55 ms |
+| The same search in a folder, with the log split into 72 files | 9.62 ms | 3.55 ms |
 
-\* hay uses 12 cores. rg uses one core to search a single file.
+rg searches a single file on one core. In the folder search, which also uses default settings, both tools search several files at once.
 
 The one-core row compares these two commands:
 
@@ -31,7 +32,24 @@ hay --threads 1 -e 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
 rg -j1 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
 ```
 
-All runs printed the same 28,166 lines. Times are medians of 100 local runs on a 12-core Apple M6 with the log redirected to stdin and output sent to `/dev/null`. A small C program started each process and alternated between the tools. This was the middle of three sets of runs.
+In each row, both tools printed the same lines. Times are medians of 100 local runs on a 12-core Apple M6 with output sent to `/dev/null`. The single log was redirected to stdin. In the folder search, both tools also printed the file, line and column of each match. A small C program started each process and alternated between the tools. Each row is from the middle of three sets of runs.
+
+This table compares fuzzy ranking in hay and [fzf](https://github.com/junegunn/fzf):
+
+| Fuzzy search | fzf 0.77.0 | Hay 0.9.1 |
+|---|---:|---:|
+| `main` in 1 million file paths | 264 ms | 11.1 ms |
+| `cmpnt9zig` in 1 million file paths | 47.2 ms | 5.93 ms |
+| `main` in 20,000 file paths | 7.17 ms | 1.53 ms |
+
+The first row compares these two commands:
+
+```sh
+hay -f main < paths.txt
+fzf --filter=main < paths.txt
+```
+
+Both tools use several cores and matched the same lines, though they may rank them in a different order. Times are medians of 50 runs on a generated list of paths, measured in the same way as the table above. They do not show how fast the interactive pickers respond.
 
 ## How hay compares with rg
 
