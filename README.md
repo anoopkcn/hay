@@ -3,11 +3,11 @@
 `hay` is an extremely fast command-line search tool. it is up to 10 times faster than `rg` 
 
 ```sh
-hay main
-hay -d src main
+hay 'main'
+hay -d src 'main'
 hay -e '^pub fn '
-hay -p main
-hay --files main
+hay -p 'main'
+hay --files 'main'
 git ls-files | hay -p
 ```
 
