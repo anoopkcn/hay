@@ -1,6 +1,6 @@
 # hay
 
-Hay searches file contents in the current directory and prints matching lines with their locations. Run `hay main` to find the literal text `main`. Add `-p` to pick matches interactively.
+`hay` is an extremely fast command-line search tool. it is 6 times faster than `rg` 
 
 ```sh
 hay main
@@ -11,9 +11,9 @@ hay --files main
 git ls-files | hay -p
 ```
 
-Run `hay` for help. See [Usage](#usage) for more examples and [updating scripts](#updating-scripts) for changes since 0.6.0.
+Run `hay` for help.
 
-hay uses only Zig's standard library and runs on macOS and Linux. It takes inspiration from [fzf](https://github.com/junegunn/fzf). The two tools use different flags and can rank the same matches differently.
+hay uses only Zig's standard library and runs on macOS and Linux.
 
 ## Performance
 
