@@ -38,7 +38,7 @@ All runs printed the same 28,166 lines. Times are medians of 100 local runs on a
 | Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
 |---|---|---|
 | List files under `src/` | `hay --files -d src` | `rg --files src` |
-| Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` prints matching lines |
+| Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src |
 | Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` |
 | Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking |
 | Search with a regular expression | `hay -ed src 'fn [a-z]+'` | `rg 'fn [a-z]+' src` |
