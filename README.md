@@ -154,22 +154,22 @@ Marks survive changes to the query, and marked lines are printed in input order.
 
 | Option | Meaning |
 |---|---|
-| `-d`, `--dir <path>` | Search a directory. The default is the current directory when stdin is a terminal. |
-| `--files` | Search paths under the selected directory. Omit the query to list all paths. |
-| `--file <path>` | Search one file and include locations. You cannot combine this with `-d`. |
+| `-d`, `--dir <path>` | Search a directory.<br>The default is the current directory when stdin is a terminal. |
+| `--files` | Search paths under the selected directory.<br>Omit the query to list all paths. |
+| `--file <path>` | Search one file and include locations.<br>You cannot combine this with `-d`. |
 | `-f`, `--fuzzy` | Rank fuzzy matches by score. |
-| `-e`, `--regex` | Match a regular expression in input order. You cannot combine this with `-f`. |
+| `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-f`. |
 | `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
 | `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
-| `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents. The default is 1048576. |
-| `--threads <n>` | Search with at most this many threads. The default depends on the search and the number of CPU cores. The picker and sessions use a few more threads, because they read input while they search. |
-| `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions. The default is 256. |
-| `-s`, `--session` | Read queries from stdin. By default file search separates replies with a blank line. |
-| `-j`, `--json` | Use one session for file paths and grep. Send one JSON object per line. Grep sessions always use JSON. |
+| `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents.<br>The default is 1048576. |
+| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>The picker and sessions use a few more threads,<br>because they read input while they search. |
+| `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |
+| `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
+| `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
-| `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window such as `40%`, which is the default. `100%` takes the whole window. |
-| `-R`, `--history` | Use fuzzy ranking for shell history given newest first. Ties go to the earlier line, and paths earn no file name bonus. Incompatible with content searches. |
+| `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window<br>such as `40%`, which is the default.<br>`100%` takes the whole window. |
+| `-R`, `--history` | Use fuzzy ranking for shell history given newest first.<br>Ties go to the earlier line, and paths earn no file name bonus.<br>Incompatible with content searches. |
 | `-V`, `--version` | Print the version. |
 | `-h`, `--help` | Print the help. |
 
