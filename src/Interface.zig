@@ -59,6 +59,7 @@ closing: std.atomic.Value(bool) = .init(false),
 search: Search = .{},
 
 prompt: Prompt,
+source: enum { Text, Files, Stdin, History } = .Stdin,
 query: match.Query = .{},
 program: match.Regex = undefined,
 query_error: ?[]const u8 = null,
@@ -152,8 +153,7 @@ const Search = struct {
 };
 
 pub const min_limit = Session.page_size;
-/// What the prompt's row starts with, before the query.
-const prompt_lead = ">> ";
+const hints = " ↑↓ move    Tab mark    Enter print    Esc cancel";
 /// How long a lone escape byte may wait for the rest of a sequence before it
 /// counts as the Escape key.
 const escape_timeout_ms = 25;
@@ -206,6 +206,7 @@ pub fn run(
         .out = undefined,
         .events = undefined,
         .prompt = .init(text),
+        .source = if (grep != null) .Text else if (files != null) .Files else if (matching.history) .History else .Stdin,
         .matcher = try gpa.create(match.Matcher),
     };
     ui.out = terminal.tty.writerStreaming(io, &ui.out_buffer);
@@ -579,9 +580,12 @@ fn startSearch(ui: *Interface) void {
     s.wanted.signal(ui.io);
 }
 
-/// The rows of the screen below the prompt.
+fn showHints(ui: *const Interface) bool {
+    return ui.rows >= 7 and ui.size.cols >= 50;
+}
+
 fn listRows(ui: *const Interface) usize {
-    return ui.rows -| 1;
+    return if (ui.showHints()) ui.rows - 3 else ui.rows -| 1;
 }
 
 /// How many lines the list holds: every line for an empty query, and the
@@ -602,6 +606,55 @@ fn scrollToSelected(ui: *Interface) void {
     if (ui.selected >= ui.top + rows) ui.top = ui.selected + 1 - rows;
 }
 
+fn drawPrompt(ui: *const Interface, w: *Io.Writer) !usize {
+    const cols: usize = ui.size.cols;
+    var prefix_buffer: [32]u8 = undefined;
+    const prefix = if (cols >= 24)
+        try std.fmt.bufPrint(&prefix_buffer, " {s}  ›  ", .{@tagName(ui.source)})
+    else if (cols >= 3) "› " else "";
+    const lead = columns(prefix);
+    var status_buffer: [128]u8 = undefined;
+    var status: Io.Writer = .fixed(&status_buffer);
+    try status.print("{s}{s}    ", .{ @tagName(ui.matching.kind), if (ui.matching.ignore_case) " -i" else "" });
+    const counts_start = status.end;
+    const total = ui.store.lineCount();
+    if (ui.searching) {
+        try status.writeAll("...");
+    } else {
+        try status.print("{d}/{d}{s}", .{
+            if (ui.showsAllLines()) total else ui.match_count,
+            total,
+            if (ui.input_done) "" else " ...",
+        });
+    }
+    const marks_start = status.end;
+    if (ui.marks.items.len > 0) try status.print("   {d} marked", .{ui.marks.items.len});
+
+    const available = cols -| (lead + 2);
+    const query_width = columns(ui.prompt.text());
+    var info = status.buffered();
+    if (query_width + info.len > available) info = info[counts_start..];
+    if (query_width + info.len > available) info = status.buffered()[marks_start..];
+    if (info.len > available) info = "";
+
+    // The prompt, cut on the left when it is too long to keep the cursor in view.
+    const cursor_col = columns(ui.prompt.beforeCursor());
+    const room = cols -| (lead + info.len + 1);
+    const skipped = cursor_col -| room;
+    // Each row is cleared before it is written. After a row that reaches the
+    // right edge the cursor is still on the last column, and clearing from
+    // there would erase the character just written.
+    try w.writeAll(style.clear_to_end);
+    if (ui.color) try w.writeAll(style.prompt);
+    try w.writeAll(prefix);
+    if (ui.color) try w.writeAll(style.reset);
+    _ = try writeClipped(w, ui.prompt.text(), .{}, skipped, room + 1);
+    if (info.len > 0) {
+        try w.print("\x1b[{d}G" ++ style.dim ++ "{s}" ++ style.reset, .{ cols - info.len + 1, info });
+    }
+    return lead + 1 + cursor_col - skipped;
+}
+
 fn draw(ui: *Interface) !void {
     const w = &ui.out.interface;
     const cols: usize = ui.size.cols;
@@ -617,40 +670,18 @@ fn draw(ui: *Interface) !void {
     if (ui.redraw_all) {
         try ui.terminal.reserve(w, ui.rows);
         try w.writeAll(style.clear_below);
+        if (ui.showHints()) {
+            try w.writeAll("\r\n" ++ style.dim);
+            try w.splatBytesAll("─", cols);
+            try w.print("\r\x1b[{d}B" ++ hints ++ style.reset ++ "\r\x1b[{d}A", .{ ui.rows - 2, ui.rows - 1 });
+        }
         try ui.drawn.resize(ui.gpa, ui.listRows());
         @memset(ui.drawn.items, null);
         ui.redraw_all = false;
     }
 
-    // The prompt, cut on the left when it is too long to keep the cursor in view.
-    const cursor_col = columns(ui.prompt.beforeCursor());
-    const room = cols -| (prompt_lead.len + 1);
-    const skipped = cursor_col -| room;
-    // Each row is cleared before it is written. After a row that reaches the
-    // right edge the cursor is still on the last column, and clearing from
-    // there would erase the character just written.
-    try w.writeAll(style.clear_to_end);
-    try w.writeAll(if (ui.color) style.prompt ++ prompt_lead ++ style.reset else prompt_lead);
-    _ = try writeClipped(w, ui.prompt.text(), .{}, skipped, room + 1);
-
-    // The counter: marked lines in parentheses if there are any, then
-    // matches and total lines, then dots while input is still arriving.
-    var counter_buffer: [96]u8 = undefined;
-    var counter_writer: Io.Writer = .fixed(&counter_buffer);
-    const total = ui.store.lineCount();
-    const marked = ui.marks.items.len;
-    if (marked > 0) counter_writer.print("({d}) ", .{marked}) catch unreachable;
-    counter_writer.print("{d}/{d}{s}", .{
-        if (empty) total else ui.match_count,
-        total,
-        if (ui.input_done) "" else " ...",
-    }) catch unreachable;
-    const counter = counter_writer.buffered();
-    if (prompt_lead.len + columns(ui.prompt.text()) + 2 + counter.len <= cols) {
-        const format = "\x1b[{d}G" ++ style.dim ++ "{s}" ++ style.reset;
-        try w.print(format, .{ cols - counter.len + 1, counter });
-    }
-
+    const cursor = try ui.drawPrompt(w);
+    const first_row: usize = if (ui.showHints()) 2 else 1;
     var positions: [Prompt.max_len]u32 = undefined;
     // Finding a line by its place in the input walks the chunks, so only the
     // first one is found that way.
@@ -673,6 +704,8 @@ fn draw(ui: *Interface) !void {
                 .selected = item == ui.selected,
                 .marked = ui.markIndex(index) != null,
             };
+        } else if (row == 0 and ui.input_done) {
+            shown.line = if (ui.marks.items.len > 0) "No matches. Enter prints the marked selection." else "No matches.";
         }
         var hashing: Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &.{});
         shown.write(&hashing.writer, cols, ui.color) catch unreachable;
@@ -681,18 +714,19 @@ fn draw(ui: *Interface) !void {
         ui.drawn.items[row] = hash;
         // Unchanged rows are skipped with one move down. The rows exist, so
         // neither move needs to scroll.
-        if (row == down) {
+        const next = first_row + row;
+        if (next == down + 1) {
             try w.writeAll("\r\n");
         } else {
-            try w.print("\r\x1b[{d}B", .{row + 1 - down});
+            try w.print("\r\x1b[{d}B", .{next - down});
         }
         try w.writeAll(style.clear_to_end);
-        down = row + 1;
+        down = next;
         try shown.write(w, cols, ui.color);
     }
 
     if (down > 0) try w.print("\x1b[{d}A", .{down});
-    try w.print("\x1b[{d}G" ++ style.end_frame, .{prompt_lead.len + 1 + cursor_col - skipped});
+    try w.print("\x1b[{d}G" ++ style.end_frame, .{cursor});
     try w.flush();
 }
 
@@ -709,18 +743,20 @@ const Row = struct {
         // Two columns before the line: a pointer on the current line, and a
         // mark on the marked ones.
         if (row.selected) try w.writeAll(if (color) style.bold ++ style.prompt else style.bold);
-        try w.writeByte(if (row.selected) '>' else ' ');
+        try w.writeAll(if (row.selected) "❯" else " ");
         if (row.marked and color) try w.writeAll(style.marked);
         try w.writeByte(if (row.marked) '+' else ' ');
         if (color) try w.writeAll(Highlight.unmatched);
         var space = cols -| 2;
         if (row.location) |loc| {
+            if (color) try w.writeAll(style.reset ++ style.dim);
             var buf: [32]u8 = undefined;
             const number = std.fmt.bufPrint(&buf, ":{d}: ", .{loc.line}) catch unreachable;
             const path_width = space / 2 -| number.len;
             const skip = columns(loc.path) -| path_width;
             space -= try writeClipped(w, loc.path, .{}, skip, path_width);
             space -= try writeClipped(w, number, .{}, 0, space);
+            if (color) try w.writeAll(if (row.selected) style.reset ++ style.bold else style.reset);
         }
         const skip = if (row.location != null) columns(line[0..row.highlights.first()]) -| (space / 2) else 0;
         _ = try writeClipped(w, line, if (color) row.highlights else .{}, skip, space);
@@ -947,6 +983,23 @@ const TestInterface = struct {
         try testing.expectEqualStrings(expected, t.store.line(result.accepted[0].line));
     }
 };
+
+test "a long prompt keeps the cursor and mark count visible as the window shrinks" {
+    var t: TestInterface = undefined;
+    try t.init("日本語のファイル名-abcdefghijklmnopqrstuv");
+    defer t.deinit();
+    try t.store.append("selected\n");
+    try t.ui.toggleMark(t.store.nth(0).?);
+    for (1..81) |cols| {
+        t.ui.size.cols = @intCast(cols);
+        var buffer: [256]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        const cursor = try t.ui.drawPrompt(&w);
+        try testing.expect(cursor >= 1 and cursor <= cols);
+        try testing.expect(std.unicode.utf8ValidateSlice(w.buffered()));
+        if (cols >= 24) try testing.expect(std.mem.find(u8, w.buffered(), "1 marked") != null);
+    }
+}
 
 test "Enter waits for input already received when a previous search finishes" {
     for ([_]bool{ true, false }) |finished| {

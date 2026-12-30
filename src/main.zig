@@ -29,31 +29,40 @@ pub const panic = std.debug.FullPanic(struct {
 const usage =
     \\Usage: hay [options] [query]
     \\
-    \\Hay prints matching lines from files under the current directory or
-    \\from stdin. Searches are literal and case-sensitive by default.
+    \\Hay searches file contents under the current directory or reads piped
+    \\lines. Matching is literal and case-sensitive by default.
     \\
-    \\  -d, --dir <path>             Search a directory and its subdirectories.
-    \\      --file <path>            Search a single file.
-    \\      --files                  Search file paths or list them all.
-    \\  -i, --ignore-case            Ignore ASCII case.
-    \\  -e, --regex                  Match a regular expression.
-    \\  -f, --fuzzy                  Rank fuzzy matches. Incompatible with -e.
-    \\  -H, --hidden                 Include hidden files and directories.
-    \\  -I, --no-ignore              Skip ignore rules.
-    \\  -S, --max-file-size <bytes>  Skip larger files (default 1048576).
-    \\      --threads <n>            Search with at most this many threads.
+    \\Search
+    \\  -f, --files               Search file paths or list all files
+    \\      --in <path>           Search inside a file or directory
+    \\  -H, --hidden              Include hidden files and directories
+    \\  -I, --no-ignore           Ignore exclusion rules
     \\
-    \\  -p, --picker                 Pick matches interactively.
-    \\  -r, --height <rows|percent>  Set the picker height (default 40%).
-    \\  -R, --history                Rank shell history, newest first.
+    \\Matching
+    \\  -i, --ignore-case         Ignore ASCII case
+    \\  -z, --fuzzy               Rank fuzzy matches
+    \\  -e, --regex               Match a regular expression
+    \\  -R, --history             Rank shell history supplied newest first
     \\
-    \\  -s, --session                Read repeated queries from stdin.
-    \\  -j, --json                   Use JSON lines with --session.
-    \\  -m, --grep-memory <MiB>      Set the session cache size (default 256).
-    \\  -V, --version                Print the version.
-    \\  -h, --help                   Show this help.
+    \\Picker
+    \\  -p, --picker              Pick matches and print the selection
+    \\  -r, --height <size>       Set height in rows or percent (40%)
     \\
-    \\Use -- before a query that starts with a dash.
+    \\Performance
+    \\  -S, --max-file-size <n>   Skip files larger than n bytes (1 MiB)
+    \\      --threads <n>         Limit search threads
+    \\
+    \\Sessions
+    \\  -s, --session             Read repeated queries from stdin
+    \\  -j, --json                Use JSON lines with --session
+    \\  -m, --grep-memory <MiB>   Set the search cache budget (256)
+    \\
+    \\General
+    \\  -h, --help                Show this help
+    \\  -V, --version             Print the version
+    \\
+    \\Use -- before a query beginning with a dash.
+    \\Fuzzy matching and regular expressions cannot be combined.
     \\
 ;
 
@@ -64,7 +73,7 @@ const exit_canceled = 130;
 const Options = struct {
     command: Command = .print,
     query: ?[]const u8 = null,
-    target: ?Target = null,
+    target: ?[]const u8 = null,
     files: Discovery.Options = .{},
     paths_only: bool = false,
     height: Terminal.Height = .default,
@@ -76,17 +85,15 @@ const Options = struct {
 
     const Command = enum { print, picker, session, version, help };
 
-    const Target = struct { path: []const u8, kind: enum { dir, file, either } };
-    const Flag = enum { dir, file, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, threads, session, json, height, history, hidden, no_ignore, help, version };
+    const Flag = enum { target, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, threads, session, json, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
-        .{ "d", .dir },
-        .{ "--dir", .dir },
-        .{ "--file", .file },
+        .{ "--in", .target },
+        .{ "f", .files },
         .{ "--files", .files },
         .{ "p", .picker },
         .{ "--picker", .picker },
-        .{ "f", .fuzzy },
+        .{ "z", .fuzzy },
         .{ "--fuzzy", .fuzzy },
         .{ "e", .regex },
         .{ "--regex", .regex },
@@ -121,15 +128,9 @@ const Options = struct {
     }
 
     fn setQuery(options: *Options, text: []const u8) void {
-        if (options.query != null) fail("expected one query. Use -d for a directory or quote a query with spaces.", .{});
+        if (options.query != null) fail("expected one query. Quote queries with spaces. Use --in <path> to select a file or directory.", .{});
         if (std.mem.findScalar(u8, text, '\n') != null) fail("search text cannot contain a newline", .{});
         options.query = text;
-    }
-
-    fn setTarget(options: *Options, target: Target) void {
-        if (options.target != null) fail("specify only one directory or file", .{});
-        if (target.path.len == 0 or std.mem.findScalar(u8, target.path, '\n') != null) fail("invalid path", .{});
-        options.target = target;
     }
 
     fn parseGroup(options: *Options, name: []const u8, attached: bool) ?Flag {
@@ -143,6 +144,8 @@ const Options = struct {
             const key = if (long) rest else rest[0..1];
             rest = rest[key.len..];
             const flag = flags.get(key) orelse {
+                if (std.mem.eql(u8, key, "d") or std.mem.eql(u8, key, "--dir") or std.mem.eql(u8, key, "--file"))
+                    fail("use --in <path> to search a file or directory", .{});
                 if (std.mem.eql(u8, key, "g") or std.mem.eql(u8, key, "--grep"))
                     fail("file contents are searched by default. Omit -g or --grep.", .{});
                 if (std.mem.eql(u8, key, "--print"))
@@ -174,7 +177,7 @@ const Options = struct {
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .session => options.setMode(.session),
-                .dir, .file, .height, .max_file_size, .grep_memory, .threads => {
+                .target, .height, .max_file_size, .grep_memory, .threads => {
                     if (parameter != null) fail("only one option in '{s}' can take a value", .{name});
                     parameter = flag;
                 },
@@ -188,7 +191,6 @@ const Options = struct {
     fn parse(args: []const []const u8) Options {
         var options: Options = .{};
         var positional = false;
-        var positional_query = false;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -199,7 +201,6 @@ const Options = struct {
             }
             if (positional or !std.mem.startsWith(u8, arg, "-")) {
                 options.setQuery(arg);
-                positional_query = true;
                 continue;
             }
             const eq = std.mem.findScalar(u8, arg, '=');
@@ -229,17 +230,18 @@ const Options = struct {
                 },
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                .dir, .file => options.setTarget(.{ .path = value, .kind = if (flag == .dir) .dir else .file }),
+                .target => {
+                    if (options.target != null) fail("specify --in only once", .{});
+                    if (value.len == 0 or std.mem.findScalar(u8, value, '\n') != null) fail("invalid path for --in", .{});
+                    options.target = value;
+                },
                 .query => options.setQuery(value),
                 else => unreachable,
             }
         }
         if (options.json and options.command != .session) fail("--json requires --session", .{});
-        if (options.command == .session and options.query != null) {
-            if (!options.json or !positional_query) fail("--session reads queries from stdin", .{});
-            options.setTarget(.{ .path = options.query.?, .kind = .either });
-            options.query = null;
-        }
+        if (options.command == .session and options.query != null)
+            fail("--session reads queries from stdin. Use --in to select a file or directory.", .{});
         return options;
     }
 
@@ -250,7 +252,7 @@ const Options = struct {
         if (bare) {
             options.command = .help;
         } else {
-            options.target = .{ .path = ".", .kind = .dir };
+            options.target = ".";
         }
     }
 
@@ -269,20 +271,17 @@ const Options = struct {
 
     fn openFiles(options: *Options, io: Io) !?Discovery {
         var source: ?Discovery = null;
-        if (options.target) |target| {
-            if (target.kind == .file and options.paths_only) fail("use only one of --file and --files", .{});
-            const files = Discovery.open(io, target.path, options.files) catch |err| openFailed(target.path, err);
-            if (files.dir == null) {
-                if (target.kind == .dir) fail("'{s}' is a file. Use --file to search it.", .{target.path});
-                if (options.paths_only) fail("--files needs a directory", .{});
-            } else if (target.kind == .file) {
-                fail("'{s}' is a directory. Use -d to search it.", .{target.path});
-            }
+        if (options.target) |path| {
+            const files = Discovery.open(io, path, options.files) catch |err| openFailed(path, err);
+            if (files.dir == null and options.paths_only)
+                fail("--files needs a directory. Omit --files to search inside '{s}'.", .{path});
             options.matching.content = !options.paths_only and (options.command != .session or files.dir == null);
+            if (options.command == .print and options.matching.content and options.query == null) {
+                if (files.dir == null) fail("provide a search query or use -p to pick a line from '{s}'", .{path});
+                fail("provide a search query, use -p to open the picker or use -f to list paths", .{});
+            }
             source = files;
         }
-        if (options.command == .print and options.matching.content and options.query == null)
-            fail("provide a search query, use -p to open the picker or use --files to list paths", .{});
         if (options.command == .session and options.matching.content) options.json = true;
         if (options.matching.kind == .literal and (options.matching.history or options.json)) options.matching.kind = .fuzzy;
         if (options.matching.content and options.matching.history) fail("--history cannot be used with file contents", .{});
@@ -723,12 +722,13 @@ test "the positional argument is always a query in a search" {
     try std.testing.expectEqual(.print, query.command);
     try std.testing.expectEqual(Terminal.Height.default, query.height);
     try std.testing.expect(!query.matching.history);
-    const dir: Options = .parse(&.{ "hay", "a b", "--dir=src", "--hidden" });
+    const dir: Options = .parse(&.{ "hay", "a b", "--in=src", "--hidden" });
     try std.testing.expectEqualStrings("a b", dir.query.?);
-    try std.testing.expectEqualStrings("src", dir.target.?.path);
+    try std.testing.expectEqualStrings("src", dir.target.?);
     try std.testing.expect(dir.files.hidden);
-    const file: Options = .parse(&.{ "hay", "--file", "src/main.zig" });
-    try std.testing.expect(file.target.?.kind == .file and file.query == null);
+    const file: Options = .parse(&.{ "hay", "--in", "src/main.zig" });
+    try std.testing.expectEqualStrings("src/main.zig", file.target.?);
+    try std.testing.expect(file.query == null);
     try std.testing.expectEqualStrings("x=y", Options.parse(&.{ "hay", "-p=x=y" }).query.?);
     try std.testing.expectEqualStrings("-test", Options.parse(&.{ "hay", "-p", "--", "-test" }).query.?);
     try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "--version" }).command);
@@ -737,22 +737,24 @@ test "the positional argument is always a query in a search" {
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
 }
 
-test "short flags combine in any order around one value" {
-    for ([_][]const u8{ "-pid", "-pdi", "-ipd", "-idp", "-dpi", "-dip" }) |group| {
-        const options: Options = .parse(&.{ "hay", group, "src", "test" });
-        try std.testing.expect(options.matching.ignore_case);
-        try std.testing.expectEqual(.literal, options.matching.kind);
+test "file search, matching and picker flags combine in any order" {
+    for ([_][]const u8{ "-fzp", "-fpz", "-zfp", "-zpf", "-pfz", "-pzf" }) |group| {
+        const options: Options = .parse(&.{ "hay", group, "test", "--in", "src" });
+        try std.testing.expect(options.paths_only);
+        try std.testing.expectEqual(.fuzzy, options.matching.kind);
         try std.testing.expectEqual(.picker, options.command);
         try std.testing.expectEqualStrings("test", options.query.?);
-        try std.testing.expectEqualStrings("src", options.target.?.path);
+        try std.testing.expectEqualStrings("src", options.target.?);
     }
-    const printed: Options = .parse(&.{ "hay", "--files", "-d=-project", "-HIif=x=y" });
+    const printed: Options = .parse(&.{ "hay", "--files", "--in=-project", "-HIiz=x=y" });
     try std.testing.expect(printed.files.hidden and printed.files.no_ignore);
     try std.testing.expect(printed.paths_only and printed.matching.kind == .fuzzy and printed.matching.ignore_case);
     try std.testing.expectEqual(.print, printed.command);
     try std.testing.expectEqualStrings("x=y", printed.query.?);
-    try std.testing.expectEqualStrings("-project", printed.target.?.path);
+    try std.testing.expectEqualStrings("-project", printed.target.?);
+}
 
+test "short flags combine in any order around one value" {
     const session: Options = .parse(&.{ "hay", "-jsm", "512", "-S", "2048" });
     try std.testing.expect(session.json);
     try std.testing.expectEqual(.session, session.command);

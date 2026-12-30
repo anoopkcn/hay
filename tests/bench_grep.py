@@ -39,7 +39,7 @@ def request(child, seq, query, limit):
 
 def session(hay, root, query, limit, reference):
     start = perf_counter_ns()
-    with subprocess.Popen([hay, "-jfs"], cwd=root,
+    with subprocess.Popen([hay, "-jzs"], cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             request(child, 1, "", limit)
@@ -78,7 +78,7 @@ def main():
             parser.error("use single lowercase ASCII words of 2 to 64 characters")
         rg = ["rg", "--no-config", "--no-require-git", "--max-filesize", "1048576", "--no-unicode",
               "-i", "-n", "-H", "--no-heading", "--color=never", ".*".join(query), "."]
-        cli = [hay, "-f", query]
+        cli = [hay, "-z", query]
         reference = matches(run(rg, root, True)[0])
         actual = matches(run(cli, root, True)[0])
         if actual != reference:

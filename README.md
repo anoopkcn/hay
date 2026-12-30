@@ -7,17 +7,32 @@
 `hay` is a finder for entries in your file system. Like `fd` but faster.
 
 ```sh
-hay 'main'
-hay -d src 'main'
+hay main
+hay main --in src
 hay -e '^pub fn '
-hay -p 'main'
-hay --files 'main'
-git ls-files | hay -p
+hay -p main
+hay -f main
+hay -fzp
+git ls-files | hay -zp
 ```
 
-Run `hay` for help.
+In a terminal, `hay`, `hay -h` and `hay --help` show the same help. See [Usage](#usage) for examples of how to combine flags.
 
-`hay` has no dependencies and uses only Zig's standard library and runs on macOS and Linux.
+Hay runs on macOS and Linux. It uses only Zig's standard library and has no external dependencies.
+
+## Upgrading to 0.10.0
+
+**Check scripts and shell bindings that use `-f`.** It now selects file paths, even when you pipe lines into Hay. Use `-z` for fuzzy matching. The long options `--files` and `--fuzzy` keep their meanings.
+
+| Task | Hay 0.9.2 | Hay 0.10.0 |
+|---|---|---|
+| Rank piped lines | `hay -f main` | `hay -z main` |
+| Pick a file by fuzzy matching its path | `hay --files -fp` | `hay -fzp` |
+| Search a directory | `hay -d src main` | `hay main --in src` |
+| Search one file | `hay --file src/main.zig main` | `hay main --in src/main.zig` |
+| Start a JSON session | `hay --dir src -sj` | `hay --in src -sj` |
+
+Use `--in <path>` wherever you used `-d`, `--dir` or `--file`. Editor integrations that pass a positional path to a JSON session must also switch to `--in`.
 
 ## Performance
 
@@ -46,10 +61,10 @@ This table compares fuzzy ranking in hay and [fzf](https://github.com/junegunn/f
 | `cmpnt9zig` in 1 million file paths | 47.1 ms | 5.88 ms |
 | `main` in 20,000 file paths | 7.15 ms | 1.53 ms |
 
-The first row compares these two commands:
+You can run the first comparison on either version of Hay with `--fuzzy`.
 
 ```sh
-hay -f main < paths.txt
+hay --fuzzy main < paths.txt
 fzf --filter=main < paths.txt
 ```
 
@@ -59,11 +74,11 @@ Both tools use several cores and matched the same lines, though they may rank th
 
 | Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
 |---|---|---|
-| List files under `src/` | `hay --files -d src` | `rg --files src` |
-| Search file contents under `src/` | `hay -d src 'fn main'` | `rg -n 'fn main' src` |
+| List files under `src/` | `hay -f --in src` | `rg --files src` |
+| Search file contents under `src/` | `hay 'fn main' --in src` | `rg -n 'fn main' src` |
 | Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` |
-| Rank fuzzy matches from stdin | `hay -f srcmain` | No fuzzy ranking |
-| Search with a regular expression | `hay -ed src 'fn [a-z]+'` | `rg 'fn [a-z]+' src` |
+| Rank fuzzy matches from stdin | `hay -z srcmain` | No fuzzy ranking |
+| Search with a regular expression | `hay -e 'fn [a-z]+' --in src` | `rg 'fn [a-z]+' src` |
 
 ## Install
 
@@ -100,38 +115,45 @@ hay is tested on an Apple Silicon Mac and on x86_64 Linux.
 ## Usage
 
 ```sh
-hay [options] query
-hay -p [options] [query]
-hay --files [options] [query]
+hay [options] [query]
 ```
 
-Hay prints matching lines from files under the current directory. The query is the text to find, even if a file or directory has the same name. Use `-d` to choose a search directory, `--file` to search one file or `--files` to search paths.
+By default, Hay searches file contents under the current directory and prints matching lines with their file, line and column. Matching is literal and case-sensitive. The positional argument is always a query, even when a file or directory has the same name.
 
-| Command | What it does |
-|---|---|
-| `hay` | Show help in a terminal. |
-| `hay main` | Print lines containing `main` with their file, line and column. |
-| `hay -d src main` | Limit the search to files under `src/`. |
-| `hay --file src/main.zig main` | Search only `src/main.zig`. |
-| `hay -i main` | Match `main`, `Main` and `MAIN`. |
-| `hay -e '^pub fn '` | Print lines that start with `pub fn `. |
-| `hay -f rdcfg` | Rank fuzzy matches such as `readConfig(value)`. |
-| `hay -p main` | Open the picker with `main` in the prompt. |
-| `hay --files -d src` | List file paths under `src/`. |
-| `hay --files -fp mnz` | Pick a file by fuzzy matching its path. |
-| `hay -- -v` | Print lines containing `-v`. |
+Use `-f` to search paths, `-z` to rank fuzzy matches and `-p` to pick results interactively. You can combine these flags in any order.
 
-Quote a query that contains spaces. Put `--` before a query that starts with a dash. Use `hay -p` to start with an empty prompt. Press Enter to print the selection.
+| Task | Print matches | Pick matches |
+|---|---|---|
+| Search file contents | `hay main` | `hay -p main` |
+| Fuzzy search file contents | `hay -z main` | `hay -zp main` |
+| Find files | `hay -f main` | `hay -fp main` |
+| Fuzzy search paths | `hay -fz main` | `hay -fzp main` |
+| Match a regular expression | `hay -e '^main'` | `hay -ep '^main'` |
+| Ignore case | `hay -i main` | `hay -ip main` |
 
-Hay searches piped or redirected lines without adding file names or locations. With no query it prints every input line. Use `-d .` to search the current directory even with piped input. The `--file`, `--files` and `--session` options also select the filesystem.
+Use `--in` to search one file or a directory and its subdirectories. With `-f`, the path must be a directory. Omit the query to list files with `hay -f` or start with an empty prompt in the picker.
+
+```sh
+hay main --in src
+hay main --in src/main.zig
+hay -f main --in src
+hay -fzp --in ~/develop
+```
+
+Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.
+
+Hay searches piped or redirected lines without adding file names or locations. With no query it prints every input line. Use `--in .` to search the current directory even with piped input. The `--files` and `--session` options also select the filesystem.
 
 ```sh
 git ls-files | hay main
+git ls-files | hay -zp
 git switch "$(git branch --format='%(refname:short)' | hay -p)"
 hay main < messages.txt
 ```
 
-### Keys
+### Picker keys
+
+The prompt shows the input source and matching mode. A count of `2/23` means that two of the 23 files or lines match the query. A `+` marks each item you select with Tab. The prompt counts all marked items, including those hidden by the current query. The picker hides shortcut hints in small windows.
 
 | Key | Action |
 |---|---|
@@ -152,49 +174,48 @@ hay main < messages.txt
 | Ctrl-W | Delete the word before the cursor. |
 | Ctrl-L | Draw the interface again, for when other output has written over it. |
 
-Marks survive changes to the query, and marked lines are printed in input order. When you move to a line, the cursor follows that line as more results arrive. Editing the query returns the cursor to the best match.
+Enter prints marked lines in input order, even when the current query has no matches. When you move to a line, the cursor follows that line as more results arrive. Editing the query returns the cursor to the best match.
 
 ### Options
 
 | Option | Meaning |
 |---|---|
-| `-d`, `--dir <path>` | Search a directory.<br>The default is the current directory when stdin is a terminal. |
-| `--files` | Search paths under the selected directory.<br>Omit the query to list all paths. |
-| `--file <path>` | Search one file and include locations.<br>You cannot combine this with `-d`. |
-| `-f`, `--fuzzy` | Rank fuzzy matches by score. |
-| `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-f`. |
-| `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
-| `-S`, `--max-file-size <bytes>` | Skip larger files when searching contents.<br>The default is 1048576. |
-| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>The picker and sessions use a few more threads,<br>because they read input while they search. |
-| `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |
-| `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
-| `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
+| `-f`, `--files` | Search file paths under the selected directory.<br>Omit the query to list all paths. |
+| `--in <path>` | Search inside a file or directory. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
-| `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
-| `-r`, `--height <rows>` | Draw on this many rows, or on a share of the window<br>such as `40%`, which is the default.<br>`100%` takes the whole window. |
+| `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
+| `-z`, `--fuzzy` | Rank fuzzy matches by score. |
+| `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-z`. |
 | `-R`, `--history` | Use fuzzy ranking for shell history given newest first.<br>Ties go to the earlier line, and paths earn no file name bonus.<br>Incompatible with content searches. |
-| `-V`, `--version` | Print the version. |
+| `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
+| `-r`, `--height <size>` | Set the picker height in rows or as a percentage of the window.<br>The default is `40%`. Use `100%` for the whole window. |
+| `-S`, `--max-file-size <n>` | Skip larger files when searching contents.<br>The default is 1048576 bytes (1 MiB). |
+| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>The picker and sessions use a few more threads,<br>because they read input while they search. |
+| `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
+| `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
+| `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |
 | `-h`, `--help` | Print the help. |
+| `-V`, `--version` | Print the version. |
 
-Combine short options in any order after one dash. For example, `hay -ip test` opens the picker with a case-insensitive query. Both `hay -id src test` and `hay -di=src test` print matches under `src/`.
+Combine short options in any order after one dash. For example, `hay -ip test` opens the picker with a case-insensitive query. Both `hay -i test --in src` and `hay --in=src -i test` print matches under `src/`.
 
 Only one option in a group can take a value. Put the value after a space or an equals sign. To start a JSON session with a 512 MiB cache and a 2 MiB file limit, use `hay -sjm 512 -S 2097152`.
 
 The picker needs a terminal. Without `-p`, Hay prints all matches. When reading stdin, Hay adds a final newline if the last line lacks one. If a later read fails, some output may already have been written.
 
 ```sh
-hay -f 'zig std mem' | head
+hay -z 'zig std mem' | head
 ```
 
-A session reads its queries from stdin, so omit the query and `--picker`. Plain path sessions default to literal matching. Use `-f` for fuzzy matching, `-e` for a regular expression and `-i` to ignore ASCII case.
+A session reads its queries from stdin, so omit the query and `--picker`. Plain path sessions default to literal matching. Use `-z` for fuzzy matching, `-e` for a regular expression and `-i` to ignore ASCII case.
 
 ### File sessions with a fixed list
 
-Start `hay -d ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.
+Start `hay --in ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.
 
 ```sh
-printf 'main\nREADME\n' | hay -d ~/develop --session
+printf 'main\nREADME\n' | hay --in ~/develop --session
 ```
 
 Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order. Literal and regex matches appear in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query or invalid pattern produces an empty reply and a diagnostic on stderr. The next query still works.
@@ -205,7 +226,7 @@ This Lua example sends two queries to one job. Neovim can split a line across ca
 
 ```lua
 local paths, tail = {}, ""
-local job = vim.fn.jobstart({ "hay", "-d", vim.fn.expand("~/develop"), "--session" }, {
+local job = vim.fn.jobstart({ "hay", "--in", vim.fn.expand("~/develop"), "--session" }, {
   on_stdout = function(_, data)
     data[1] = tail .. data[1]
     tail = table.remove(data)
