@@ -597,7 +597,7 @@ const LineFilter = struct {
         if (self.query.isEmpty()) {
             try self.out.writeAll(data);
         } else if (self.regex) |*matcher| {
-            const re = matcher.re;
+            const re = matcher.dfa.re;
             var lines = re.candidateLines(&self.selector, data);
             var found = false;
             while (lines.next()) |line| {

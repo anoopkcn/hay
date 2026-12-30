@@ -411,10 +411,8 @@ pub const Filter = struct {
         locked: bool = false,
 
         fn init(gpa: Allocator, query: *const match.Query) State {
-            return .{
-                .output = .init(gpa),
-                .locator = if (query.regex) |re| .init(re) else null,
-            };
+            const re = query.regex orelse return .{ .output = .init(gpa), .locator = null };
+            return .{ .output = .init(gpa), .locator = .init(re) };
         }
 
         fn find(state: *State, query: *const match.Query, line: []const u8, color: bool) ?match.Regex.Match {

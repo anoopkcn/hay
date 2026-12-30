@@ -296,7 +296,7 @@ pub const Query = struct {
     }
 
     pub fn regexMatcher(q: *const Query) ?Regex.Matcher {
-        return .{ .re = q.regex orelse return null };
+        return .init(q.regex orelse return null);
     }
 
     pub fn findRange(q: *const Query, line: []const u8) ?Regex.Match {
