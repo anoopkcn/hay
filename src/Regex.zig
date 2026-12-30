@@ -66,6 +66,7 @@ prefix_len: u16 = 0,
 anchored: bool = false,
 ascii_only: bool = true,
 looks_behind: bool = false,
+looks_ahead: bool = false,
 fixed: enum { no, substring, suffix } = .no,
 filter: Filter = .{},
 canceled: ?*const std.atomic.Value(bool) = null,
@@ -109,7 +110,12 @@ const Parser = struct {
         const fold = p.syntax.flags.contains(.i);
         if (fold and (op == .char or op == .class or op == .negated_class)) p.re.fold = true;
         switch (op) {
-            .cr_beginning, .boundary, .nonboundary => p.re.looks_behind = true,
+            .cr_beginning => p.re.looks_behind = true,
+            .cr_end => p.re.looks_ahead = true,
+            .boundary, .nonboundary => {
+                p.re.looks_behind = true;
+                p.re.looks_ahead = true;
+            },
             else => {},
         }
         p.re.nodes[id] = .{ .op = op, .arg = arg, .fold = fold };
@@ -373,8 +379,12 @@ pub const Matcher = struct {
 };
 
 pub const Locator = struct {
+    const near = 16;
+
     matcher: Matcher,
     starts: Dfa = .{ .floating = false },
+    backward: Backward = .{},
+    backward_first: bool = false,
 
     pub fn find(l: *Locator, line: []const u8) ?Match {
         const re = l.matcher.re;
@@ -385,19 +395,31 @@ pub const Locator = struct {
 
     pub fn start(l: *Locator, line: []const u8) ?usize {
         const re = l.matcher.re;
+        if (l.backward_first) {
+            if (l.backward.leftmost(re, line, 0)) |found| {
+                l.backward_first = if (found) |pos| pos >= near else false;
+                return found;
+            }
+            l.backward_first = false;
+        }
         if (!l.matcher.matches(line)) return null;
         const first = re.prefixPosition(line) orelse return null;
         if (re.fixed != .no or re.anchored) return first;
         if (re.len <= 64) {
-            if (l.search(line, first)) |pos| return pos;
+            if (l.search(line, first, if (re.prefix_len == 0) near else line.len)) |pos| return pos;
+            if (l.backward.leftmost(re, line, first)) |found| {
+                l.backward_first = re.prefix_len == 0;
+                return found;
+            }
+            if (l.search(line, first, 8 * line.len + 64)) |pos| return pos;
         }
         return if (re.run(line, first)) |match| match.start else null;
     }
 
-    fn search(l: *Locator, line: []const u8, first: usize) ?usize {
+    fn search(l: *Locator, line: []const u8, first: usize, limit: usize) ?usize {
         const re = l.matcher.re;
         const prefix = re.prefix[0..re.prefix_len];
-        var budget = 8 * line.len + 64;
+        var budget = limit;
         var pos = first;
         while (!l.starts.full) {
             if (l.starts.searchFrom(re, line, pos) orelse return null) return pos;
@@ -628,6 +650,129 @@ const Dfa = struct {
         const end = &d.states[state].end;
         if (end.* == unknown) end.* = d.step(re, state, eof);
         return end.* == matched;
+    }
+};
+
+const Backward = struct {
+    const bit = Dfa.bit;
+    const limit = Dfa.limit;
+    const unknown = limit;
+    const hit = 128;
+    const non_ascii = Dfa.non_ascii;
+    const beginning = 129;
+    const After = enum { end, word, cr, other };
+    const State = struct {
+        nodes: u64,
+        after: After,
+        non_ascii_next: u8 = unknown,
+        starts_line: ?bool = null,
+    };
+
+    states: [limit]State = undefined,
+    transitions: [limit][non_ascii]u8 = undefined,
+    count: u8 = 0,
+    full: bool = false,
+
+    fn leftmost(b: *Backward, re: *const Regex, line: []const u8, first: usize) ??usize {
+        if (b.count == 0) _ = b.intern(.{ .nodes = 0, .after = .end });
+        if (b.full) return null;
+        var best: ?usize = null;
+        var state: u8 = 0;
+        var pos = line.len;
+        while (pos != 0 and pos >= first) {
+            const end = pos;
+            pos -= 1;
+            const c = line[pos];
+            var next: u8 = undefined;
+            if (c < non_ascii) {
+                next = b.transitions[state][c];
+                if (next == unknown) {
+                    next = b.step(re, state, c) orelse return null;
+                    b.transitions[state][c] = next;
+                }
+            } else {
+                if (!re.ascii_only) return null;
+                while (pos != 0 and line[pos] & 0xc0 == 0x80) pos -= 1;
+                if (decode(line[pos..]).len != end - pos) return null;
+                next = b.states[state].non_ascii_next;
+                if (next == unknown) {
+                    next = b.step(re, state, non_ascii) orelse return null;
+                    b.states[state].non_ascii_next = next;
+                }
+            }
+            if (next & hit != 0) best = end;
+            state = next & ~@as(u8, hit);
+        }
+        if (pos == 0 and first == 0) {
+            const starts = &b.states[state].starts_line;
+            if (starts.* == null) starts.* = reachable(re, b.states[state], beginning) & bit(re.start) != 0;
+            if (starts.*.?) best = 0;
+        }
+        return best;
+    }
+
+    fn step(b: *Backward, re: *const Regex, state: u8, c: u8) ?u8 {
+        const live = reachable(re, b.states[state], c);
+        var pending = leadingTo(re, live);
+        var nodes: u64 = 0;
+        while (pending != 0) : (pending &= pending - 1) {
+            const id = @ctz(pending);
+            if (re.nodes[id].consumes(re, c)) nodes |= bit(id);
+        }
+        const after: After = if (!re.looks_ahead) .other else if (isWord(c)) .word else if (c == '\r') .cr else .other;
+        var next = b.intern(.{ .nodes = nodes, .after = after });
+        if (b.full) return null;
+        if (live & bit(re.start) != 0) next |= hit;
+        return next;
+    }
+
+    fn leadingTo(re: *const Regex, live: u64) u64 {
+        var nodes: u64 = 0;
+        for (re.nodes[0..re.len], 0..) |node, id| switch (node.op) {
+            .char, .any, .any_except_cr, .class, .negated_class => if (live & bit(node.next) != 0) {
+                nodes |= bit(@intCast(id));
+            },
+            else => {},
+        };
+        return nodes;
+    }
+
+    fn reachable(re: *const Regex, from: State, c: u8) u64 {
+        const accept = re.len - 1;
+        const boundary = (from.after == .word) != isWord(c);
+        var live = from.nodes | bit(accept);
+        while (true) {
+            const known = live;
+            for (re.nodes[0..accept], 0..) |node, id| {
+                const next = live & bit(node.next) != 0;
+                const holds = switch (node.op) {
+                    .split => next or live & bit(node.arg) != 0,
+                    .jump => next,
+                    .beginning => next and c == beginning,
+                    .end => next and from.after == .end,
+                    .cr_beginning => next and (c == beginning or c == '\r'),
+                    .cr_end => next and (from.after == .end or from.after == .cr),
+                    .boundary, .nonboundary => next and boundary == (node.op == .boundary),
+                    .char, .any, .any_except_cr, .class, .negated_class, .accept => false,
+                };
+                if (holds) live |= bit(@intCast(id));
+            }
+            if (live == known) return live;
+        }
+    }
+
+    fn intern(b: *Backward, wanted: State) u8 {
+        for (b.states[0..b.count], 0..) |s, i| {
+            if (s.nodes == wanted.nodes and s.after == wanted.after) return @intCast(i);
+        }
+        if (b.count == limit) {
+            b.full = true;
+            return unknown;
+        }
+        b.states[b.count] = wanted;
+        @memset(&b.transitions[b.count], unknown);
+        b.count += 1;
+        return b.count - 1;
     }
 };
 
@@ -982,6 +1127,45 @@ test "locating a match agrees with the first match after many failed starts" {
         try re.compile(case[0], false);
         var locator: Locator = .{ .matcher = .{ .re = &re } };
         for (0..2) |_| try std.testing.expectEqual(re.find(case[1]).?, locator.find(case[1]).?);
+    }
+}
+
+test "reading a line backward finds where the first match starts" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "a", "b", "ab", "x9", "_", " ", "-", "é", "\r", "\xff", "aaaaaaaa" };
+    for ([_][]const u8{
+        "\\w+$",          "[a-z]+[0-9]",   "\\b\\w",      "\\w\\b.*-",   "\\B[a-z]\\B",
+        "(^|-)a",         "(a|b)*-?$",     "",            "$",           "a?",
+        "(a?)*b",         "(a|ab)(b|-)*$", "[^a]+$",      ".-|b",        "(?R).+$",
+        "(?R)(?m)^[a-z]", "(?Rm)[a-z]+$",  "(?m)[a-z]+$", "(?i)[A-Z]+9", "(\\b|-)[^ ]*$",
+        "[a-z]{2,4}[^a]", "(^|\\B)(a|$)",
+        "[aé]+$",
+        ".*?b$",          "(-|)(a|b|)$",
+    }) |pattern| {
+        var re: Regex = .{};
+        try re.compile(pattern, false);
+        const matcher: Matcher = .{ .re = &re };
+        var locator: Locator = .{ .matcher = matcher };
+        var backward: Backward = .{};
+        var located: usize = 0;
+        for (0..2000) |_| {
+            var buffer: [128]u8 = undefined;
+            var len: usize = 0;
+            for (0..random.uintLessThan(usize, 14)) |_| {
+                const piece = pieces[random.uintLessThan(usize, pieces.len)];
+                @memcpy(buffer[len..][0..piece.len], piece);
+                len += piece.len;
+            }
+            const line = buffer[0..len];
+            const span = re.find(line);
+            try std.testing.expectEqual(span, locator.find(line));
+            const first = if (span != null) re.prefixPosition(line).? else 0;
+            const start = backward.leftmost(&re, line, first) orelse continue;
+            try std.testing.expectEqual(if (span) |m| m.start else null, start);
+            located += 1;
+        }
+        try std.testing.expect(located > 50);
     }
 }
 
