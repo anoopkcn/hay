@@ -48,6 +48,7 @@ pub const Choices = struct {
     len: usize,
     first_bytes: Bytes = .{},
     last_bytes: Bytes = .{},
+    same_beginning: bool = true,
 
     const Bytes = struct {
         values: [max_count]u8 = undefined,
@@ -64,6 +65,7 @@ pub const Choices = struct {
         const copy = &c.texts[c.count];
         for (copy[0..c.len], text) |*to, from| to.* = if (ignore_case) std.ascii.toLower(from) else from;
         for (c.texts[0..c.count]) |*other| if (std.mem.eql(u8, other[0..c.len], copy[0..c.len])) return;
+        if (!std.mem.eql(u8, copy[0 .. c.len - 1], c.texts[0][0 .. c.len - 1])) c.same_beginning = false;
         c.count += 1;
         c.first_bytes.add(copy[0]);
         c.last_bytes.add(copy[c.len - 1]);
@@ -76,7 +78,7 @@ pub const Choices = struct {
     pub fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
         const text = c.texts[0][0..c.len];
         if (c.count == 1) return first(bytes, text, ignore_case);
-        const others = c.texts[1..if (c.differOnlyAtEnd()) 1 else c.count];
+        const others = c.texts[1..if (c.same_beginning) 1 else c.count];
         inline for (.{ 1, 2, 4, 8 }) |firsts| if (c.first_bytes.count <= firsts) {
             inline for (.{ 1, 2, 4, 8 }) |lasts| if (c.last_bytes.count <= lasts) {
                 const needle: Needle(firsts, lasts) = .{
@@ -91,14 +93,6 @@ pub const Choices = struct {
             };
         };
         unreachable;
-    }
-
-    fn differOnlyAtEnd(c: *const Choices) bool {
-        if (c.len == 1) return true;
-        for (c.texts[1..c.count]) |*other| {
-            if (!std.mem.eql(u8, other[0 .. c.len - 1], c.texts[0][0 .. c.len - 1])) return false;
-        }
-        return true;
     }
 };
 

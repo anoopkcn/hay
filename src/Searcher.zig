@@ -302,8 +302,8 @@ pub fn search(
 }
 
 fn work(job: *Job, w: *Worker) void {
-    var matcher = job.query.regexMatcher();
-    const regex = if (matcher) |*m| m else null;
+    var matcher: match.Regex.Matcher = undefined;
+    const regex = job.query.regexMatcher(&matcher);
     while (!job.canceled.load(.monotonic)) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.chunks.len) return;

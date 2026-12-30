@@ -7,20 +7,27 @@ const Regex = @import("Regex.zig");
 const max_probes = 4;
 pub const Probe = literal.Choices;
 
-probes: [max_probes]Probe = undefined,
+probes: [2 * max_probes]Probe = undefined,
 count: usize = 0,
 
 pub fn init(required: *const Required, fold: bool) RegexFilter {
-    var f: RegexFilter = .{ .count = required.count };
-    for (f.probes[0..f.count], required.sets[0..f.count]) |*probe, *set| {
+    var f: RegexFilter = .{};
+    for (required.sets[0..required.count]) |*set| {
         const len = set.shortest();
-        probe.* = .{ .len = len };
+        var beginnings: Probe = .{ .len = len };
         var endings: Probe = .{ .len = len };
+        var same = true;
         for (set.items[0..set.count]) |*text| {
-            probe.add(text.slice()[0..len], fold);
+            beginnings.add(text.slice()[0..len], fold);
             endings.add(text.slice()[text.len - len ..], fold);
+            same = same and text.len == len;
         }
-        if (endings.comparisons() < probe.comparisons()) probe.* = endings;
+        const ends_first = endings.comparisons() < beginnings.comparisons();
+        f.probes[f.count] = if (ends_first) endings else beginnings;
+        f.count += 1;
+        if (same) continue;
+        f.probes[f.count] = if (ends_first) beginnings else endings;
+        f.count += 1;
     }
     return f;
 }

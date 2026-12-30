@@ -293,8 +293,9 @@ pub const Query = struct {
         return if (matcher) |m| Regex.candidateLines(m, selector, data) else .{ .data = data };
     }
 
-    pub fn regexMatcher(q: *const Query) ?Regex.Matcher {
-        return .init(q.regex orelse return null);
+    pub fn regexMatcher(q: *const Query, matcher: *Regex.Matcher) ?*Regex.Matcher {
+        matcher.init(q.regex orelse return null);
+        return matcher;
     }
 
     pub fn findRange(q: *const Query, line: []const u8) ?Regex.Match {

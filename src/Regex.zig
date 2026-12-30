@@ -420,11 +420,12 @@ fn openingBytes(re: *const Regex) ?[256]bool {
 
 pub const Matcher = struct {
     dfa: Dfa,
-    lanes: Lanes = undefined,
-    progress: Lanes.Progress = .{},
+    lanes: Lanes,
+    progress: Lanes.Progress,
 
-    pub fn init(re: *const Regex) Matcher {
-        return .{ .dfa = .{ .re = re } };
+    pub fn init(m: *Matcher, re: *const Regex) void {
+        m.dfa.init(re, true);
+        m.progress = .{};
     }
 
     pub fn matches(m: *Matcher, line: []const u8) bool {
@@ -453,15 +454,16 @@ pub const Locator = struct {
     matcher: Matcher,
     starts: Dfa,
     backward: Backward,
-    backward_left: u8 = 0,
-    opening: ?[256]bool = null,
+    backward_left: u8,
+    opening: ?[256]bool,
 
-    pub fn init(re: *const Regex) Locator {
-        return .{
-            .matcher = .{ .dfa = .{ .re = re }, .progress = .{ .locating = true } },
-            .starts = .{ .re = re, .floating = false },
-            .backward = .{ .re = re },
-        };
+    pub fn init(l: *Locator, re: *const Regex) void {
+        l.matcher.init(re);
+        l.matcher.progress.locating = true;
+        l.starts.init(re, false);
+        l.backward.init(re);
+        l.backward_left = 0;
+        l.opening = null;
     }
 
     fn prepare(l: *Locator) bool {
@@ -540,16 +542,27 @@ pub const Dfa = struct {
     const Next = union(enum) { matched, dead, restart, state: State };
 
     re: *const Regex,
-    states: States = undefined,
-    ready: bool = false,
-    loops: [States.max_states]Loop = undefined,
-    roots: std.enums.EnumArray(Context, u16) = undefined,
-    after_prefix: u16 = 0,
-    gave_up: bool = false,
-    floating: bool = true,
-    unread: usize = 0,
-    walked: usize = 0,
-    version: usize = 0,
+    states: States,
+    ready: bool,
+    loops: [States.max_states]Loop,
+    roots: std.enums.EnumArray(Context, u16),
+    after_prefix: u16,
+    gave_up: bool,
+    floating: bool,
+    unread: usize,
+    walked: usize,
+    version: usize,
+
+    fn init(d: *Dfa, re: *const Regex, floating: bool) void {
+        d.re = re;
+        d.ready = false;
+        d.after_prefix = 0;
+        d.gave_up = false;
+        d.floating = floating;
+        d.unread = 0;
+        d.walked = 0;
+        d.version = 0;
+    }
 
     pub fn prepare(d: *Dfa) bool {
         const re = d.re;
@@ -789,12 +802,19 @@ const Backward = struct {
     const Reach = struct { live: Set, leading: Set };
 
     re: *const Regex,
-    states: States = undefined,
-    ready: bool = false,
-    entering: [States.max_nodes]u16 = undefined,
-    following: [2 * States.max_nodes]u16 = undefined,
-    gave_up: bool = false,
-    ends_early: bool = false,
+    states: States,
+    ready: bool,
+    entering: [States.max_nodes]u16,
+    following: [2 * States.max_nodes]u16,
+    gave_up: bool,
+    ends_early: bool,
+
+    fn init(b: *Backward, re: *const Regex) void {
+        b.re = re;
+        b.ready = false;
+        b.gave_up = false;
+        b.ends_early = false;
+    }
 
     fn prepare(b: *Backward) bool {
         const re = b.re;
@@ -1031,7 +1051,8 @@ test "bounded and lazy repeats preserve branch priority and byte offsets" {
         try re.compile(case[0], false);
         const hit = re.find(case[1]).?;
         try std.testing.expectEqualStrings(case[2], case[1][hit.start..hit.end]);
-        var matcher: Matcher = .init(&re);
+        var matcher: Matcher = undefined;
+        matcher.init(&re);
         try std.testing.expect(matcher.matches(case[1]));
     }
 }
@@ -1050,7 +1071,8 @@ test "inline flags apply only within their group and respect case overrides" {
         .{ "(?sR)^a.b$", "a\rb", "ab", false },
     }) |case| {
         try re.compile(case[0], case[3]);
-        var matcher: Matcher = .init(&re);
+        var matcher: Matcher = undefined;
+        matcher.init(&re);
         try std.testing.expect(matcher.matches(case[1]));
         try std.testing.expect(!matcher.matches(case[2]));
         try std.testing.expect(re.find(case[1]) != null);
@@ -1064,7 +1086,8 @@ test "hex escapes denote Unicode scalars inside and outside classes" {
     try std.testing.expect(re.find("A2é猫🚀") != null);
     try std.testing.expect(re.find("A+é猫🚀") == null);
     try re.compile("^[\\u{e9}-\\U{ef}]{2}$", false);
-    var matcher: Matcher = .init(&re);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
     try std.testing.expect(matcher.matches("éë"));
     try std.testing.expect(!matcher.matches("é猫"));
     try re.compile("\\x00\\x2b\\x7b", false);
@@ -1136,7 +1159,8 @@ test "the prefilter can change required strings as the input changes" {
     var selector: Filter.Selector = .{};
     const gap: [1024 * 1024]u8 = @splat('\n');
     const first = "svc-20 ms=100\nsvc-10 ms=900\n" ++ &gap;
-    var matcher: Matcher = .init(&re);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
     var lines_a = candidateLines(&matcher, &selector, first);
     try std.testing.expectEqualStrings("svc-10 ms=900", lines_a.next().?);
     try std.testing.expect(lines_a.next() == null);
@@ -1186,11 +1210,29 @@ test "the prefilter turns itself off when most lines have the required text" {
     for (0..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "ms=1\n");
     const crowded = data[0 .. data.len / 5 * 5];
     var selector: Filter.Selector = .{};
-    var matcher: Matcher = .init(&re);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
     try std.testing.expectEqual(null, candidateLines(&matcher, &selector, crowded).probe);
     for (data.len / 25..data.len / 5) |i| @memcpy(data[5 * i ..][0..5], "xxxx\n");
     try std.testing.expect(candidateLines(&matcher, &selector, crowded).probe != null);
     try std.testing.expect(candidateLines(&matcher, &selector, "ms=1\nms=2\n").probe != null);
+}
+
+test "the prefilter picks whichever end of its texts is rarer" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "x=[89]|ms=[12]7", "host ms=551 trace\n", "host ms=172 trace\n" },
+        .{ "[89]=x|[12]7=ms", "trace 551=ms host\n", "trace 217=ms host\n" },
+    }) |case| {
+        const pattern, const common, const wanted = case;
+        var re: Regex = .{};
+        try re.compile(pattern, false);
+        var data: [200 * 18]u8 = undefined;
+        for (0..200) |i| @memcpy(data[i * 18 ..][0..18], if (i == 150) wanted else common);
+        var selector: Filter.Selector = .{};
+        const probe = selector.choose(&re.filter, &data, re.fold) orelse return error.TestUnexpectedResult;
+        const at = probe.find(&data, re.fold) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(150, at / 18);
+    }
 }
 
 test "filtered lines and boolean searches agree with the first match" {
@@ -1221,10 +1263,13 @@ test "filtered lines and boolean searches agree with the first match" {
             var re: Regex = .{};
             try re.compile(pattern, fold);
             var selector: Filter.Selector = .{};
-            var scanner: Matcher = .init(&re);
+            var scanner: Matcher = undefined;
+            scanner.init(&re);
             var filtered = candidateLines(&scanner, &selector, &input);
-            var matcher: Matcher = .init(&re);
-            var locator: Locator = .init(&re);
+            var matcher: Matcher = undefined;
+            matcher.init(&re);
+            var locator: Locator = undefined;
+            locator.init(&re);
             var expected = std.mem.splitScalar(u8, input[0 .. input.len - 1], '\n');
             var number: usize = 0;
             if (filtered.probe == null) {
@@ -1262,7 +1307,8 @@ test "restarting a regex keeps overlapping prefixes and later matches" {
     var re: Regex = .{};
     for ([_][]const u8{ "aba[0-9]$", "a+bc", "abc\\b", "abc.*abc", "ab[0-9]+d" }) |pattern| {
         try re.compile(pattern, true);
-        var matcher: Matcher = .init(&re);
+        var matcher: Matcher = undefined;
+        matcher.init(&re);
         for ([_][]const u8{
             "abaX.....................aba1",
             "ababa1",
@@ -1293,8 +1339,10 @@ test "skipping repeated characters agrees with the first match" {
     }) |pattern| {
         var re: Regex = .{};
         try re.compile(pattern, false);
-        var matcher: Matcher = .init(&re);
-        var locator: Locator = .init(&re);
+        var matcher: Matcher = undefined;
+        matcher.init(&re);
+        var locator: Locator = undefined;
+        locator.init(&re);
         for (0..3000) |_| {
             var buffer: [512]u8 = undefined;
             var len: usize = 0;
@@ -1325,7 +1373,8 @@ test "locating a match agrees with the first match after many failed starts" {
         .{ "a[^b]*$", &run_of_a ++ "b" ++ &run_of_a },
     }) |case| {
         try re.compile(case[0], false);
-        var locator: Locator = .init(&re);
+        var locator: Locator = undefined;
+        locator.init(&re);
         for (0..2) |_| try std.testing.expectEqual(re.find(case[1]).?, locator.find(case[1]).?);
     }
 }
@@ -1346,8 +1395,10 @@ test "reading a line backward finds where the first match starts" {
     }) |pattern| {
         var re: Regex = .{};
         try re.compile(pattern, false);
-        var locator: Locator = .init(&re);
-        var backward: Backward = .{ .re = &re };
+        var locator: Locator = undefined;
+        locator.init(&re);
+        var backward: Backward = undefined;
+        backward.init(&re);
         var located: usize = 0;
         for (0..2000) |_| {
             var buffer: [128]u8 = undefined;
@@ -1396,7 +1447,8 @@ test "a backward scan ends early only when the match must reach the end of the l
         .{ "a*", false },     .{ "[a-z]*$", true },       .{ "\\B", false },          .{ "([a-z]|$)+", false },
     }) |case| {
         try re.compile(case[0], false);
-        var backward: Backward = .{ .re = &re };
+        var backward: Backward = undefined;
+        backward.init(&re);
         try std.testing.expect(backward.prepare());
         try std.testing.expectEqual(case[1], backward.ends_early);
     }
@@ -1406,20 +1458,21 @@ test "ASCII regex transitions consume one code point across block boundaries" {
     var re: Regex = .{};
     const pad: [4095]u8 = @splat('a');
     try re.compile("^a+.b$", false);
-    var matcher: Matcher = .init(&re);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
     try std.testing.expect(matcher.dfa.prepare());
     inline for (.{ "é", "猫", "🚀", "\xff" }) |char| {
         try std.testing.expect(matcher.dfa.search(&pad ++ char ++ "b", 0).?);
         try std.testing.expect(!matcher.dfa.search(&pad ++ char, 0).?);
     }
     try re.compile("^\\w\\b[^a-z]\\W\\D\\S$", true);
-    matcher = .init(&re);
+    matcher.init(&re);
     try std.testing.expect(matcher.dfa.prepare());
     try std.testing.expect(matcher.dfa.search("aé🚀猫\xff", 0).?);
     try std.testing.expect(!matcher.dfa.search("aA🚀猫\xff", 0).?);
 
     try re.compile("^[a-é]$", false);
-    matcher = .init(&re);
+    matcher.init(&re);
     try std.testing.expect(matcher.dfa.prepare());
     try std.testing.expect(matcher.dfa.search("猫", 0) == null);
     try std.testing.expect(!matcher.matches("猫"));
@@ -1429,7 +1482,8 @@ test "ASCII regex transitions consume one code point across block boundaries" {
 test "boolean searches fall back on programs with too many steps" {
     var re: Regex = .{};
     try re.compile(".{600}b", false);
-    var matcher: Matcher = .init(&re);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
     const dots: [600]u8 = @splat('.');
     try std.testing.expect(matcher.matches(&dots ++ "b"));
     try std.testing.expect(!matcher.matches("aaa"));
@@ -1442,7 +1496,8 @@ test "patterns over 64 steps use the automaton" {
     for ([_][]const u8{ words ++ "$", "^" ++ words, "\\b" ++ words ++ "\\b", words ++ "-[0-9]{20,30}x" }) |pattern| {
         try re.compile(pattern, false);
         try std.testing.expect(re.len > 64);
-        var locator: Locator = .init(&re);
+        var locator: Locator = undefined;
+        locator.init(&re);
         for ([_][]const u8{
             "level=x msg=lambda", "beta=1", "alphabet eta", "omicron-0123456789012345678901234x", "xi-01234567890123456789", "nothing", "",
         }) |line| {
@@ -1459,8 +1514,10 @@ test "a full state table is reused until states cost more than they save" {
     const random = prng.random();
     var re: Regex = .{};
     try re.compile("a[ab]{14}[xy]", false);
-    var renewed: Matcher = .init(&re);
-    var strict: Matcher = .init(&re);
+    var renewed: Matcher = undefined;
+    renewed.init(&re);
+    var strict: Matcher = undefined;
+    strict.init(&re);
     var renewals: usize = 0;
     try std.testing.expect(renewed.dfa.prepare());
     for (0..1000) |i| {
@@ -1513,8 +1570,10 @@ test "reading several lines at once finds the same lines in the same order" {
         }) |pattern| {
             var re: Regex = .{};
             try re.compile(pattern, false);
-            var matcher: Matcher = .init(&re);
-            var checker: Matcher = .init(&re);
+            var matcher: Matcher = undefined;
+            matcher.init(&re);
+            var checker: Matcher = undefined;
+            checker.init(&re);
             matcher.progress.mode = .lanes;
             for ([_][]const u8{ data, data[data.len - 5000 ..], data[data.len - 1 ..] }) |part| {
                 _ = Lanes.begin(&matcher.progress, 0);

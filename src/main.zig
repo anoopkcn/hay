@@ -448,7 +448,7 @@ const LineFilter = struct {
     out: *Io.Writer,
     query: *const match.Query,
     color: bool,
-    regex: ?match.Regex.Matcher,
+    regex: ?*match.Regex.Matcher,
     selector: match.Regex.Filter.Selector = .{},
     printed: bool = false,
 
@@ -473,7 +473,9 @@ const LineFilter = struct {
         };
 
         fn work(p: *Pieces) void {
+            var matcher: match.Regex.Matcher = undefined;
             var lines = p.filter.*;
+            lines.regex = lines.query.regexMatcher(&matcher);
             var buffer: [size]u8 = undefined;
             while (true) {
                 p.vacant.waitUncancelable(p.io);
@@ -596,7 +598,7 @@ const LineFilter = struct {
     pub fn append(self: *LineFilter, data: []const u8) !void {
         if (self.query.isEmpty()) {
             try self.out.writeAll(data);
-        } else if (self.regex) |*matcher| {
+        } else if (self.regex) |matcher| {
             const re = matcher.dfa.re;
             var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;
@@ -621,11 +623,12 @@ const LineFilter = struct {
 };
 
 fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
+    var matcher: match.Regex.Matcher = undefined;
     var output: LineFilter = .{
         .out = &stdout.interface,
         .query = query,
         .color = color,
-        .regex = query.regexMatcher(),
+        .regex = query.regexMatcher(&matcher),
     };
     const result = if (files) |source| source.walk(gpa, io, &output) else output.readInput(gpa, io);
     result catch |err| switch (err) {

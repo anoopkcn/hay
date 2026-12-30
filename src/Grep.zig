@@ -278,7 +278,8 @@ fn Readers(comptime Sink: type) type {
 
             fn create(pool: *Pool) !*Worker {
                 const worker = try pool.gpa.create(Worker);
-                worker.* = .{ .state = if (Sink == *Filter) .init(pool.gpa, pool.sink.query) else if (scoring) .{} else {} };
+                worker.buffer = .empty;
+                if (Sink == *Filter) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
 
@@ -408,12 +409,19 @@ pub const Filter = struct {
     const State = struct {
         output: Io.Writer.Allocating,
         locator: ?match.Regex.Locator,
-        selector: match.Regex.Filter.Selector = .{},
-        locked: bool = false,
+        selector: match.Regex.Filter.Selector,
+        locked: bool,
 
-        fn init(gpa: Allocator, query: *const match.Query) State {
-            const re = query.regex orelse return .{ .output = .init(gpa), .locator = null };
-            return .{ .output = .init(gpa), .locator = .init(re) };
+        fn init(state: *State, gpa: Allocator, query: *const match.Query) void {
+            state.output = .init(gpa);
+            state.selector = .{};
+            state.locked = false;
+            const re = query.regex orelse {
+                state.locator = null;
+                return;
+            };
+            state.locator = @as(match.Regex.Locator, undefined);
+            state.locator.?.init(re);
         }
 
         fn find(state: *State, query: *const match.Query, line: []const u8, color: bool) ?match.Regex.Match {
