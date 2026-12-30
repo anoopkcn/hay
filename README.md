@@ -20,55 +20,41 @@ In a terminal, `hay`, `hay -h` and `hay --help` show the same help. See [Usage](
 
 Hay runs on macOS and Linux. It uses only Zig's standard library and has no external dependencies.
 
-## Upgrading to 0.10.0
-
-**Check scripts and shell bindings that use `-f`.** It now selects file paths, even when you pipe lines into Hay. Use `-z` for fuzzy matching. The long options `--files` and `--fuzzy` keep their meanings.
-
-| Task | Hay 0.9.2 | Hay 0.10.0 |
-|---|---|---|
-| Rank piped lines | `hay -f main` | `hay -z main` |
-| Pick a file by fuzzy matching its path | `hay --files -fp` | `hay -fzp` |
-| Search a directory | `hay -d src main` | `hay main --in src` |
-| Search one file | `hay --file src/main.zig main` | `hay main --in src/main.zig` |
-| Start a JSON session | `hay --dir src -sj` | `hay --in src -sj` |
-
-Use `--in <path>` wherever you used `-d`, `--dir` or `--file`. Editor integrations that pass a positional path to a JSON session must also switch to `--in`.
-
 ## Performance
 
-| Benchmark | rg 16.0.0 | Hay 0.9.2 |
+| Benchmark | rg 16.0.0 | Hay 0.10.0 |
 |---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one core | 24.5 ms | 7.31 ms |
-| The same search with default settings (hay uses 12 cores) | 24.8 ms | 2.39 ms |
-| The same search in a folder, with the log split into 72 files | 9.27 ms | 3.08 ms |
+| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one thread each | 24.5 ms | 7.29 ms |
+| The same search with default settings | 24.3 ms | 2.43 ms |
+| The same search with the log split across 72 files | 9.22 ms | 3.07 ms |
 
-`rg` searches a single file on one core. In the folder search, which also uses default settings, both tools search several files at once.
+Both tools found the same 28,166 lines in all three tests. With default settings, Hay used 12 threads to search the single log and `rg` used one. In the folder test, both tools searched files in parallel and printed the same file, line and column for every match.
 
-The one-core row compares these two commands:
+The first row limits each tool to one search thread.
 
 ```sh
 hay --threads 1 -e 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
 rg -j1 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
 ```
 
-In each row, both tools printed the same lines. Times are medians of 100 local runs on a 12-core Apple M6 with output sent to `/dev/null`. The single log was redirected to stdin. In the folder search, both tools also printed the file, line and column of each match. A small C program started each process and alternated between the tools. Each row is from the middle of three sets of runs.
+The next table compares fuzzy ranking in Hay and [fzf](https://github.com/junegunn/fzf). Both tools returned the same paths for each query, though the order can differ. These timings measure filtering a list of paths, so they exclude interactive picker response time.
 
-This table compares fuzzy ranking in hay and [fzf](https://github.com/junegunn/fzf):
-
-| Fuzzy search | fzf 0.77.0 | Hay 0.9.2 |
+| Fuzzy search | fzf 0.77.0 | Hay 0.10.0 |
 |---|---:|---:|
-| `main` in 1 million file paths | 267 ms | 11.1 ms |
-| `cmpnt9zig` in 1 million file paths | 47.1 ms | 5.88 ms |
-| `main` in 20,000 file paths | 7.15 ms | 1.53 ms |
+| `main` in 1 million file paths | 269 ms | 11.4 ms |
+| `cmpnt9zig` in 1 million file paths | 47.0 ms | 5.93 ms |
+| `main` in 20,000 file paths | 6.93 ms | 1.52 ms |
 
-You can run the first comparison on either version of Hay with `--fuzzy`.
+The first fuzzy search reads one million paths from `paths.txt`.
 
 ```sh
-hay --fuzzy main < paths.txt
+hay -z main < paths.txt
 fzf --filter=main < paths.txt
 ```
 
-Both tools use several cores and matched the same lines, though they may rank them in a different order. Times are medians of 50 runs on a generated list of paths, measured in the same way as the table above. They do not show how fast the interactive pickers respond.
+Both tables use the [Hay 0.10.0 release](https://github.com/anoopkcn/hay/releases/tag/v0.10.0) for macOS arm64 on a 12-core Apple M6. The [input generators](https://github.com/anoopkcn/hay/blob/cde933506c1417bb3a6b6f310974752b7eb24444/README.md?plain=1#L55-L78) produce the log and the paths. The smaller fuzzy search uses the first 20,000 paths.
+
+A C program alternated the tools and measured elapsed time from process launch to exit with output sent to `/dev/null`. Each tool ran three sets of 100 searches per regex test and three sets of 50 per fuzzy test. Each cell shows the median of the three set medians.
 
 ## How `hay` compares with `rg`
 
