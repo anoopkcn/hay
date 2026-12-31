@@ -342,6 +342,14 @@ python3 -I tests/bench_session.py zig-out/bin/hay ~/develop main README haysrcma
 
 The benchmark times each query through the blank line that ends its reply. The launch column includes startup and a directory scan. The in-memory column measures each query once after the scan, and the repeat column measures the same query again. All three include pipe traffic. The benchmark excludes editor rendering.
 
+To measure how much work the block index saves, use the [prepared kernel and OpenSSL trees](BENCHMARK.md#inputs).
+
+```sh
+python3 -I tests/bench_snapshot.py zig-out/bin/hay kernel openssl --runs 5
+```
+
+The script checks that Hay, `rg` and both snapshot searches return the same lines and columns. Compare `Fresh Hay` with `Fresh rg` for the time to launch each command, read the files and deliver all matches. Compare `RAM scan` with `RAM index` to measure how much time skipping blocks saves on the same data in memory. Both in-memory searches use one thread. The benchmark reports the cost of loading and indexing the entire tree separately. An editor session can search while its index is incomplete.
+
 To compare fuzzy grep with ripgrep, run the following on a UTF-8 source tree with `rg` on your path.
 
 ```sh
