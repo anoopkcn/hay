@@ -20,30 +20,30 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We benchmarked the search code in [`v0.15.0`](https://github.com/anoopkcn/hay/releases/tag/v0.15.0) on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md).
+We benchmarked Hay 0.15.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md) and the [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
 
-### Regex search in a 50 MB log
+### Regex search in a 50 MB log redirected to stdin
 
 | Platform | `rg` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 27.11 | 5.03 |
-| Linux | 41.95 | 4.98 |
+| Mac | 30.66 | 4.82 |
+| Linux | 42.95 | 5.34 |
 
-On both machines, `hay` was faster than `rg` in all five searches that returned matches in the Linux kernel source tree.
+The log search returned 28,166 lines. On both machines, `hay` also finished faster than `rg` in all five searches that returned matches in the Linux kernel source tree.
 
 ### Finding Linux kernel headers
 
 | Platform | `fd` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 42.22 | 31.19 |
-| Linux | 14.54 | 10.62 |
+| Mac | 41.59 | 30.61 |
+| Linux | 14.53 | 10.65 |
 
 ### Fuzzy search for `main` in 1 million paths
 
 | Platform | `fzf` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 292.74 | 18.34 |
-| Linux | 299.07 | 29.33 |
+| Mac | 296.27 | 18.40 |
+| Linux | 300.98 | 29.24 |
 
 ## How `hay` compares with `rg` commands
 
@@ -325,7 +325,11 @@ zig build --release
 python3 -I tests/bench_performance.py /path/to/old/hay zig-out/bin/hay log.txt paths.txt --runs 17
 ```
 
-The script checks output and exit status before timing each command. It warms both builds, alternates their order and reports median elapsed time, median CPU time and the 90th percentile of elapsed time in milliseconds. Pipe measurements include `cat`. The session tests compare completed JSON replies and time each request through the final reply. The first request includes startup. The idle tests wait 60 ms between requests and exclude that wait from the timings. Use `--pipes-only` or `--sessions-only` to run a subset.
+The script checks output and exit status before timing each command. It warms both builds, alternates their order and reports median elapsed time, median CPU time and the 90th percentile of elapsed time in milliseconds.
+
+The tests include a fuzzy search with no matches in the full log and a regex search on the first 1 MiB of the log. Pipe timings include `cat`. Use `--pipes-only` to run just the pipe tests.
+
+The session tests compare completed JSON replies and time each request through the final reply. The first request includes startup. The idle tests wait 60 ms between requests and exclude that wait from the timings. Use `--sessions-only` to run just the session tests.
 
 To compare launching a fresh process with keeping one open, run the session benchmark on a directory and queries you use.
 
