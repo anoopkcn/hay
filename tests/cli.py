@@ -303,6 +303,27 @@ class Cli(unittest.TestCase):
                 output = subprocess.check_output([hay, "--in", prefix + "/", *args, "needle"], cwd=root, timeout=10)
                 self.assertCountEqual(output.decode().splitlines(), [f"{prefix}/{row}" for row in expected])
 
+    def test_uneven_subtrees_keep_ignore_rules_and_yield_each_file_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").write_text("*.tmp\n")
+            expected = []
+            for i in range(48):
+                folder = root / "deep" / "branch" / str(i) if i else root / "shallow"
+                folder.mkdir(parents=True)
+                (folder / ".gitignore").write_text(f"!{i}.tmp\n")
+                for j in range(3):
+                    path = folder / f"{i + j}.tmp"
+                    path.write_text(f"needle {i}")
+                    if j == 0:
+                        expected.append(str(path.relative_to(root)))
+            for count in (1, 2, 3, 8):
+                command = [hay, "--threads", str(count), "--in", "."]
+                names = subprocess.check_output(command + ["-f"], cwd=root, text=True, timeout=10)
+                self.assertCountEqual(names.splitlines(), expected)
+                rows = subprocess.check_output(command + ["needle"], cwd=root, text=True, timeout=10)
+                self.assertCountEqual(rows.splitlines(), [f"{path}:1:1:needle {i}" for i, path in enumerate(expected)])
+
     def test_file_matches_validate_the_whole_file_and_only_strip_crlf(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

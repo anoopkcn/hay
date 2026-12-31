@@ -78,6 +78,16 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     const root = std.mem.trimEnd(u8, buf[0..len], "/");
     const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
     const Pool = Workers(@TypeOf(sink));
+    const count = threads.count(source.max_threads);
+    const queues = try gpa.alloc(Queue, count + source.spare_threads);
+    @memset(queues, .{});
+    defer {
+        for (queues) |*queue| {
+            while (queue.jobs.popFront()) |job| gpa.free(job.path);
+            queue.jobs.deinit(gpa);
+        }
+        gpa.free(queues);
+    }
     var pool: Pool = .{
         .io = io,
         .gpa = gpa,
@@ -85,17 +95,19 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
         .source = source,
         .root_len = root.len + 1,
         .sink = sink,
-        .unstarted = threads.count(source.max_threads) - 1,
+        .queues = queues,
+        .limit = .init(count),
     };
-    defer {
-        while (pool.jobs.popFront()) |job| gpa.free(job.path);
-        pool.jobs.deinit(gpa);
-    }
-    try pool.enqueueDir(root, ignore);
-    pool.run();
+    try pool.push(0, .{ .path = root, .ignore = ignore });
+    pool.run(0);
     try pool.group.await(io);
     if (pool.failure) |err| return err;
 }
+
+const Queue = struct {
+    mutex: Io.Mutex align(std.atomic.cache_line) = .init,
+    jobs: std.Deque(Job) = .empty,
+};
 
 const Worker = struct {
     names: std.ArrayList(u8) = .empty,
@@ -153,6 +165,8 @@ fn Workers(comptime Sink: type) type {
         const Output = @typeInfo(Sink).pointer.child;
         const reads_files = @hasDecl(Output, "readPaths");
         const Local = struct {
+            id: usize,
+            large: bool = false,
             listing: Worker = .{},
             reader: if (reads_files) ?*Output.Worker else void = if (reads_files) null else {},
 
@@ -170,76 +184,119 @@ fn Workers(comptime Sink: type) type {
         source: Discovery,
         root_len: usize,
         sink: Sink,
-        unstarted: usize,
+        queues: []Queue,
         group: Io.Group = .init,
-        jobs: std.Deque(Job) = .empty,
         mutex: Io.Mutex = .init,
         ready: Io.Condition = .init,
-        active: usize = 0,
+        pending: std.atomic.Value(usize) = .init(0),
+        active: std.atomic.Value(usize) = .init(1),
+        limit: std.atomic.Value(usize),
+        large_readers: std.atomic.Value(usize) = .init(0),
+        started: usize = 1,
+        failed: std.atomic.Value(bool) = .init(false),
         failure: ?anyerror = null,
         output_mutex: Io.Mutex = .init,
         output_error: ?anyerror = null,
 
-        fn run(pool: *Pool) void {
-            var worker: Local = .{};
+        fn run(pool: *Pool, id: usize) void {
+            var worker: Local = .{ .id = id };
             defer worker.deinit(pool.gpa);
-            pool.work(&worker);
-        }
-
-        fn work(pool: *Pool, worker: *Local) void {
-            pool.mutex.lockUncancelable(pool.io);
-            defer pool.mutex.unlock(pool.io);
-            while (pool.failure == null) {
-                if (pool.jobs.popFront()) |job| {
-                    pool.active += 1;
-                    pool.mutex.unlock(pool.io);
-                    const result = pool.visit(worker, job);
-                    pool.gpa.free(job.path);
-                    pool.mutex.lockUncancelable(pool.io);
-                    pool.active -= 1;
-                    result catch |err| {
-                        pool.failure = err;
+            while (!pool.failed.load(.monotonic)) {
+                if (pool.take(id)) |job| {
+                    defer pool.gpa.free(job.path);
+                    pool.visit(&worker, job) catch |err| {
+                        pool.mutex.lockUncancelable(pool.io);
+                        defer pool.mutex.unlock(pool.io);
+                        if (pool.failure == null) pool.failure = err;
+                        pool.failed.store(true, .monotonic);
+                        pool.ready.broadcast(pool.io);
+                        return;
                     };
-                } else if (pool.active == 0) {
-                    break;
-                } else {
-                    pool.ready.waitUncancelable(pool.io, &pool.mutex);
+                } else if (!pool.waitForWork()) break;
+            }
+        }
+
+        fn take(pool: *Pool, id: usize) ?Job {
+            var index = id;
+            for (0..pool.queues.len) |_| {
+                if (pool.pending.load(.monotonic) == 0) break;
+                const queue = &pool.queues[index];
+                queue.mutex.lockUncancelable(pool.io);
+                defer queue.mutex.unlock(pool.io);
+                const job = if (index == id) queue.jobs.popBack() else queue.jobs.popFront();
+                if (job) |item| {
+                    _ = pool.pending.fetchSub(1, .monotonic);
+                    return item;
                 }
+                index = if (index + 1 == pool.queues.len) 0 else index + 1;
             }
-            pool.ready.broadcast(pool.io);
+            return null;
         }
 
-        fn enqueueDir(pool: *Pool, path: []const u8, ignore: ?*const Ignore) !void {
+        fn waitForWork(pool: *Pool) bool {
             pool.mutex.lockUncancelable(pool.io);
             defer pool.mutex.unlock(pool.io);
-            try pool.push(.{ .path = path, .ignore = ignore });
-        }
-
-        fn shareFiles(pool: *Pool, local: *Local, paths: []const u8) !bool {
-            pool.mutex.lockUncancelable(pool.io);
-            defer pool.mutex.unlock(pool.io);
-            if (pool.source.spare_threads != 0 and local.reader != null and local.reader.?.wantsMoreWorkers()) {
-                pool.unstarted += pool.source.spare_threads;
-                pool.source.spare_threads = 0;
+            _ = pool.active.fetchSub(1, .seq_cst);
+            while (pool.failure == null and pool.pending.load(.seq_cst) == 0) {
+                if (pool.active.load(.monotonic) == 0) {
+                    pool.ready.broadcast(pool.io);
+                    return false;
+                }
+                pool.ready.waitUncancelable(pool.io, &pool.mutex);
             }
-            if (pool.jobs.len >= pool.source.max_threads) return false;
-            try pool.push(.{ .path = paths, .files = true });
+            if (pool.failure != null) return false;
+            _ = pool.active.fetchAdd(1, .monotonic);
             return true;
         }
 
-        fn push(pool: *Pool, job: Job) !void {
+        fn wake(pool: *Pool) void {
+            if (pool.active.load(.seq_cst) >= pool.limit.load(.monotonic)) return;
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            if (pool.started < pool.limit.load(.monotonic)) {
+                const id = pool.started;
+                pool.started += 1;
+                _ = pool.active.fetchAdd(1, .monotonic);
+                pool.group.concurrent(pool.io, run, .{ pool, id }) catch {
+                    _ = pool.active.fetchSub(1, .monotonic);
+                    pool.ready.signal(pool.io);
+                };
+            } else pool.ready.signal(pool.io);
+        }
+
+        fn readFiles(pool: *Pool, local: *Local, dir: ?Io.Dir, paths: []const u8) !void {
+            try pool.sink.readPaths(&local.reader, dir, paths);
+            if (pool.source.spare_threads == 0 or pool.limit.load(.monotonic) == pool.queues.len) return;
+            const large = local.reader.?.wantsMoreWorkers();
+            if (large == local.large) return;
+            local.large = large;
+            if (large) {
+                const count = pool.large_readers.fetchAdd(1, .monotonic) + 1;
+                if (count * 2 >= pool.source.max_threads) pool.limit.store(pool.queues.len, .monotonic);
+            } else {
+                _ = pool.large_readers.fetchSub(1, .monotonic);
+            }
+        }
+
+        fn shareFiles(pool: *Pool, local: *Local, paths: []const u8) !bool {
+            if (pool.pending.load(.monotonic) >= pool.source.max_threads) return false;
+            try pool.push(local.id, .{ .path = paths, .files = true });
+            pool.wake();
+            return true;
+        }
+
+        fn push(pool: *Pool, id: usize, job: Job) !void {
             const copy = try pool.gpa.dupe(u8, job.path);
             errdefer pool.gpa.free(copy);
-            try pool.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = job.ignore, .files = job.files });
-            if (pool.active != 0 and pool.unstarted != 0) {
-                pool.unstarted -= 1;
-                pool.group.concurrent(pool.io, run, .{pool}) catch {};
-            }
-            pool.ready.signal(pool.io);
+            const queue = &pool.queues[id];
+            queue.mutex.lockUncancelable(pool.io);
+            defer queue.mutex.unlock(pool.io);
+            try queue.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = job.ignore, .files = job.files });
+            _ = pool.pending.fetchAdd(1, .seq_cst);
         }
 
         fn visit(pool: *Pool, w: *Local, job: Job) !void {
-            if (reads_files and job.files) return pool.sink.readPaths(&w.reader, null, job.path);
+            if (reads_files and job.files) return pool.readFiles(w, null, job.path);
             if (job.path.len < pool.root_len) return pool.scan(w, pool.source.dir.?, job);
             const dir = pool.source.dir.?.openDir(pool.io, job.path[pool.root_len..], .{
                 .iterate = true,
@@ -283,7 +340,8 @@ fn Workers(comptime Sink: type) type {
                         if (rules.excludes(path, name, entry.directory)) continue;
                     }
                     if (entry.directory) {
-                        try pool.enqueueDir(path, ignore);
+                        try pool.push(local.id, .{ .path = path, .ignore = ignore });
+                        pool.wake();
                         continue;
                     }
                     const prefix = pool.source.prefix;
@@ -305,11 +363,11 @@ fn Workers(comptime Sink: type) type {
                 const end = (std.mem.findScalarPos(u8, rest, chunk, '\n') orelse break) + 1;
                 if (end == rest.len) break;
                 if (!try pool.shareFiles(local, rest[0..end])) {
-                    try pool.sink.readPaths(&local.reader, dir, rest[0..end]);
+                    try pool.readFiles(local, dir, rest[0..end]);
                 }
                 rest = rest[end..];
             }
-            try pool.sink.readPaths(&local.reader, dir, rest);
+            try pool.readFiles(local, dir, rest);
         }
 
         fn flush(pool: *Pool, local: *Local, dir: Io.Dir) !void {
