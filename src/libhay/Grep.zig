@@ -10,7 +10,7 @@ const text = @import("text.zig");
 const threads = @import("threads.zig");
 
 const os = @import("builtin").os.tag;
-const max_readers = if (os == .macos) 12 else 8;
+const max_readers: usize = if (os == .macos) 12 else 8;
 
 pub const Options = struct {
     thread_limit: ?usize = null,
@@ -280,18 +280,17 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .source = source,
         .canceled = canceled,
     };
-    const count = threads.count(options.thread_limit, max_readers);
+    const reader_limit = if (os == .linux and Pool.filtering and source == .tree and options.thread_limit != null) 12 else max_readers;
+    const count = threads.count(options.thread_limit, reader_limit);
     if (source == .tree) {
         var tree = source.tree;
-        tree.max_threads = count;
         const prefiltered = if (Pool.filtering)
             sink.query.hasLiteralFilter()
         else
             @TypeOf(sink) == *Grep and sink.print_query != null;
-        if (os == .macos and prefiltered and options.thread_limit == null and count > 6) {
-            tree.max_threads = 6;
-            tree.spare_threads = count - 6;
-        }
+        const initial_limit = if (os == .macos and prefiltered and options.thread_limit == null) 6 else max_readers;
+        tree.max_threads = @min(count, initial_limit);
+        tree.spare_threads = count - tree.max_threads;
         if (os == .macos and max_size <= 64 << 10) tree.max_file_size = max_size;
         return tree.walk(gpa, io, &pool);
     }
@@ -332,21 +331,22 @@ fn Readers(comptime Sink: type) type {
             buffer: std.ArrayList(u8) = .empty,
             state: State,
             index: Store.FileIndex,
-            large_files: usize,
+            files_for_expansion: usize,
             rejected: usize,
 
             fn create(pool: *Pool) !*Worker {
                 const worker = try pool.gpa.create(Worker);
                 worker.buffer = .empty;
                 worker.index = .{};
-                worker.large_files = 0;
+                worker.files_for_expansion = 0;
                 worker.rejected = 0;
                 if (filtering) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
 
             pub fn wantsMoreWorkers(worker: *const Worker) bool {
-                return worker.large_files >= 4;
+                if (os == .linux) return worker.files_for_expansion >= 1024;
+                return worker.files_for_expansion >= 4;
             }
 
             pub fn destroy(worker: *Worker, gpa: Allocator) void {
@@ -982,7 +982,7 @@ fn Readers(comptime Sink: type) type {
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (!filtering and !score and !cacheable) return;
             if (os == .macos and (filtering or Sink == *Grep))
-                worker.large_files = if (stat.size >= 128 << 10) worker.large_files + 1 else 0;
+                worker.files_for_expansion = if (stat.size >= 128 << 10) worker.files_for_expansion + 1 else 0;
             if (filtering and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
@@ -1016,6 +1016,7 @@ fn Readers(comptime Sink: type) type {
                 return;
             }
             readExact(io, file, buffer.items, 0) catch |err| return pool.readFailed(err);
+            if (os == .linux and filtering) worker.files_for_expansion +|= 1;
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
             const info = text.inspect(buffer.items, false) orelse return;

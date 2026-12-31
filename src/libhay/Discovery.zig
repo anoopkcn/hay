@@ -80,8 +80,8 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     const root = std.mem.trimEnd(u8, buf[0..len], "/");
     const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
     const Pool = Workers(@TypeOf(sink));
-    const count = threads.count(source.options.thread_limit, source.max_threads);
-    const queues = try gpa.alloc(Queue, count + source.spare_threads);
+    const capacity = threads.count(source.options.thread_limit, source.max_threads + source.spare_threads);
+    const queues = try gpa.alloc(Queue, capacity);
     @memset(queues, .{});
     defer {
         for (queues) |*queue| {
@@ -98,7 +98,7 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
         .root_len = root.len + 1,
         .sink = sink,
         .queues = queues,
-        .limit = .init(count),
+        .limit = .init(@min(capacity, source.max_threads)),
     };
     try pool.push(0, .{ .path = root, .ignore = ignore });
     pool.run(0);
@@ -168,7 +168,7 @@ fn Workers(comptime Sink: type) type {
         const reads_files = @hasDecl(Output, "readPaths");
         const Local = struct {
             id: usize,
-            large: bool = false,
+            busy: bool = false,
             listing: Worker = .{},
             reader: if (reads_files) ?*Output.Worker else void = if (reads_files) null else {},
 
@@ -193,7 +193,7 @@ fn Workers(comptime Sink: type) type {
         pending: std.atomic.Value(usize) = .init(0),
         active: std.atomic.Value(usize) = .init(1),
         limit: std.atomic.Value(usize),
-        large_readers: std.atomic.Value(usize) = .init(0),
+        busy_readers: std.atomic.Value(usize) = .init(0),
         started: usize = 1,
         failed: std.atomic.Value(bool) = .init(false),
         failure: ?anyerror = null,
@@ -269,14 +269,14 @@ fn Workers(comptime Sink: type) type {
         fn readFiles(pool: *Pool, local: *Local, dir: ?Io.Dir, paths: []const u8) !void {
             try pool.sink.readPaths(&local.reader, dir, paths);
             if (pool.source.spare_threads == 0 or pool.limit.load(.monotonic) == pool.queues.len) return;
-            const large = local.reader.?.wantsMoreWorkers();
-            if (large == local.large) return;
-            local.large = large;
-            if (large) {
-                const count = pool.large_readers.fetchAdd(1, .monotonic) + 1;
+            const busy = local.reader.?.wantsMoreWorkers();
+            if (busy == local.busy) return;
+            local.busy = busy;
+            if (busy) {
+                const count = pool.busy_readers.fetchAdd(1, .monotonic) + 1;
                 if (count * 2 >= pool.source.max_threads) pool.limit.store(pool.queues.len, .monotonic);
             } else {
-                _ = pool.large_readers.fetchSub(1, .monotonic);
+                _ = pool.busy_readers.fetchSub(1, .monotonic);
             }
         }
 

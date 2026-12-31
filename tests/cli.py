@@ -323,7 +323,7 @@ class Cli(unittest.TestCase):
                     path.write_text(f"needle {i}")
                     if j == 0:
                         expected.append(str(path.relative_to(root)))
-            for count in (1, 2, 3, 8):
+            for count in (1, 2, 3, 8, 12):
                 command = [hay, "--threads", str(count), "--in", "."]
                 names = subprocess.check_output(command + ["-f"], cwd=root, text=True, timeout=10)
                 self.assertCountEqual(names.splitlines(), expected)
