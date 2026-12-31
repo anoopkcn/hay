@@ -326,7 +326,7 @@ To compare fuzzy grep with ripgrep, run the following on a UTF-8 source tree wit
 python3 -I tests/bench_grep.py zig-out/bin/hay src rdfl readfilealloc --limit 32
 ```
 
-The script checks that the two commands find the same file and line pairs. It translates `rdfl` to the case-insensitive pattern `r.*d.*f.*l` for ripgrep. Both fresh commands print all results, and Hay also ranks them. Session timings separate initial loading, adding the last character to a query, and repeating that query. They include pipe traffic and JSON decoding and exclude Neovim rendering.
+Before timing a query, the script checks that both commands find the same files, line numbers and matching text. It uses ripgrep's `--null` output for this check so that file names can contain colons. It translates `rdfl` to the case-insensitive pattern `r.*d.*f.*l` for ripgrep. Both fresh commands print all results, and Hay also ranks them. Session timings separate initial loading, adding the last character to a query, and repeating that query. They include pipe traffic and JSON decoding and exclude Neovim rendering.
 
 The typing table from `zig build bench` shows the search time for each keystroke. Compare `adaptive` with `narrowed` to see the effect of caching scores. Both search the previous matches. The `full` column starts each search from all lines.
 

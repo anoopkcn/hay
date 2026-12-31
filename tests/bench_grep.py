@@ -16,13 +16,41 @@ def run(command, cwd, capture=False):
     return result.stdout, (perf_counter_ns() - start) / 1e6
 
 
-def matches(output):
-    found = set()
-    for row in output.split(b"\n"):
-        if row:
-            path, number, _ = row.split(b":", 2)
-            found.add((path.removeprefix(b"./").decode(), int(number)))
-    return found
+def check_matches(rg_output, hay_output):
+    reference = set()
+    lines = {}
+    for row in rg_output.split(b"\n"):
+        if not row:
+            continue
+        path, match = row.removeprefix(b"./").split(b"\0", 1)
+        number, text = match.split(b":", 1)
+        reference.add((path.decode(), int(number)))
+        lines[path + b":" + number] = text
+
+    longest = max(map(len, lines), default=0)
+    assigned = {}
+
+    def assign(row, seen):
+        for column in re.finditer(rb":[0-9]+(?=:)", row):
+            if column.start() > longest:
+                break
+            prefix = row[:column.start()]
+            if prefix not in lines or prefix in seen:
+                continue
+            text = row[column.end() + 1:]
+            if lines[prefix] != text and lines[prefix] != text + b"\r":
+                continue
+            seen.add(prefix)
+            if prefix not in assigned or assign(assigned[prefix], seen):
+                assigned[prefix] = row
+                return True
+        return False
+
+    extra = sum(1 for row in hay_output.split(b"\n") if row and not assign(row, set()))
+    missing = len(reference) - len(assigned)
+    if extra or missing:
+        raise RuntimeError(f"{extra + missing} differing matches. Use a UTF-8 source tree with matching ignore rules.")
+    return reference
 
 
 def request(child, seq, query, limit):
@@ -79,10 +107,8 @@ def main():
         rg = ["rg", "--no-config", "--no-require-git", "--max-filesize", "1048576", "--no-unicode",
               "-i", "-n", "-H", "--no-heading", "--color=never", ".*".join(query), "."]
         cli = [hay, "-z", query]
-        reference = matches(run(rg, root, True)[0])
-        actual = matches(run(cli, root, True)[0])
-        if actual != reference:
-            raise RuntimeError(f"{len(reference ^ actual)} differing matches. Use a UTF-8 source tree with matching ignore rules.")
+        capture = [*rg, "--null", "--encoding=none"]
+        reference = check_matches(run(capture, root, True)[0], run(cli, root, True)[0])
         session(hay, root, query, args.limit, reference)
         samples = []
         for i in range(args.runs):

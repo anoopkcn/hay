@@ -7,6 +7,7 @@ from itertools import groupby
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -267,6 +268,17 @@ class Cli(unittest.TestCase):
                                   [exact, ".hidden:1:1:rdcfg", "ignore:1:1:rdcfg"])
             self.assertCountEqual(grep(""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
                                                   exact, "rdcfg:1:1:name only"])
+
+    @unittest.skipUnless(shutil.which("rg"), "grep benchmark requires ripgrep")
+    def test_grep_benchmark_colons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "notes").write_bytes(b"1:needle\n")
+            (Path(tmp) / "notes:1").write_bytes(b"needle\n")
+            (Path(tmp) / "café: file").write_bytes(b"\xef\xbb\xbf2:3:needle\r\nneedle:4:5\n")
+            bench = Path(__file__).with_name("bench_grep.py")
+            out = subprocess.check_output([sys.executable, "-I", bench, hay, tmp, "needle", "--runs", "1"],
+                                          timeout=10)
+            self.assertEqual(out.splitlines()[-1].split()[:2], [b"needle", b"4"])
 
     def test_grep_final_carriage_return(self):
         with tempfile.TemporaryDirectory() as tmp:
