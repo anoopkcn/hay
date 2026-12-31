@@ -314,9 +314,15 @@ fn Readers(comptime Sink: type) type {
 
         const Pieces = struct {
             const size = threads.piece_size;
+            const Hit = struct {
+                number: usize,
+                span: match.Regex.Match,
+                line: []const u8,
+            };
             const Piece = struct {
-                end: usize,
-                lines: usize,
+                end: usize = 0,
+                lines: usize = 0,
+                saved: ?[]Hit = null,
                 done: Io.Event = .unset,
             };
 
@@ -324,18 +330,36 @@ fn Readers(comptime Sink: type) type {
             file: Io.File,
             path: []const u8,
             len: usize,
+            stamp: Stamp,
+            allowance: usize,
             items: []Piece,
             next: std.atomic.Value(usize) = .init(0),
             stopped: std.atomic.Value(bool) = .init(false),
             indexing: std.atomic.Value(usize) = .init(1),
             ready: Io.Event = .unset,
 
-            fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, len: usize, count: usize) !void {
+            fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan) !void {
+                const len = stamp.size;
                 const items = try pool.gpa.alloc(Piece, (len + size - 1) / size);
                 defer pool.gpa.free(items);
-                var p: Pieces = .{ .pool = pool, .file = file, .path = path, .len = len, .items = items };
+                @memset(items, .{});
+                var p: Pieces = .{
+                    .pool = pool,
+                    .file = file,
+                    .path = path,
+                    .len = len,
+                    .stamp = stamp,
+                    .allowance = if (plan.collect) @min(8192, (8 << 20) / items.len) else 0,
+                    .items = items,
+                };
+                defer for (p.items) |piece| {
+                    if (piece.saved) |hits| {
+                        for (hits) |hit| pool.gpa.free(hit.line);
+                        pool.gpa.free(hits);
+                    }
+                };
                 var group: Io.Group = .init;
-                for (1..count) |_| {
+                for (1..plan.workers) |_| {
                     _ = p.indexing.fetchAdd(1, .monotonic);
                     group.concurrent(pool.io, work, .{ &p, null }) catch {
                         _ = p.indexing.fetchSub(1, .monotonic);
@@ -344,6 +368,7 @@ fn Readers(comptime Sink: type) type {
                 }
                 p.work(worker);
                 try group.await(pool.io);
+                if (pool.failure) |err| return err;
             }
 
             fn work(p: *Pieces, existing: ?*Worker) void {
@@ -370,11 +395,19 @@ fn Readers(comptime Sink: type) type {
                 if (p.indexing.fetchSub(1, .acq_rel) != 1) return;
                 defer p.ready.set(p.pool.io);
                 if (p.stopped.load(.monotonic)) return;
+                const stat = p.file.stat(p.pool.io) catch |err| {
+                    p.stopped.store(true, .monotonic);
+                    return p.pool.fail(err);
+                };
+                if (!std.meta.eql(p.stamp, Stamp.from(stat))) {
+                    p.stopped.store(true, .monotonic);
+                    return p.pool.fail(error.FileChanged);
+                }
                 var lines: usize = 0;
                 var used: usize = 0;
                 for (p.items) |piece| {
                     if (piece.end == 0) continue;
-                    p.items[used] = .{ .end = piece.end, .lines = lines };
+                    p.items[used] = .{ .end = piece.end, .lines = lines, .saved = piece.saved };
                     lines += piece.lines;
                     used += 1;
                 }
@@ -385,7 +418,9 @@ fn Readers(comptime Sink: type) type {
             fn index(p: *Pieces, worker: *Worker, i: usize) !void {
                 const start = i * size;
                 const len = @min(size, p.len - start);
-                const bytes = try worker.readRange(p.pool, p.file, start, @min(start + len + 3, p.len));
+                const lookback = if (p.allowance > 0) @min(start, 512) else 0;
+                const input = try worker.readRange(p.pool, p.file, start - lookback, @min(start + len + 3, p.len));
+                const bytes = input[lookback..];
                 const first = if (i == 0) 0 else continuations(bytes);
                 const last = len + continuations(bytes[len..]);
                 const info = if (first > 3) null else text.inspect(bytes[first..last], true);
@@ -394,10 +429,43 @@ fn Readers(comptime Sink: type) type {
                     return;
                 }
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
-                p.items[i] = .{
-                    .end = if (end == 0) 0 else start + end,
-                    .lines = info.?.lines,
-                };
+                if (end == 0) return;
+                const piece = &p.items[i];
+                piece.end = start + end;
+                piece.lines = info.?.lines;
+                if (p.allowance == 0) return;
+                const head = literal.afterLastNewline(input[0..lookback]);
+                if (start != 0 and head == 0) return;
+                var buffer = std.ArrayList(u8).initBuffer(input.ptr[head..worker.buffer.capacity]);
+                buffer.items.len = lookback + end - head;
+                const cr = info.?.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
+                piece.saved = try p.collect(&worker.state, text.normalize(&buffer, cr));
+            }
+
+            fn collect(p: *Pieces, state: *Filter.State, data: []const u8) !?[]Hit {
+                const sink = p.pool.sink;
+                var lines = state.candidates(sink.query, data);
+                var hits: [16]Hit = undefined;
+                var n: usize = 0;
+                var left = p.allowance;
+                while (lines.nextNumbered()) |line| {
+                    if (n == hits.len or @sizeOf(Hit) + line.len > left) return null;
+                    const span = lines.exactSpan() orelse state.find(sink.query, line, sink.color) orelse continue;
+                    hits[n] = .{ .number = lines.number, .span = span, .line = line };
+                    n += 1;
+                    left -= @sizeOf(Hit) + line.len;
+                }
+                const gpa = p.pool.gpa;
+                const saved = try gpa.alloc(Hit, n);
+                errdefer gpa.free(saved);
+                var copied: usize = 0;
+                errdefer for (saved[0..copied]) |hit| gpa.free(hit.line);
+                for (saved, hits[0..n]) |*dest, src| {
+                    dest.* = src;
+                    dest.line = try gpa.dupe(u8, src.line);
+                    copied += 1;
+                }
+                return saved;
             }
 
             fn continuations(bytes: []const u8) usize {
@@ -412,6 +480,12 @@ fn Readers(comptime Sink: type) type {
                 defer {
                     worker.state.waitTurn(p.pool.io);
                     piece.done.set(p.pool.io);
+                }
+                if (piece.saved) |hits| {
+                    const sink = p.pool.sink;
+                    defer sink.unlock(&worker.state);
+                    for (hits) |hit| try sink.write(&worker.state, p.path, piece.lines + hit.number, hit.line, hit.span);
+                    return sink.flush(&worker.state);
                 }
                 _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
                 const cr = std.mem.findScalar(u8, worker.buffer.items, '\r') != null;
@@ -531,8 +605,8 @@ fn Readers(comptime Sink: type) type {
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
             if (pool.source == .tree and stat.size >= 128 << 10 and pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
-                const count = threads.planFile(io, file, stat.size, pool.sink.query, .path).workers;
-                if (count != 0) return Pieces.search(pool, worker, file, path, stat.size, count);
+                const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
+                if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
             const direct = Sink == *Grep and stat.size >= 1 << 20;
             var owned: std.ArrayList(u8) = if (direct) try worker.index.allocate(stat.size) else undefined;
@@ -593,26 +667,35 @@ pub const Filter = struct {
             const start = locator.start(line) orelse return null;
             return .{ .start = start, .end = start };
         }
+
+        fn candidates(state: *State, query: *const match.Query, data: []const u8) match.Regex.Filter.Lines {
+            if (state.locator) |*locator| return match.Regex.candidateLines(&locator.matcher, &state.selector, data);
+            return .{ .data = data, .fixed = state.selector.fixed.lines(data, query.literal_text orelse "", query.ignore_case) };
+        }
     };
 
     fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8, preceding_lines: usize) !void {
-        var lines: match.Regex.Filter.Lines = if (state.locator) |*locator|
-            match.Regex.candidateLines(&locator.matcher, &state.selector, data)
-        else
-            .{ .data = data, .fixed = state.selector.fixed.lines(data, s.query.literal_text orelse "", s.query.ignore_case) };
+        var lines = state.candidates(s.query, data);
         lines.number = preceding_lines;
-        const out = &state.output.writer;
-        defer if (state.locked) {
-            state.locked = false;
-            s.mutex.unlock(s.io);
-        };
+        defer s.unlock(state);
         while (lines.nextNumbered()) |line| {
             const span = lines.exactSpan() orelse state.find(s.query, line, s.color) orelse continue;
-            out.print("{s}:{d}:{d}:", .{ path, lines.number, span.start + 1 }) catch return error.OutOfMemory;
-            s.query.writeLine(line, span, out, s.color) catch return error.OutOfMemory;
-            if (out.end >= flush_size) try s.flush(state);
+            try s.write(state, path, lines.number, line, span);
         }
         try s.flush(state);
+    }
+
+    fn unlock(s: *Filter, state: *State) void {
+        if (!state.locked) return;
+        state.locked = false;
+        s.mutex.unlock(s.io);
+    }
+
+    fn write(s: *Filter, state: *State, path: []const u8, number: usize, line: []const u8, span: match.Regex.Match) !void {
+        const out = &state.output.writer;
+        out.print("{s}:{d}:{d}:", .{ path, number, span.start + 1 }) catch return error.OutOfMemory;
+        s.query.writeLine(line, span, out, s.color) catch return error.OutOfMemory;
+        if (out.end >= flush_size) try s.flush(state);
     }
 
     fn flush(s: *Filter, state: *State) !void {

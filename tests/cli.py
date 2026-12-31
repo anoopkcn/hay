@@ -1299,6 +1299,36 @@ class Cli(unittest.TestCase):
                 result = subprocess.run([hay, "--in", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
 
+    def test_sparse_file_search_mixes_saved_rows_and_dense_pieces(self):
+        piece = 256 << 10
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "sparse")
+            data = bytearray(b"skip\n" * 1000)
+            for i in range(1, 25):
+                data.extend(b"x" * (i * piece - len(data) - 5))
+                data.extend(b"\r\n" + "é".encode() + b"Needle!\r\n")
+                if i % 4 == 1:
+                    data.extend(b"Needle!\n" * 90)
+                if i % 4 == 2:
+                    data.extend(b"z" * 12000 + b"Needle!\n")
+            data.extend(b"y" * (piece * 2) + b"\nNeedle!\r")
+            expected = bytearray()
+            rows = data.split(b"\n")
+            for number, line in enumerate(rows, 1):
+                if b"Needle" in line:
+                    if number != len(rows) and line.endswith(b"\r"):
+                        line = line[:-1]
+                    expected.extend(b"sparse:%d:%d:%s\n" % (number, line.index(b"Needle") + 1, line))
+            for args in (["-i", "needle"], ["-e", "Nee(d|z)le"], ["--threads", "1", "Needle"]):
+                with self.subTest(args=args):
+                    path.write_bytes(data)
+                    out = subprocess.check_output([hay, "--in", path.name, *args], cwd=root, timeout=10)
+                    self.assertTrue(out == expected)
+                    with path.open("ab") as f:
+                        f.write(b"\x00")
+                    proc = subprocess.run([hay, "--in", path.name, *args], cwd=root, capture_output=True, timeout=10)
+                    self.assertEqual((proc.returncode, proc.stdout), (1, b""))
+
     def test_thread_limit(self):
         def count_threads(pid):
             if sys.platform == "linux":

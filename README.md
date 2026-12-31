@@ -126,7 +126,7 @@ hay -f main --in src
 hay -fzp --in ~/develop
 ```
 
-When you print literal or regex matches with `--in file`, Hay applies a size limit only if you set `-S`. For files of at least 8 MiB, Hay uses up to 12 threads and prints matches in file order with line and column numbers. Use `--threads 1` to search on one thread.
+When you print literal or regex matches with `--in file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread.
 
 If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips unreadable files and continues searching the others.
 
@@ -189,7 +189,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-r`, `--height <size>` | Set the picker height in rows or as a percentage of the window.<br>The default is `40%`. Use `100%` for the whole window. |
 | `-S`, `--max-file-size <n>` | Skip files larger than `n` bytes.<br>Directory searches, fuzzy searches, the picker and sessions default to 1 MiB.<br>Printing literal or regex matches from a single file has no default size limit. |
-| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>For a single file of at least 8 MiB but less than 12 MiB, Hay may use fewer workers if it finds no potential matches in the first 1 KiB.<br>The picker and sessions use a few extra threads to read input while they search. |
+| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>Hay adjusts the worker count to the file size and the estimated frequency of matches.<br>The picker and sessions use a few extra threads to read input while they search. |
 | `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
 | `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |

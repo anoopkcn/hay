@@ -12,23 +12,32 @@ pub const max_slots = max_workers * (buffer_per_worker / piece_size);
 pub const FilePlan = struct {
     workers: usize = 0,
     piece_bytes: usize = piece_size,
+    collect: bool = false,
 };
 
 pub fn planFile(io: std.Io, file: std.Io.File, size: usize, query: *const match.Query, comptime input: enum { stdin, path }) FilePlan {
-    if (size < 8 << 20) return .{};
+    if (size < (if (input == .path) 3 << 20 else 8 << 20)) return .{};
     const reserve: usize = @intFromBool(input == .stdin and limit != null);
     const total = count(max_workers + reserve);
     if (input == .stdin and total < 2) return .{};
-    var plan: FilePlan = .{ .workers = total - reserve };
+    var plan: FilePlan = .{ .workers = @min(total - reserve, size / large_piece_size) };
     const batches = size / buffer_per_worker;
     const filterable = if (query.regex) |re| re.filter.count != 0 else !query.isEmpty();
     const can_reduce = batches < plan.workers and filterable;
-    if (input == .path and !can_reduce) return plan;
+    if (input == .path and !filterable) return plan;
 
     var sample: [if (input == .stdin) 32 << 10 else 1024]u8 = undefined;
     const n = file.readPositionalAll(io, &sample, 0) catch return plan;
     if (n != sample.len) return plan;
-    if (can_reduce and skipsSample(query, sample[0..1024])) plan.workers = batches;
+    const sparse = if (input == .path)
+        skipsSample(query, sample[0..512]) or skipsSample(query, sample[512..1024])
+    else
+        can_reduce and skipsSample(query, sample[0..1024]);
+    if (sparse) {
+        if (input == .path and size < 5 << 20) return .{};
+        plan.collect = input == .path;
+        if (can_reduce) plan.workers = batches;
+    }
     if (input == .stdin and std.mem.countScalar(u8, &sample, '\n') < 2) plan.piece_bytes = large_piece_size;
     return plan;
 }
@@ -73,7 +82,12 @@ test "only reduce the worker count if the sample can be skipped" {
     try std.testing.expect(skipsSample(&try regex.parse("ms=(899|898|897)", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("err.*", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("[a-z]+", &re), std.mem.asBytes(&data)));
-    try std.testing.expectEqual(0, planFile(io, file, (8 << 20) - 1, &rare, .path).workers);
+    try std.testing.expectEqual(0, planFile(io, file, (3 << 20) - 1, &common, .path).workers);
+    try std.testing.expectEqual(count(6), planFile(io, file, 3 << 20, &common, .path).workers);
+    try std.testing.expectEqual(0, planFile(io, file, (5 << 20) - 1, &rare, .path).workers);
+    try std.testing.expect(planFile(io, file, 5 << 20, &rare, .path).collect);
+    try std.testing.expect(!planFile(io, file, 8 << 20, &common, .path).collect);
+    try std.testing.expectEqual(0, planFile(io, file, (8 << 20) - 1, &rare, .stdin).workers);
     try std.testing.expectEqual(count(8), planFile(io, file, 8 << 20, &rare, .path).workers);
     try std.testing.expectEqual(count(12), planFile(io, file, 8 << 20, &common, .path).workers);
     try std.testing.expectEqual(count(12), planFile(io, file, 50 << 20, &rare, .path).workers);
