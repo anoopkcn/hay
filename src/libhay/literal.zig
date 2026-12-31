@@ -195,6 +195,7 @@ pub const Choices = struct {
     same_beginning: bool = true,
     checks: [max_checks - 1][2]Check = undefined,
     check_count: u8 = 0,
+    anchor: u8 = 0,
 
     const Sample = struct {
         hits: [max_len]u64 = @splat(0),
@@ -228,8 +229,41 @@ pub const Choices = struct {
 
     pub fn selectBytes(c: *Choices, data: []const u8, fold: bool) void {
         c.check_count = 0;
-        if (c.len < 3 or c.first_bytes.count > 2 or data.len < 1024) return;
+        c.anchor = 0;
+        if (c.len < 3 or data.len < 1024) return;
+        if (c.first_bytes.count <= 2) c.selectAnchored(data, fold);
+        const cost = if (c.check_count == 0) c.comparisons() else c.check_count * c.first_bytes.count;
+        if (cost <= 2) return;
+        const text = c.texts[0][0..c.len];
+        var shared = ~@as(u16, 0) >> @intCast(max_len - c.len);
+        for (c.texts[1..c.count]) |*other| {
+            for (text, 0..) |b, j| if (other[j] != b) {
+                shared &= ~(@as(u16, 1) << @intCast(j));
+            };
+        }
+        const samples = 8;
+        const stride = data.len / samples;
+        const sample_len = @min(256, stride);
+        var offsets = shared & ~@as(u16, 1);
+        for (2..@min(4, cost)) |len| {
+            offsets &= shared >> @intCast(len - 1);
+            var positions = offsets;
+            while (positions != 0) : (positions &= positions - 1) {
+                const at: usize = @ctz(positions);
+                const gram = text[at..][0..len];
+                for (0..samples) |i| {
+                    if (first(data[i * stride ..][0..sample_len], gram, fold) != null) break;
+                } else {
+                    c.anchor = @intCast(at);
+                    c.check_count = @intCast(len);
+                    for (1..len) |j| c.checks[j - 1][0] = .{ .byte = gram[j], .offset = @intCast(at + j) };
+                    return;
+                }
+            }
+        }
+    }
 
+    fn selectAnchored(c: *Choices, data: []const u8, fold: bool) void {
         const bytes_per_rejection: usize = if (c.count == 1) 256 else 1024;
         var original: usize = 0;
         var survivors: [max_checks + 1]usize = @splat(0);
@@ -288,6 +322,7 @@ pub const Choices = struct {
         for (copy[0..c.len], text) |*to, from| to.* = if (ignore_case) std.ascii.toLower(from) else from;
         for (c.texts[0..c.count]) |*other| if (std.mem.eql(u8, other[0..c.len], copy[0..c.len])) return;
         c.check_count = 0;
+        c.anchor = 0;
         if (!std.mem.eql(u8, copy[0 .. c.len - 1], c.texts[0][0 .. c.len - 1])) c.same_beginning = false;
         c.count += 1;
         c.first_bytes.add(copy[0]);
@@ -299,13 +334,14 @@ pub const Choices = struct {
     }
 
     fn findSelected(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
-        switch (c.first_bytes.count) {
+        switch (if (c.anchor == 0) c.first_bytes.count else 1) {
             inline 1, 2 => |groups| switch (c.check_count) {
                 inline 2...max_checks => |n| {
                     const needle = .{
                         .text = c.texts[0][0..c.len],
                         .others = c.texts[1..c.count],
-                        .firsts = c.first_bytes.values[0..groups].*,
+                        .anchor = c.anchor,
+                        .firsts = if (groups == 1) [1]u8{c.texts[0][c.anchor]} else c.first_bytes.values[0..groups].*,
                         .checks = c.checks[0 .. n - 1].*,
                     };
                     return switch (ignore_case) {
@@ -508,8 +544,9 @@ fn hasChecks(comptime T: type) bool {
 inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: bool) @Vector(width, bool) {
     if (comptime hasChecks(@TypeOf(needle))) {
         var hits: @Vector(width, bool) = @splat(false);
+        const offset = if (@TypeOf(needle) == *const Alternatives) 0 else needle.anchor;
         inline for (needle.firsts, 0..) |byte, i| {
-            var group = matchesByte(at[0..width].*, byte, ignore_case);
+            var group = matchesByte((at + offset)[0..width].*, byte, ignore_case);
             inline for (needle.checks) |checks| {
                 const check = checks[i];
                 group &= matchesByte((at + check.offset)[0..width].*, check.byte, ignore_case);
@@ -721,7 +758,7 @@ test "complete alternatives match across vector boundaries and at the end of sho
     }
 }
 
-test "the same five bytes can need two through five checks" {
+test "shared interior pairs and triples can replace more expensive anchored checks" {
     const texts = [_][]const u8{ "abcde", "vwxyz" };
     var data: [4096]u8 = undefined;
     for (1..3) |groups| {
@@ -734,7 +771,9 @@ test "the same five bytes can need two through five checks" {
                 data[8 * i + 1 + (i / groups) % (checks - 1)] = '!';
             }
             choices.selectBytes(&data, false);
-            try std.testing.expectEqual(checks, choices.check_count);
+            const inner = groups == 1 and (checks == 3 or checks == 4);
+            try std.testing.expectEqual(if (inner) checks - 1 else checks, choices.check_count);
+            try std.testing.expectEqual(inner, choices.anchor != 0);
             try std.testing.expectEqual(null, choices.find(&data, false));
             for (texts[0..groups]) |text| {
                 @memcpy(data[data.len - 5 ..], text);
@@ -907,4 +946,24 @@ test "long SIMD scans preserve offsets when switching to two way search" {
             try std.testing.expectEqual(at, first(&data, text, true));
         }
     }
+}
+
+test "a sampled shared trigram still verifies every alternative including its first byte" {
+    var c: Choices = .{ .len = 5 };
+    for ([_][]const u8{ "xabc1", "yabc2", "zabc3" }) |text| c.add(text, true);
+    const sample: [512][6]u8 = @splat("ab bc\n".*);
+    c.selectBytes(std.mem.asBytes(&sample), true);
+    try std.testing.expectEqual(1, c.anchor);
+    try std.testing.expectEqual(3, c.check_count);
+    try std.testing.expectEqual(null, c.find("aABC1 zABC1 xABC3", true));
+    var data: [width * 6 + 5]u8 = undefined;
+    for (0..data.len - 4) |i| {
+        @memset(&data, '.');
+        @memcpy(data[i..][0..5], "ZAbC3");
+        try std.testing.expectEqual(i, c.find(&data, true));
+    }
+    const common: [512][4]u8 = @splat("ABC\n".*);
+    c.selectBytes(std.mem.asBytes(&common), true);
+    try std.testing.expectEqual(0, c.anchor);
+    try std.testing.expectEqual(0, c.check_count);
 }
