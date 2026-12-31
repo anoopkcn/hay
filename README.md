@@ -323,6 +323,15 @@ zig build release                        # pack a binary for each platform in zi
 
 The source is in `src`. After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
 
+To compare two speed-optimized builds, generate the log and the million paths from the [performance section](#performance). Run the comparison with Python 3.11 or later.
+
+```sh
+zig build --release
+python3 -I tests/bench_performance.py /path/to/old/hay zig-out/bin/hay log.txt paths.txt --runs 17
+```
+
+The script checks output and exit status before timing each command. It warms both builds, alternates their order and reports median elapsed time, median CPU time and the 90th percentile of elapsed time in milliseconds. Pipe measurements include `cat`. The session tests compare completed JSON replies and time each request through the final reply. The first request includes startup. The idle tests wait 60 ms between requests and exclude that wait from the timings. Use `--pipes-only` or `--sessions-only` to run a subset.
+
 To compare launching a fresh process with keeping one open, run the session benchmark on a directory and queries you use.
 
 ```sh
