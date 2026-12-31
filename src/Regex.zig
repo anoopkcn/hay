@@ -1170,6 +1170,20 @@ test "the prefilter can change required strings as the input changes" {
     try std.testing.expect(lines_b.next() == null);
 }
 
+test "the prefilter switches back to the last byte when a shared prefix becomes common" {
+    var re: Regex = .{};
+    try re.compile("ms=(899|898|897)", false);
+    var selector: Filter.Selector = .{};
+    const common_end: [128 * 1024][8]u8 = @splat("ms=109 \n".*);
+    const first = selector.choose(&re.filter, std.mem.asBytes(&common_end), false).?;
+    try std.testing.expectEqual(2, first.check_count);
+    try std.testing.expectEqual(7, first.find("ms=109 ms=898", false));
+    const common_start: [512][8]u8 = @splat("ms=890 \n".*);
+    const second = selector.choose(&re.filter, std.mem.asBytes(&common_start), false).?;
+    try std.testing.expectEqual(0, second.check_count);
+    try std.testing.expectEqual(7, second.find("ms=890 ms=897", false));
+}
+
 test "the prefilter joins text across groups, repeats and alternatives" {
     var re: Regex = .{};
     for ([_]struct { []const u8, []const []const u8 }{

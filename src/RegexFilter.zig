@@ -166,18 +166,20 @@ pub const Selector = struct {
     const samples = 8;
     const sample_interval = 1024 * 1024;
 
-    selected: ?usize = null,
+    selected: Probe = undefined,
     remaining: usize = 0,
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
         if (f.count == 0) return null;
         if (s.remaining == 0) {
-            s.selected = rarest(f, data[0..@min(data.len, sample_interval)], fold);
-            if (s.selected == null) return null;
+            const sample = data[0..@min(data.len, sample_interval)];
+            const index = rarest(f, sample, fold) orelse return null;
+            s.selected = f.probes[index];
+            s.selected.selectBytes(sample, fold);
             s.remaining = sample_interval;
         }
         s.remaining -|= data.len;
-        return &f.probes[s.selected.?];
+        return &s.selected;
     }
 
     fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?usize {

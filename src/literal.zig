@@ -42,6 +42,8 @@ pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
 pub const Choices = struct {
     pub const max_count = 8;
     pub const max_len = 16;
+    const max_checks = 5;
+    const Check = struct { byte: u8, offset: u8 };
 
     texts: [max_count][max_len]u8 = undefined,
     count: usize = 0,
@@ -49,6 +51,84 @@ pub const Choices = struct {
     first_bytes: Bytes = .{},
     last_bytes: Bytes = .{},
     same_beginning: bool = true,
+    checks: [max_checks - 1][2]Check = undefined,
+    check_count: u8 = 0,
+
+    const Sample = struct {
+        hits: [max_len]u64 = @splat(0),
+        end_hits: usize = 0,
+        starts: usize = 0,
+    };
+
+    fn sample(c: *const Choices, data: []const u8, text: *const [max_len]u8, comptime fold: bool) Sample {
+        const stride = @max(64, data.len / 128) | 1;
+        var result: Sample = .{};
+        var bit: u64 = 1;
+        var pos: usize = 0;
+        while (pos + width + c.len - 1 <= data.len and bit != 0) : (pos += stride) {
+            result.starts += width;
+            const first_hits = matchesByte(data[pos..][0..width].*, text[0], fold);
+            var mask: @Int(.unsigned, width) = @bitCast(first_hits);
+            while (mask != 0 and bit != 0) : (mask &= mask - 1) {
+                const at = pos + @ctz(mask);
+                const last = data[at + c.len - 1];
+                const value = if (fold) std.ascii.toLower(last) else last;
+                if (std.mem.findScalar(u8, c.last_bytes.values[0..c.last_bytes.count], value) != null) result.end_hits += 1;
+                for (1..c.len) |j| {
+                    const b = data[at + j];
+                    if ((if (fold) std.ascii.toLower(b) else b) == text[j]) result.hits[j] |= bit;
+                }
+                bit <<= 1;
+            }
+        }
+        return result;
+    }
+
+    pub fn selectBytes(c: *Choices, data: []const u8, fold: bool) void {
+        c.check_count = 0;
+        if (c.len < 3 or c.first_bytes.count > 2 or data.len < 1024) return;
+
+        const bytes_per_rejection: usize = if (c.count == 1) 256 else 1024;
+        var original: usize = 0;
+        var survivors: [max_checks + 1]usize = @splat(0);
+        var limit: usize = @min(max_checks, c.len);
+        for (c.first_bytes.values[0..c.first_bytes.count], 0..) |byte, i| {
+            const example = for (c.texts[0..c.count]) |*text| {
+                if (text[0] == byte) break text;
+            } else unreachable;
+            const stats = switch (fold) {
+                inline else => |ignore_case| c.sample(data, example, ignore_case),
+            };
+            original += stats.end_hits;
+            var shared: [max_len]bool = @splat(true);
+            for (c.texts[0..c.count]) |*text| {
+                if (text[0] != byte) continue;
+                for (1..c.len) |j| shared[j] = shared[j] and text[j] == example[j];
+            }
+
+            var remaining: u64 = ~@as(u64, 0);
+            var n: usize = 1;
+            while (n < limit) {
+                var best: usize = 0;
+                for (1..c.len) |j| {
+                    if (!shared[j]) continue;
+                    if (best == 0 or @popCount(remaining & stats.hits[j]) <= @popCount(remaining & stats.hits[best])) best = j;
+                }
+                if (best == 0) return;
+                const next = remaining & stats.hits[best];
+                if (n > 1 and @popCount(remaining ^ next) * bytes_per_rejection < stats.starts) break;
+                c.checks[n - 1][i] = .{ .byte = example[best], .offset = @intCast(best) };
+                n += 1;
+                survivors[n] += @popCount(next);
+                remaining = next;
+                if (remaining == 0) break;
+            }
+            limit = n;
+        }
+
+        if (survivors[limit] < original or (survivors[limit] == original and c.comparisons() > limit * c.first_bytes.count))
+            c.check_count = @intCast(limit);
+    }
 
     const Bytes = struct {
         values: [max_count]u8 = undefined,
@@ -65,6 +145,7 @@ pub const Choices = struct {
         const copy = &c.texts[c.count];
         for (copy[0..c.len], text) |*to, from| to.* = if (ignore_case) std.ascii.toLower(from) else from;
         for (c.texts[0..c.count]) |*other| if (std.mem.eql(u8, other[0..c.len], copy[0..c.len])) return;
+        c.check_count = 0;
         if (!std.mem.eql(u8, copy[0 .. c.len - 1], c.texts[0][0 .. c.len - 1])) c.same_beginning = false;
         c.count += 1;
         c.first_bytes.add(copy[0]);
@@ -75,7 +156,32 @@ pub const Choices = struct {
         return c.first_bytes.count + c.last_bytes.count;
     }
 
-    pub fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
+    fn findSelected(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
+        switch (c.first_bytes.count) {
+            inline 1, 2 => |groups| switch (c.check_count) {
+                inline 2...max_checks => |n| {
+                    const needle = .{
+                        .text = c.texts[0][0..c.len],
+                        .others = c.texts[1..c.count],
+                        .firsts = c.first_bytes.values[0..groups].*,
+                        .checks = c.checks[0 .. n - 1].*,
+                    };
+                    return switch (ignore_case) {
+                        inline else => |fold| search(bytes, needle, fold),
+                    };
+                },
+                else => unreachable,
+            },
+            else => unreachable,
+        }
+    }
+
+    pub inline fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
+        if (c.check_count != 0) return c.findSelected(bytes, ignore_case);
+        return c.findEnds(bytes, ignore_case);
+    }
+
+    fn findEnds(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
         const text = c.texts[0][0..c.len];
         if (c.count == 1) return first(bytes, text, ignore_case);
         const others = c.texts[1..if (c.same_beginning) 1 else c.count];
@@ -153,6 +259,18 @@ inline fn find(bytes: []const u8, text: []const u8, comptime ignore_case: bool) 
 }
 
 inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: bool) @Vector(width, bool) {
+    if (@hasField(@TypeOf(needle), "checks")) {
+        var hits: @Vector(width, bool) = @splat(false);
+        inline for (needle.firsts, 0..) |byte, i| {
+            var group = matchesByte(at[0..width].*, byte, ignore_case);
+            inline for (needle.checks) |checks| {
+                const check = checks[i];
+                group &= matchesByte((at + check.offset)[0..width].*, check.byte, ignore_case);
+            }
+            hits |= group;
+        }
+        return hits;
+    }
     return matchesAny(at, needle.first_bytes, ignore_case) &
         matchesAny(at + needle.text.len - 1, needle.last_bytes, ignore_case);
 }
@@ -184,6 +302,10 @@ fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize
         if (!@reduce(.Or, hits)) return null;
         return verify(bytes, pos, hits, needle, ignore_case);
     }
+    if (@hasField(@TypeOf(needle), "checks")) {
+        for (0..starts) |i| if (confirms(bytes[i..], needle, ignore_case)) return i;
+        return null;
+    }
     while (pos < starts) : (pos += 1) {
         const last = bytes[pos + text.len - 1];
         for (needle.last_bytes) |byte| {
@@ -208,7 +330,7 @@ inline fn verify(bytes: []const u8, pos: usize, hits: anytype, needle: anytype, 
 
 inline fn confirms(bytes: []const u8, needle: anytype, comptime ignore_case: bool) bool {
     const text = needle.text;
-    if (needle.others.len == 0) {
+    if (!@hasField(@TypeOf(needle), "checks") and needle.others.len == 0) {
         return text.len < 3 or equal(bytes[1 .. text.len - 1], text[1 .. text.len - 1], ignore_case);
     }
     if (equal(bytes[0..text.len], text, ignore_case)) return true;
@@ -298,8 +420,80 @@ test "searching for several texts agrees with checking every position" {
                 break pos;
             } else null;
             try std.testing.expectEqual(expected, choices.find(bytes, ignore_case));
+            const sample: [16]@TypeOf(data) = @splat(data);
+            choices.selectBytes(std.mem.asBytes(&sample), ignore_case);
+            try std.testing.expectEqual(expected, choices.find(bytes, ignore_case));
         }
     }
+}
+
+test "the same five bytes can need two through five checks" {
+    const texts = [_][]const u8{ "abcde", "vwxyz" };
+    var data: [4096]u8 = undefined;
+    for (1..3) |groups| {
+        var choices: Choices = .{ .len = 5 };
+        for (texts[0..groups]) |text| choices.add(text, false);
+        for (2..6) |checks| {
+            @memset(&data, '.');
+            for (0..data.len / 8) |i| {
+                @memcpy(data[8 * i ..][0..5], texts[i % groups]);
+                data[8 * i + 1 + (i / groups) % (checks - 1)] = '!';
+            }
+            choices.selectBytes(&data, false);
+            try std.testing.expectEqual(checks, choices.check_count);
+            try std.testing.expectEqual(null, choices.find(&data, false));
+            for (texts[0..groups]) |text| {
+                @memcpy(data[data.len - 5 ..], text);
+                try std.testing.expectEqual(data.len - 5, choices.find(&data, false));
+            }
+        }
+    }
+}
+
+test "sparse near misses do not justify more byte checks" {
+    var choices: Choices = .{ .len = 5 };
+    choices.add("abcde", false);
+    var data: [4096]u8 = @splat('.');
+    @memcpy(data[0..10], "axcdeabxde");
+    choices.selectBytes(&data, false);
+    try std.testing.expectEqual(2, choices.check_count);
+    try std.testing.expectEqual(null, choices.find(&data, false));
+}
+
+test "a sampled pair still checks the full text at every vector offset" {
+    var choices: Choices = .{ .len = 4 };
+    choices.add("axYb", true);
+    const sample: [512][4]u8 = @splat("AzzB".*);
+    choices.selectBytes(std.mem.asBytes(&sample), true);
+    try std.testing.expectEqual(2, choices.check_count);
+    var data: [width * 6 + 4]u8 = undefined;
+    for (0..data.len - 3) |start| {
+        @memset(&data, '.');
+        @memcpy(data[start..][0..4], "AXyB");
+        try std.testing.expectEqual(start, choices.find(&data, true));
+        data[start + 3] = '!';
+        try std.testing.expectEqual(null, choices.find(&data, true));
+    }
+}
+
+test "each initial byte needs a pair that covers all its alternatives" {
+    var choices: Choices = .{ .len = 3 };
+    for ([_][]const u8{ "x=8", "x=9", "=17", "=27" }) |text| choices.add(text, true);
+    const sample: [128][14]u8 = @splat("X:9 m=58 k=30\n".*);
+    choices.selectBytes(std.mem.asBytes(&sample), true);
+    try std.testing.expectEqual(2, choices.check_count);
+    const skip: [10][16]u8 = @splat("X=7 =37 X:9 =16 ".*);
+    const prefix = std.mem.asBytes(&skip);
+    for ([_][]const u8{ "X=8", "x=9", "=17", "=27" }) |text| {
+        var data: [prefix.len + 3]u8 = undefined;
+        @memcpy(data[0..prefix.len], prefix);
+        @memcpy(data[prefix.len..], text);
+        try std.testing.expectEqual(prefix.len, choices.find(&data, true));
+        try std.testing.expectEqual(0, choices.find(text, true));
+    }
+    choices.add("x:7", true);
+    choices.selectBytes(std.mem.asBytes(&sample), true);
+    try std.testing.expectEqual(0, choices.check_count);
 }
 
 test "several texts are found at every vector offset" {
