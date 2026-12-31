@@ -260,6 +260,12 @@ fn Workers(comptime Sink: type) type {
 
         fn flush(pool: *Pool, w: *Worker) !void {
             if (w.output.items.len == 0) return;
+            const Output = @typeInfo(Sink).pointer.child;
+            if (@hasDecl(Output, "concurrent_append") and Output.concurrent_append) {
+                try pool.sink.append(w.output.items);
+                w.output.clearRetainingCapacity();
+                return;
+            }
             pool.output_mutex.lockUncancelable(pool.io);
             defer pool.output_mutex.unlock(pool.io);
             if (pool.output_error) |err| return err;
