@@ -454,6 +454,25 @@ pub fn append(s: *Store, bytes: []const u8) !void {
     }
 }
 
+pub fn appendLine(s: *Store, bytes: []const u8) !void {
+    assert(s.line_start == s.used);
+    if (std.mem.findScalar(u8, bytes, '\n') != null) return error.InvalidLine;
+    if (bytes.len >= std.math.maxInt(u32) - match.pad) return error.LineTooLong;
+    var slab = s.slabs.getLastOrNull() orelse try s.addSlab(bytes.len + 1);
+    if (slab.len - match.pad - s.used <= bytes.len) {
+        slab = try s.addSlab(bytes.len + 1);
+        s.used = 0;
+        s.line_start = 0;
+        s.open = null;
+    }
+    const end = s.used + bytes.len;
+    @memcpy(slab[s.used..end], bytes);
+    slab[end] = '\n';
+    try s.addLine(slab, end + 1);
+    s.used = end + 1;
+    s.publish();
+}
+
 pub const FileIndex = struct {
     ends: std.ArrayList(u32) = .empty,
     slab: ?Slab = null,

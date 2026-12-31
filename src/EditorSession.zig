@@ -211,29 +211,7 @@ fn progress(ctx: *anyopaque) void {
     _ = s.events.putUncancelable(s.io, &.{.progress}, 0) catch {};
 }
 
-const Utf8Paths = struct {
-    store: *Store,
-
-    pub fn append(p: *Utf8Paths, paths: []const u8) !void {
-        if (std.unicode.utf8ValidateSlice(paths)) return p.store.append(paths);
-        var rest = paths;
-        while (std.mem.findScalar(u8, rest, '\n')) |end| {
-            const line = rest[0 .. end + 1];
-            if (std.unicode.utf8ValidateSlice(line)) try p.store.append(line);
-            rest = rest[line.len..];
-        }
-    }
-};
-
-test "a path with invalid UTF-8 does not hide its neighbors in a JSON reply" {
-    var store: Store = try .init(std.testing.allocator);
-    defer store.deinit();
-    var paths: Utf8Paths = .{ .store = &store };
-    try paths.append("before\nbad\xffname\nafter\n");
-    try std.testing.expectEqual(2, store.lineCount());
-    try std.testing.expectEqualStrings("before", store.line(store.nth(0).?));
-    try std.testing.expectEqualStrings("after", store.line(store.nth(1).?));
-}
+const Utf8Paths = hay.Utf8Paths;
 
 fn startScan(s: *EditorSession, source: Discovery, target: *Store) !void {
     errdefer if (source.dir) |dir| dir.close(s.io);

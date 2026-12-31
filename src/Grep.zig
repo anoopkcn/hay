@@ -412,6 +412,10 @@ fn Readers(comptime Sink: type) type {
 
             fn process(p: *Pieces, worker: *Worker, comptime visit: anytype) void {
                 while (!p.stopped.load(.monotonic)) {
+                    if (p.pool.stopped()) {
+                        p.stopped.store(true, .monotonic);
+                        return;
+                    }
                     const i = p.next.fetchAdd(1, .monotonic);
                     if (i >= p.items.len) return;
                     visit(p, worker, i) catch |err| {

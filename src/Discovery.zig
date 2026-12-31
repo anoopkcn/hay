@@ -15,6 +15,7 @@ spare_threads: usize = 0,
 
 pub const Options = struct {
     thread_limit: ?usize = null,
+    canceled: ?*const std.atomic.Value(bool) = null,
     hidden: bool = false,
     no_ignore: bool = false,
 };
@@ -297,6 +298,7 @@ fn Workers(comptime Sink: type) type {
         }
 
         fn visit(pool: *Pool, w: *Local, job: Job) !void {
+            if (pool.source.options.canceled) |flag| if (flag.load(.monotonic)) return error.Canceled;
             if (reads_files and job.files) return pool.readFiles(w, null, job.path);
             if (job.path.len < pool.root_len) return pool.scan(w, pool.source.dir.?, job);
             const dir = pool.source.dir.?.openDir(pool.io, job.path[pool.root_len..], .{

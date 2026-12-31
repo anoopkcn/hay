@@ -16,6 +16,8 @@ In a terminal, `hay`, `hay -h` and `hay --help` show the same help. See [Usage](
 
 Hay runs on macOS and Linux. It uses only Zig's standard library and has no external dependencies.
 
+Applications can use [libhay](LIBRARY.md) to search paths, file contents and in-memory records with the same code as the CLI and picker.
+
 ## Performance
 
 We benchmarked the search code in [`v0.13.0`](https://github.com/anoopkcn/hay/releases/tag/v0.13.0) on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [benchmark inputs and commands](BENCHMARK.md#reproducing-the-searches).

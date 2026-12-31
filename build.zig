@@ -4,7 +4,7 @@ const package = @import("build.zig.zon");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // "zig build --release" builds for speed.
-    const optimize = switch (b.graph.release_mode) {
+    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode for the library and CLI") orelse switch (b.graph.release_mode) {
         .safe => .safe,
         .small => .small,
         else => b.standardOptimizeOption(.{ .preferred_optimize_mode = .fast }),
@@ -19,6 +19,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const example = b.addExecutable(.{
+        .name = "hay-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/search.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "hay", .module = lib }},
+        }),
+    });
+    const run_example = b.addRunArtifact(example);
+    run_example.setCwd(b.path("."));
+    b.step("example", "Run the Zig library example").dependOn(&run_example.step);
+
     const exe = b.addExecutable(.{
         .name = "hay",
         .root_module = b.createModule(.{

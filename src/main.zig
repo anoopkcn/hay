@@ -362,7 +362,8 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         return;
     }
 
-    var config: Grep.Options = .{ .thread_limit = options.threads };
+    const engine = hay.Engine.init(gpa, io, .{ .threads = options.threads });
+    var config: Grep.Options = .{ .thread_limit = engine.threads };
     config.setLimits(options.max_file_size, options.grep_memory);
     if (options.command == .session) {
         if (options.json) {
@@ -371,8 +372,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
                 else => |e| return e,
             };
         }
-        var store: Store = try .init(gpa);
-        store.thread_limit = options.threads;
+        var store = try engine.createStore();
         defer store.deinit();
         try files.?.walk(gpa, io, &store);
         var session: Session = try .init(gpa, io, &store);
@@ -403,8 +403,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         out.flush() catch writeFailed(&stdout);
         std.process.exit(if (sink.printed) 0 else exit_no_match);
     }
-    var store: Store = try .init(gpa);
-    store.thread_limit = options.threads;
+    var store = try engine.createStore();
     config.memory = std.math.maxInt(usize);
     var corpus: Grep = .{ .store = &store, .io = io, .options = config };
     const grep = if (options.matching.content) &corpus else null;
