@@ -1104,6 +1104,24 @@ test {
     _ = @import("width.zig");
 }
 
+test "directory search flushes the first matching batch before the final stdout flush" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "skip\nhit\n" });
+    var buffer: [256]u8 = undefined;
+    var out: Io.Writer.Discarding = .init(&buffer);
+    const query: match.Query = .{ .literal_text = "hit", .content = true };
+    var sink: Grep.Filter(Output) = .{ .io = io, .output = .{ .out = &out.writer, .color = false }, .query = &query, .full_span = false };
+    const tree: Discovery = .{
+        .dir = try tmp.dir.openDir(io, ".", .{ .iterate = true }),
+        .prefix = "",
+        .options = .{ .no_ignore = true },
+    };
+    try Grep.scan(std.testing.allocator, io, .{ .tree = tree }, .{ .thread_limit = 1 }, &sink, null);
+    try std.testing.expectEqual("one:2:1:hit\n".len, out.count);
+}
+
 test "pipe workers flush before EOF and preserve order across slot reuse" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

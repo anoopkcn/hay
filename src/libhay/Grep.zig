@@ -1037,6 +1037,7 @@ pub fn Filter(comptime Output: type) type {
         mutex: Io.Mutex = .init,
         printed: bool = false,
         failed: bool = false,
+        next_flush: i96 = 0,
 
         const flush_size = 4 << 20;
 
@@ -1147,6 +1148,11 @@ pub fn Filter(comptime Output: type) type {
             if (s.failed) return error.WriteFailed;
             errdefer s.failed = true;
             try s.output.out.writeAll(state.output.written());
+            const now = Io.Timestamp.now(s.io, .awake).nanoseconds;
+            if (!s.printed or now >= s.next_flush) {
+                try s.output.out.flush();
+                s.next_flush = now + std.time.ns_per_ms;
+            }
             s.printed = true;
             state.output.clearRetainingCapacity();
         }
