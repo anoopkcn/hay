@@ -637,6 +637,21 @@ class Cli(unittest.TestCase):
             self.assertLessEqual(len(preview), 4096)
             self.assertEqual(hit["offset"] + preview.index(b"target"), 7500)
 
+    def test_fuzzy_file_filter_keeps_line_numbers_and_later_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "one").write_text("α\r\nβ other\nother αxβ")
+            (root / "two").write_text("α\nβ\nother\nnew query")
+            (root / "bad").write_bytes("αβ other\n".encode() + b"\xff")
+            out = subprocess.check_output([hay, "-z", "--in", ".", "αβ other"], cwd=root, timeout=5)
+            self.assertEqual(out.decode(), "one:3:1:other αxβ\n")
+            for budget in ("0", "1"):
+                with self.session("-szj", "-m", budget, cwd=root) as child:
+                    hits = self.session_pages(child, 1, "αβ other", mode="grep")[-1]["results"]
+                    self.assertEqual([(h["path"], h["line"]) for h in hits], [("one", 3)])
+                    hits = self.session_pages(child, 2, "nwqr", mode="grep")[-1]["results"]
+                    self.assertEqual([(h["path"], h["line"]) for h in hits], [("two", 4)])
+
     def test_fuzzy_preview_clips_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "long").write_text("x" * 600 + "a" + "x" * 3838 + "bc")

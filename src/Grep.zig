@@ -57,6 +57,7 @@ const Uncached = struct {
 store: *Store,
 io: Io,
 options: Options,
+print_query: ?*const match.Query = null,
 files: std.ArrayList(File) = .empty,
 by_path: std.StringHashMapUnmanaged(usize) = .empty,
 overflow: std.StringArrayHashMapUnmanaged(Uncached) = .empty,
@@ -257,7 +258,11 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
     if (source == .tree) {
         var tree = source.tree;
         tree.max_threads = count;
-        if (os == .macos and @TypeOf(sink) == *Filter and threads.limit == null and count > 6 and sink.query.hasLiteralFilter()) {
+        const prefiltered = if (@TypeOf(sink) == *Filter)
+            sink.query.hasLiteralFilter()
+        else
+            @TypeOf(sink) == *Grep and sink.print_query != null;
+        if (os == .macos and prefiltered and threads.limit == null and count > 6) {
             tree.max_threads = 6;
             tree.spare_threads = count - 6;
         }
@@ -627,7 +632,7 @@ fn Readers(comptime Sink: type) type {
             worker.rejected = 0;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (Sink != *Filter and !score and !cacheable) return;
-            if (os == .macos and Sink == *Filter)
+            if (os == .macos and (Sink == *Filter or Sink == *Grep))
                 worker.large_files = if (stat.size >= 128 << 10) worker.large_files + 1 else 0;
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
@@ -642,6 +647,13 @@ fn Readers(comptime Sink: type) type {
             const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
             if (Sink == *Filter) return pool.sink.consume(state, path, buffer, .file, 0);
+            const fuzzy = if (Sink == *Grep)
+                pool.sink.print_query
+            else if (scoring and !cacheable and pool.sink.query.isRanked())
+                pool.sink.query
+            else
+                null;
+            if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
             const info = text.inspect(buffer.items, false) orelse return;
             const data = text.normalize(buffer, info.cr);
             if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;

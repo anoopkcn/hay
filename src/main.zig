@@ -428,6 +428,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     }
     var more_input = false;
     if (grep) |g| {
+        g.print_query = &query;
         try g.load(.{ .tree = files.? });
     } else if (files) |source| {
         try source.walk(gpa, io, &store);

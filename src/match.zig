@@ -289,6 +289,29 @@ pub const Query = struct {
         return q.len != 0;
     }
 
+    pub fn hasFuzzyMatch(q: *const Query, bytes: []const u8) bool {
+        assert(q.isRanked());
+        const longest = &q.terms[0];
+        var rest = bytes;
+        var span: Span = undefined;
+        while (locateTerm(longest, rest, &span)) {
+            const last = span.first[longest.len - 1];
+            const start = literal.afterLastNewline(rest[0..last]);
+            if (start > span.first[0]) {
+                rest = rest[start..];
+                continue;
+            }
+            if (q.len == 1) return true;
+            const end = std.mem.findScalarPos(u8, rest, last, '\n') orelse rest.len;
+            for (q.slice()[1..]) |*term| {
+                if (!locateTerm(term, rest[start..end], &span)) break;
+            } else return true;
+            if (end == rest.len) break;
+            rest = rest[end + 1 ..];
+        }
+        return false;
+    }
+
     pub fn hasLiteralFilter(q: *const Query) bool {
         return if (q.regex) |re| re.filter.count != 0 else q.literal_text != null and !q.isEmpty();
     }
@@ -1438,6 +1461,26 @@ test "a term matches its characters in order" {
     try testing.expect(testScore("a", "bbb") == null);
     try testing.expect(testScore("zz", "z") == null);
     try testing.expect(testScore("zz", "zaz") != null);
+}
+
+test "the fuzzy file check agrees with searching each line" {
+    var prng: std.Random.DefaultPrng = .init(47);
+    const rand = prng.random();
+    const alphabet = "abcABC \n\n";
+    var matcher: Matcher = .{};
+    var bytes: [5 * scan_len]u8 = undefined;
+    for ([_][]const u8{ "abc", "aaB", "abc cb", "abc b c", "zz" }) |text| {
+        const query = Query.parse(text);
+        for (0..1000) |_| {
+            const data = bytes[0..rand.intRangeAtMost(usize, 0, bytes.len)];
+            for (data) |*c| c.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+            var lines = std.mem.splitScalar(u8, data, '\n');
+            const expected = while (lines.next()) |line| {
+                if (matcher.locate(&query, line)) break true;
+            } else false;
+            try testing.expectEqual(expected, query.hasFuzzyMatch(data));
+        }
+    }
 }
 
 test "matching is smart case" {
