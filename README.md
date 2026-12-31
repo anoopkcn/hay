@@ -20,14 +20,14 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We benchmarked the search code in [`v0.13.0`](https://github.com/anoopkcn/hay/releases/tag/v0.13.0) on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [benchmark inputs and commands](BENCHMARK.md#reproducing-the-searches).
+We benchmarked Hay commit `62ec1bf` on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md).
 
 ### Regex search in a 50 MB log
 
 | Platform | `rg` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 31.79 | 5.18 |
-| Linux | 41.41 | 4.90 |
+| Mac | 27.11 | 5.03 |
+| Linux | 41.95 | 4.98 |
 
 On both machines, `hay` was faster than `rg` in all five searches that returned matches in the Linux kernel source tree.
 
@@ -35,15 +35,15 @@ On both machines, `hay` was faster than `rg` in all five searches that returned 
 
 | Platform | `fd` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 46.70 | 45.32 |
-| Linux | 14.70 | 10.57 |
+| Mac | 42.22 | 31.19 |
+| Linux | 14.54 | 10.62 |
 
 ### Fuzzy search for `main` in 1 million paths
 
 | Platform | `fzf` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 295.36 | 25.01 |
-| Linux | 297.92 | 36.23 |
+| Mac | 292.74 | 18.34 |
+| Linux | 299.07 | 29.33 |
 
 ## How `hay` compares with `rg` commands
 
