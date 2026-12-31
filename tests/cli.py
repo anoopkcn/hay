@@ -1127,6 +1127,27 @@ class Cli(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.terminal_output(args, data), expected)
 
+    def test_parallel_terminal_output_can_expand_and_keep_piece_order(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        piece = 256 << 10
+        with tempfile.TemporaryFile() as source:
+            source.write(b"a\n" * 32000)
+            source.write(b"x" * (piece - source.tell() - 3) + b"\nzaaa!\n")
+            source.write(b"skip\n" * 1700000 + b"zz aa")
+            expected = b"\x1b[32ma\x1b[39m\n" * 32000 + b"z\x1b[32maaa\x1b[39m!\nzz \x1b[32maa\x1b[39m\n"
+            for args in (["-e", "a+"], ["a"]):
+                source.seek(0)
+                data = bytearray()
+                with subprocess.Popen([hay, *args], stdin=source, stdout=slave, env=color_env()) as child:
+                    while len(data) < len(expected):
+                        self.assertTrue(select.select([master], [], [], 5)[0])
+                        data.extend(os.read(master, 65536))
+                    self.assertEqual(child.wait(timeout=5), 0)
+                    self.assertEqual(data, expected)
+
     def test_plain_output(self):
         data = b"before main after\n"
         for args in (["main"], ["-i", "MAIN"], ["-z", "main"]):

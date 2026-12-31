@@ -166,20 +166,28 @@ pub const Selector = struct {
     const samples = 8;
     const sample_interval = 1024 * 1024;
 
+    const rejected_interval = 32 << 10;
     selected: Probe = undefined,
+    enabled: bool = false,
     remaining: usize = 0,
+    fixed: literal.Plan = .{},
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
         if (f.count == 0) return null;
-        if (s.remaining == 0) {
+        if (s.remaining == 0 or (!s.enabled and data.len >= rejected_interval)) {
             const sample = data[0..@min(data.len, sample_interval)];
-            const index = rarest(f, sample, fold) orelse return null;
-            s.selected = f.probes[index];
-            s.selected.selectBytes(sample, fold);
-            s.remaining = sample_interval;
+            if (rarest(f, sample, fold)) |index| {
+                s.selected = f.probes[index];
+                s.selected.selectBytes(sample, fold);
+                s.enabled = true;
+                s.remaining = sample_interval;
+            } else {
+                s.enabled = false;
+                s.remaining = rejected_interval;
+            }
         }
         s.remaining -|= data.len;
-        return &s.selected;
+        return if (s.enabled) &s.selected else null;
     }
 
     fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?usize {
@@ -216,6 +224,10 @@ pub const Selector = struct {
 pub const Lines = struct {
     data: []const u8,
     probe: ?*const Probe = null,
+    selector: ?*Selector = null,
+    consecutive: u8 = 0,
+    column: usize = 0,
+    fixed: ?literal.Lines = null,
     alternatives: ?*const literal.Alternatives = null,
     matcher: ?*Regex.Matcher = null,
     fold: bool = false,
@@ -225,6 +237,12 @@ pub const Lines = struct {
 
     pub fn next(it: *Lines) ?[]const u8 {
         if (it.end == it.data.len) return null;
+        if (it.fixed) |*fixed| {
+            const line = fixed.next() orelse return null;
+            it.start = fixed.start;
+            it.end = fixed.end;
+            return line;
+        }
         if (it.matcher) |m| {
             if (Lanes.next(m, it.data, it.end)) |line| {
                 it.start = line.start;
@@ -243,15 +261,41 @@ pub const Lines = struct {
         else
             0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);
+        if (it.alternatives != null) {
+            it.column = it.end + at - it.start;
+        } else if (it.probe != null) {
+            it.consecutive = if (it.start == it.end) it.consecutive + 1 else 0;
+            if (it.consecutive == 32) {
+                it.probe = null;
+                if (it.selector) |s| s.remaining = 0;
+            }
+        }
         it.end += std.mem.findScalarPos(u8, rest, at, '\n').? + 1;
         return it.data[it.start .. it.end - 1];
     }
 
+    pub fn exactSpan(it: *const Lines) ?Regex.Match {
+        if (it.fixed) |*fixed| return .{ .start = fixed.column, .end = fixed.column + fixed.text.len };
+        if (it.alternatives) |alts| {
+            const len = alts.matchLength(it.data[it.start + it.column]);
+            return .{ .start = it.column, .end = it.column + len };
+        }
+        return null;
+    }
+
     pub fn confirmed(it: *const Lines) bool {
-        return it.matcher != null or it.alternatives != null;
+        return it.matcher != null or it.alternatives != null or it.fixed != null;
     }
 
     pub fn nextNumbered(it: *Lines) ?[]const u8 {
+        if (it.fixed) |*fixed| {
+            fixed.number = it.number;
+            const line = fixed.nextNumbered() orelse return null;
+            it.start = fixed.start;
+            it.end = fixed.end;
+            it.number = fixed.number;
+            return line;
+        }
         const previous = it.end;
         const line = it.next() orelse return null;
         if (it.start != previous) it.number += std.mem.countScalar(u8, it.data[previous..it.start], '\n');

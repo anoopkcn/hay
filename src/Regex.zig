@@ -68,6 +68,7 @@ start: u16 = undefined,
 fold: bool = false,
 prefix: [max_len]u8 = undefined,
 prefix_len: u16 = 0,
+after_prefix: u16 = 0,
 anchored: bool = false,
 ascii_only: bool = true,
 looks_behind: bool = false,
@@ -95,9 +96,11 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     var node = re.nodes[re.start];
     re.anchored = node.op == .beginning;
     if (re.anchored) node = re.nodes[node.next];
+    re.after_prefix = if (re.anchored) re.nodes[re.start].next else re.start;
     while (node.op == .char and node.arg < 128 and node.fold == re.fold and re.prefix_len < re.prefix.len) {
         re.prefix[re.prefix_len] = @intCast(node.arg);
         re.prefix_len += 1;
+        re.after_prefix = node.next;
         node = re.nodes[node.next];
     }
     re.fixed = switch (node.op) {
@@ -454,8 +457,13 @@ pub const Matcher = struct {
 
 pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []const u8) Filter.Lines {
     const re = matcher.dfa.re;
+    if (re.fixed == .substring and !re.anchored) {
+        const text = re.prefix[0..re.prefix_len];
+        if (std.mem.findScalar(u8, text, '\n') == null)
+            return .{ .data = data, .fixed = selector.fixed.lines(data, text, re.fold) };
+    }
     const probe = selector.choose(&re.filter, data, re.fold);
-    var lines: Filter.Lines = .{ .data = data, .probe = probe, .fold = re.fold };
+    var lines: Filter.Lines = .{ .data = data, .probe = probe, .selector = selector, .fold = re.fold };
     if (probe == null) {
         if (Lanes.begin(&matcher.progress, data.len)) lines.matcher = matcher;
     } else if (re.alternatives) |*alternatives| {
@@ -498,12 +506,13 @@ pub const Locator = struct {
         const re = l.matcher.dfa.re;
         const pos = l.start(line) orelse return null;
         if (re.fixed != .no) return .{ .start = pos, .end = pos + re.prefix_len };
-        return re.run(line, pos);
+        return re.runFrom(line, pos, true);
     }
 
     pub fn start(l: *Locator, line: []const u8) ?usize {
         const re = l.matcher.dfa.re;
-        if (re.fixed != .no or re.anchored) return if (l.matcher.matches(line)) re.prefixPosition(line) else null;
+        if (re.fixed != .no) return re.prefixPosition(line);
+        if (re.anchored) return if (l.matcher.matches(line)) 0 else null;
         if (l.prepare()) {
             if (l.backward_left == 0) switch (l.search(line, line.len)) {
                 .found => |pos| return pos,
@@ -954,6 +963,10 @@ const Backward = struct {
 };
 
 fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
+    return re.runFrom(line, from, false);
+}
+
+fn runFrom(re: *const Regex, line: []const u8, from: usize, located: bool) ?Match {
     var lists: [2]List = .{ .{}, .{} };
     var current = &lists[0];
     var next = &lists[1];
@@ -962,13 +975,17 @@ fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
     var pending: [max_nodes]u16 = undefined;
     var best: ?Match = null;
     var pos = from;
+    if (located) {
+        current.add(re.after_prefix, from);
+        pos += re.prefix_len;
+    }
     var check_at = if (re.canceled == null) std.math.maxInt(usize) else from;
     while (true) {
         if (pos >= check_at) {
             if (re.canceled.?.load(.monotonic)) return null;
             check_at = pos +| 256;
         }
-        if (best == null and (!re.anchored or pos == 0)) current.add(re.start, pos);
+        if (!located and best == null and (!re.anchored or pos == 0)) current.add(re.start, pos);
         next.len = 0;
         const eof = pos == line.len;
         const ch = if (eof) Syntax.Character{ .code = 0, .len = 0 } else decode(line[pos..]);
@@ -1013,7 +1030,7 @@ fn run(re: *const Regex, line: []const u8, from: usize) ?Match {
                 id = pending[count];
             }
         }
-        if (eof or (next.len == 0 and (best != null or re.anchored))) return best;
+        if (eof or (next.len == 0 and (best != null or re.anchored or located))) return best;
         pos += ch.len;
         std.mem.swap(*List, &current, &next);
     }
@@ -1212,8 +1229,10 @@ test "complete alternatives confirm lines until their byte pairs become common" 
     var lines = candidateLines(&matcher, &selector, data);
     try std.testing.expect(lines.confirmed());
     try std.testing.expectEqualStrings("ms=27", lines.nextNumbered().?);
+    try std.testing.expectEqual(Match{ .start = 0, .end = 5 }, lines.exactSpan().?);
     try std.testing.expectEqual(5, lines.number);
     try std.testing.expectEqualStrings("trace=27 x=9", lines.nextNumbered().?);
+    try std.testing.expectEqual(Match{ .start = 9, .end = 12 }, lines.exactSpan().?);
     try std.testing.expectEqual(6, lines.number);
     try std.testing.expect(lines.next() == null);
 
@@ -1665,4 +1684,43 @@ test "reading several lines at once finds the same lines in the same order" {
             }
         }
     }
+}
+
+test "exact block offsets respect case, line boundaries and anchors" {
+    const data = "\nfoo Foo foo\nfoofoo\nxfoo\nfoo\nFOO\n";
+    var re: Regex = .{};
+    for ([_][]const u8{ "foo", "^foo", "foo$", "^foo$", "foo\\n", "foo.*?o", "foo.*o", "foo|foobar", "$" }) |pattern| {
+        try re.compile(pattern, true);
+        var selector: Filter.Selector = .{};
+        var locator: Locator = undefined;
+        locator.init(&re);
+        var lines = candidateLines(&locator.matcher, &selector, data);
+        while (lines.nextNumbered()) |line| {
+            const span = lines.exactSpan() orelse locator.find(line);
+            try std.testing.expectEqual(re.find(line), span);
+        }
+    }
+}
+
+test "dense probe decisions expire and a new dense block can stop probing" {
+    var re: Regex = .{};
+    try re.compile("ms=[0-9]+$", false);
+    const dense: [64][5]u8 = @splat("ms=1\n".*);
+    var selector: Filter.Selector = .{};
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
+    const sample = std.mem.asBytes(&dense);
+    try std.testing.expect(candidateLines(&matcher, &selector, sample).probe == null);
+    try std.testing.expect(candidateLines(&matcher, &selector, "skip\n").probe == null);
+    const sparse: [4096][9]u8 = @splat("abcdefgh\n".*);
+    try std.testing.expect(candidateLines(&matcher, &selector, std.mem.asBytes(&sparse)).probe != null);
+    var lines = candidateLines(&matcher, &selector, sample);
+    var count: usize = 0;
+    while (lines.nextNumbered()) |line| {
+        try std.testing.expect(matcher.matches(line));
+        count += 1;
+    }
+    try std.testing.expectEqual(dense.len, count);
+    try std.testing.expect(lines.probe == null);
+    try std.testing.expectEqual(0, selector.remaining);
 }

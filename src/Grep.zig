@@ -593,7 +593,10 @@ pub const Filter = struct {
     };
 
     fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8, preceding_lines: usize) !void {
-        var lines = match.Query.candidateLines(if (state.locator) |*l| &l.matcher else null, &state.selector, data);
+        var lines: match.Regex.Filter.Lines = if (state.locator) |*locator|
+            match.Regex.candidateLines(&locator.matcher, &state.selector, data)
+        else
+            .{ .data = data, .fixed = state.selector.fixed.lines(data, s.query.literal_text orelse "", s.query.ignore_case) };
         lines.number = preceding_lines;
         const out = &state.output.writer;
         defer if (state.locked) {
@@ -601,7 +604,7 @@ pub const Filter = struct {
             s.mutex.unlock(s.io);
         };
         while (lines.nextNumbered()) |line| {
-            const span = state.find(s.query, line, s.color) orelse continue;
+            const span = lines.exactSpan() orelse state.find(s.query, line, s.color) orelse continue;
             out.print("{s}:{d}:{d}:", .{ path, lines.number, span.start + 1 }) catch return error.OutOfMemory;
             s.query.writeLine(line, span, out, s.color) catch return error.OutOfMemory;
             if (out.end >= flush_size) try s.flush(state);

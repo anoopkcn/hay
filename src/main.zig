@@ -470,9 +470,16 @@ const LineFilter = struct {
     out: *Io.Writer,
     query: *const match.Query,
     color: bool,
-    regex: ?*match.Regex.Matcher,
+    regex: ?*match.Regex.Locator = null,
     selector: match.Regex.Filter.Selector = .{},
     printed: bool = false,
+
+    fn initRegex(self: *LineFilter, locator: *match.Regex.Locator) void {
+        locator.init(self.query.regex orelse return);
+        locator.matcher.progress.locating = self.color;
+        locator.matcher.progress.batch_matches = !self.color;
+        self.regex = locator;
+    }
 
     const Pieces = struct {
         filter: *const LineFilter,
@@ -489,13 +496,20 @@ const LineFilter = struct {
             read: usize,
             head: usize,
             tail: ?usize,
-            output: Io.Writer,
+            output: union(enum) { fixed: Io.Writer, color: Io.Writer.Allocating },
+
+            fn writer(slot: *Slot) *Io.Writer {
+                return switch (slot.output) {
+                    .fixed => |*out| out,
+                    .color => |*out| &out.writer,
+                };
+            }
         };
 
         fn work(p: *Pieces) void {
-            var matcher: match.Regex.Matcher = undefined;
+            var locator: match.Regex.Locator = undefined;
             var lines = p.filter.*;
-            lines.regex = lines.query.regexMatcher(&matcher);
+            lines.initRegex(&locator);
             var buffer: [threads.large_piece_size]u8 = undefined;
             while (true) {
                 p.vacant.waitUncancelable(p.io);
@@ -504,9 +518,11 @@ const LineFilter = struct {
                 if (start >= p.len) return;
                 const slot = &p.slots[piece % p.slots.len];
                 slot.read = p.file.readPositionalAll(p.io, buffer[0..@min(p.size, p.len - start)], start) catch 0;
-                slot.output.end = 0;
-                lines.out = &slot.output;
-                lines.fill(slot, buffer[0..slot.read]) catch unreachable;
+                lines.out = slot.writer();
+                lines.out.end = 0;
+                lines.fill(slot, buffer[0..slot.read]) catch {
+                    slot.read = 0;
+                };
                 slot.filled.set(p.io);
             }
         }
@@ -538,14 +554,20 @@ const LineFilter = struct {
         const len = Store.mappableSize(io, file) orelse return;
         const plan = threads.planFile(io, file, len, self.query, .stdin);
         if (plan.workers == 0) return;
-        const buffers = std.heap.page_allocator.alloc(u8, threads.buffer_per_worker * plan.workers) catch return;
-        defer std.heap.page_allocator.free(buffers);
+        const buffers = if (self.color) null else std.heap.page_allocator.alloc(u8, threads.buffer_per_worker * plan.workers) catch return;
+        defer if (buffers) |buf| std.heap.page_allocator.free(buf);
         var storage: [threads.max_slots]Pieces.Slot = undefined;
-        const slots = storage[0 .. buffers.len / plan.piece_bytes];
+        const slots = storage[0..if (buffers) |buf| buf.len / plan.piece_bytes else plan.workers + 1];
         for (slots, 0..) |*slot, i| {
             slot.filled = .unset;
-            slot.output = .fixed(buffers[i * plan.piece_bytes ..][0..plan.piece_bytes]);
+            slot.output = if (buffers) |buf|
+                .{ .fixed = .fixed(buf[i * plan.piece_bytes ..][0..plan.piece_bytes]) }
+            else
+                .{ .color = .init(gpa) };
         }
+        defer if (self.color) {
+            for (slots) |*slot| slot.output.color.deinit();
+        };
         const initial = self.*;
         var pieces: Pieces = .{
             .filter = &initial,
@@ -573,7 +595,7 @@ const LineFilter = struct {
             }
             if (slot.read < @min(plan.piece_bytes, len - offset)) break;
             offset += slot.read;
-            const output = slot.output.buffered();
+            const output = slot.writer().buffered();
             try line.appendSlice(gpa, output[0..slot.head]);
             if (slot.tail) |tail| {
                 try self.append(line.items);
@@ -595,7 +617,7 @@ const LineFilter = struct {
             self.printed = try copyInput(io, self.out);
             return;
         }
-        if (!self.color) try self.filterFile(gpa, io);
+        try self.filterFile(gpa, io);
         var input: std.ArrayList(u8) = .empty;
         defer input.deinit(gpa);
         while (true) {
@@ -622,14 +644,13 @@ const LineFilter = struct {
     pub fn append(self: *LineFilter, data: []const u8) !void {
         if (self.query.isEmpty()) {
             try self.out.writeAll(data);
-        } else if (self.regex) |matcher| {
-            matcher.progress.batch_matches = !self.color;
-            const re = matcher.dfa.re;
+        } else if (self.regex) |locator| {
+            const matcher = &locator.matcher;
             var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;
             while (lines.next()) |line| {
                 if (self.color) {
-                    const span = re.find(line) orelse continue;
+                    const span = lines.exactSpan() orelse locator.find(line) orelse continue;
                     try self.query.writeLine(line, span, self.out, true);
                 } else {
                     if (!lines.confirmed() and !matcher.matches(line)) continue;
@@ -638,7 +659,7 @@ const LineFilter = struct {
                 found = true;
             }
             if (!found) return;
-        } else if (!try literal.printMatches(data, self.query.literal_text.?, self.out, .{
+        } else if (!try self.selector.fixed.print(data, self.query.literal_text.?, self.out, .{
             .color = self.color,
             .ignore_case = self.query.ignore_case,
         })) return;
@@ -648,13 +669,13 @@ const LineFilter = struct {
 };
 
 fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
-    var matcher: match.Regex.Matcher = undefined;
+    var locator: match.Regex.Locator = undefined;
     var output: LineFilter = .{
         .out = &stdout.interface,
         .query = query,
         .color = color,
-        .regex = query.regexMatcher(&matcher),
     };
+    output.initRegex(&locator);
     const result = if (files) |source| source.walk(gpa, io, &output) else output.readInput(gpa, io);
     result catch |err| switch (err) {
         error.WriteFailed => writeFailed(stdout),
