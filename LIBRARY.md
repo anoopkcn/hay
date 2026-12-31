@@ -58,6 +58,8 @@ Keep your application data under a 64-bit ID. `add` copies the searchable label.
 
 Use `index.search` for one query. A session reuses previous matches as the user types, including after backspacing. Pass the whole query each time. You can append records between calls. Use one live session per index and serialize calls on it. A second session or a one-shot search on the same index returns `error.SessionActive` until the session closes. Destroy the session before the index. Independent indexes can run concurrently.
 
+Repeated literal and regex searches with text ranking can build a block index for each full group of 4096 records up to 1 MiB. The table uses 32 KiB per group and stays with the index until you destroy it. Hay skips this optimization if the table cannot be allocated or the group already has a fuzzy search index.
+
 The default ranking is `.text`. Use `.path` for a file name bonus or `.history` for recency and shell word boundaries. Add history newest first. Search options can override the index ranking. An empty query returns records in insertion order. For an allocation-free literal lookup within one byte slice, use `hay.literal.first(text, needle, ignore_case)`, which returns an optional byte offset.
 
 ## Queries and results

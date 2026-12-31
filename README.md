@@ -209,6 +209,8 @@ A session reads its queries from stdin, so omit the query and `--picker`. Plain 
 
 In a JSON grep session, Hay caches file contents and their line indexes up to the `--grep-memory` budget. Set `-m 0` to search files directly. While filling the cache, Hay searches files that do not fit as it reads them. Cached literal or regex hits come first. On later queries Hay skips uncached files if those hits fill the page. Otherwise, it rereads uncached files even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
 
+After replying, Hay can use idle time to index pairs and triples of bytes within the same cache budget. Later searches can skip blocks of 64 lines that lack a required sequence. For example, `[A-Z]+_RESUME` requires `_RESUME`. Hay checks the full regex on candidate lines. A new request interrupts indexing.
+
 Each grep result includes up to 4096 bytes of the line in `text`. The `matches` array lists only the highlighted bytes in that preview. Both `matches` and the preview's `offset` count bytes from zero at the start of the full line. Hay omits `offset` when it is zero. The first byte of the line is column 1.
 
 ### File sessions with a fixed list

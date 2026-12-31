@@ -130,7 +130,7 @@ const Contents = struct {
     borrowed_paths: ?Store = null,
     stale: bool = false,
     initial: bool = true,
-    next_mask: usize = 0,
+    next_chunk: usize = 0,
     stop_scoring: std.atomic.Value(bool) = .init(false),
     first_hits: ?[]Page.Item = null,
 
@@ -149,7 +149,7 @@ const Contents = struct {
         if (c.borrowed_paths) |*paths| paths.deinit();
         c.borrowed_paths = null;
         c.initial = false;
-        c.next_mask = 0;
+        c.next_chunk = 0;
         c.grep.progress = null;
     }
 
@@ -400,27 +400,58 @@ fn loop(s: *EditorSession) !void {
             try s.respond(index, cmd, query, done);
         }
         if (done) {
-            if (query.content and query.literal_text != null and !query.isEmpty()) s.warmMasks();
+            if (query.content and Store.Grams.useful(query)) s.warmIndex();
             current = null;
         }
     }
 }
 
-fn warmMasks(s: *EditorSession) void {
+const Warm = struct {
+    server: *EditorSession,
+    store: *Store,
+    chunks: []const *Store.Chunk,
+    next: std.atomic.Value(usize),
+    retry: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+    fn stopped(w: *const Warm) bool {
+        return w.server.canceled.load(.acquire) or w.server.input_closed.load(.acquire);
+    }
+
+    fn run(w: *Warm) void {
+        while (!w.stopped()) {
+            const i = w.next.fetchAdd(1, .monotonic);
+            if (i >= w.chunks.len) break;
+            const chunk = w.chunks[i];
+            const n = chunk.count.load(.acquire);
+            chunk.reserveGrams(w.store.gpa, n);
+            if (chunk.ensureGrams() != null) continue;
+            chunk.allocateMasks(w.store.gpa) catch return;
+            while (chunk.masked < n) {
+                if (w.stopped()) {
+                    _ = w.retry.fetchMin(i, .monotonic);
+                    return;
+                }
+                const end = @min(n, chunk.masked + 64);
+                if (chunk.offsets[end] - chunk.offsets[chunk.masked] > 65536) break;
+                chunk.ensureMasks(end);
+            }
+        }
+    }
+};
+
+fn warmIndex(s: *EditorSession) void {
     const contents = &s.contents.?;
     const store = &contents.index.store;
     const chunks = store.chunkSlice();
-    while (contents.next_mask < chunks.len) : (contents.next_mask += 1) {
-        const chunk = chunks[contents.next_mask];
-        const n = chunk.count.load(.acquire);
-        chunk.allocateMasks(store.gpa) catch return;
-        while (chunk.masked < n) {
-            if (s.canceled.load(.acquire) or s.input_closed.load(.acquire)) return;
-            const end = @min(n, chunk.masked + 64);
-            if (chunk.offsets[end] - chunk.offsets[chunk.masked] > 65536) break;
-            chunk.ensureMasks(end);
-        }
-    }
+    if (contents.next_chunk >= chunks.len) return;
+    var warm: Warm = .{ .server = s, .store = store, .chunks = chunks, .next = .init(contents.next_chunk) };
+    if (warm.stopped()) return;
+    var group: Io.Group = .init;
+    const workers = hay.threads.count(store.thread_limit, @min(12, 1 + (chunks.len - contents.next_chunk) / 32));
+    for (1..workers) |_| group.concurrent(s.io, Warm.run, .{&warm}) catch break;
+    warm.run();
+    group.await(s.io) catch return;
+    contents.next_chunk = @min(chunks.len, warm.next.raw, warm.retry.raw);
 }
 
 fn report(s: *EditorSession, id: u64, message: []const u8) !void {
@@ -557,26 +588,38 @@ fn writePage(p: *Page, matcher: *match.Matcher, out: *Io.Writer) !void {
     try out.writeByte(']');
 }
 
-test "idle masks pause for a request and resume without changing matches" {
+test "idle indexes pause for a request and resume without changing matches" {
     const gpa = std.testing.allocator;
     var server: EditorSession = undefined;
+    server.io = std.testing.io;
     server.contents = .{ .index = undefined, .grep = undefined };
     server.canceled = .init(true);
     server.input_closed = .init(false);
     const store = &server.contents.?.index.store;
     store.* = try .init(gpa);
     defer store.deinit();
+    const full = 32;
+    store.thread_limit = 2;
+    const lines: [Store.Chunk.max_lines][14]u8 = @splat("ordinary line\n".*);
+    for (0..full) |_| try store.append(std.mem.asBytes(&lines));
     for (0..256) |_| try store.append("hay needle\n");
-    server.warmMasks();
-    try std.testing.expectEqual(0, store.chunks[0].masked);
+    server.warmIndex();
+    try std.testing.expectEqual(0, server.contents.?.next_chunk);
+    try std.testing.expect(store.chunks[0].gram_index == null);
     server.canceled.store(false, .release);
-    server.warmMasks();
-    try std.testing.expectEqual(256, store.chunks[0].masked);
+    server.warmIndex();
+    for (store.chunks[0..full]) |chunk| {
+        try std.testing.expect(chunk.grams_ready);
+        try std.testing.expect(chunk.index == null);
+    }
+    try std.testing.expectEqual(256, store.chunks[full].masked);
     var session = try Session.init(gpa, std.testing.io, store);
     defer session.deinit();
     var program: match.Regex = undefined;
     const options: match.Options = .{ .content = true, .kind = .literal };
-    for ([_][]const u8{ "needle", "unrelated" }, [_]u64{ 256, 0 }) |text, expected| {
+    store.retire(0, 64);
+    try store.append("new needle\n");
+    for ([_][]const u8{ "needle", "unrelated", "ordinary" }, [_]u64{ 257, 0, full * Store.Chunk.max_lines - 64 }) |text, expected| {
         const query = try options.parse(text, &program);
         const found = (try session.search(text, &query, 32, &server.canceled)).?;
         try std.testing.expectEqual(expected, found.count);

@@ -1,0 +1,130 @@
+const Grams = @This();
+const std = @import("std");
+const Query = @import("match.zig").Query;
+const Chunk = @import("Store.zig").Chunk;
+
+pub const block_lines = 64;
+pub const all: u64 = std.math.maxInt(u64);
+const bucket_bits = 10;
+const suffix_bits = 2;
+const ways = 1 << suffix_bits;
+
+bits: [1 << (bucket_bits + suffix_bits)]u64,
+
+comptime {
+    std.debug.assert(Chunk.max_lines == block_lines * @bitSizeOf(u64));
+    std.debug.assert(@sizeOf(Grams) <= @sizeOf(Chunk.Index));
+}
+
+inline fn pair(raw: u32) usize {
+    return (((raw & 0xffff) *% 0x9e3779b1) >> (32 - bucket_bits)) * ways;
+}
+
+inline fn triple(raw: u32) usize {
+    return pair(raw) + ((raw *% 0x9e3779b1) >> (32 - suffix_bits));
+}
+
+pub fn build(table: *Grams, chunk: *const Chunk, count: usize) void {
+    @memset(&table.bits, 0);
+    var line: usize = 0;
+    while (line < count) : (line += block_lines) {
+        const end = @min(count, line + block_lines);
+        const data = chunk.slab[chunk.offsets[line]..chunk.offsets[end]];
+        const bit = @as(u64, 1) << @intCast(line / block_lines);
+        var at: usize = 0;
+        while (at + 3 <= data.len) : (at += 1) {
+            const raw = std.mem.readInt(u24, data[at..][0..3], .little);
+            table.bits[triple(raw)] |= bit;
+        }
+    }
+}
+
+fn lookup(table: *const Grams, raw: u32, comptime n: usize) u64 {
+    if (n == 3) return table.bits[triple(raw)];
+    const entries: @Vector(ways, u64) = table.bits[pair(raw)..][0..ways].*;
+    return @reduce(.Or, entries);
+}
+
+fn mask(table: *const Grams, text: []const u8, comptime n: usize, fold: bool) u64 {
+    const raw = std.mem.readInt(@Int(.unsigned, 8 * n), text[0..n], .little);
+    var result = table.lookup(raw, n);
+    if (!fold) return result;
+    var toggles: u32 = 0;
+    inline for (0..n) |i| {
+        if (std.ascii.isAlphabetic(text[i])) toggles |= @as(u32, 0x20) << (8 * i);
+    }
+    var subset = toggles;
+    while (subset != 0) : (subset = (subset - 1) & toggles) result |= table.lookup(raw ^ subset, n);
+    return result;
+}
+
+fn candidates(table: *const Grams, text: []const u8, fold: bool) u64 {
+    if (text.len < 2) return all;
+    if (text.len == 2) return table.mask(text, 2, fold);
+    var found = all;
+    const stride = 1 + (text.len - 3) / 16;
+    var at: usize = 0;
+    while (at + 3 <= text.len and found != 0) : (at += stride) {
+        found &= table.mask(text[at..], 3, fold);
+    }
+    return found;
+}
+
+pub fn useful(query: *const Query) bool {
+    if (query.literal_text) |text| return text.len >= 2;
+    const re = query.regex orelse return false;
+    return re.filter.count != 0 and re.filter.probes[0].len >= 2;
+}
+
+pub fn select(table: *const Grams, query: *const Query) u64 {
+    const blocks = table.required(query);
+    return if (@popCount(blocks) > 48) all else blocks;
+}
+
+fn required(table: *const Grams, query: *const Query) u64 {
+    if (query.literal_text) |text| return table.candidates(text, query.ignore_case);
+    const re = query.regex orelse return all;
+    var result = all;
+    for (re.filter.probes[0..re.filter.count]) |*probe| {
+        if (probe.len < 2) continue;
+        var choices: u64 = 0;
+        for (probe.texts[0..probe.count]) |*text| choices |= table.candidates(text[0..probe.len], re.fold);
+        result &= choices;
+        if (result == 0) break;
+    }
+    return result;
+}
+
+pub fn nextRun(remaining: *u64, count: usize) ?struct { usize, usize } {
+    if (remaining.* == 0) return null;
+    const first: usize = @ctz(remaining.*);
+    if (first * block_lines >= count) return null;
+    const end = first + @ctz(~(remaining.* >> @intCast(first)));
+    remaining.* &= if (end == 64) 0 else all << @intCast(end);
+    return .{ first * block_lines, @min(count, end * block_lines) };
+}
+
+test "the last pair of a block and all case variants survive the shared lookup" {
+    const Store = @import("Store.zig");
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    for (0..Chunk.max_lines) |i| try store.append(switch (i) {
+        63 => "Qz\n",
+        64 => "pQr\n",
+        4095 => "PQR\n",
+        else => ".\n",
+    });
+    const chunk = store.chunks[0];
+    chunk.reserveGrams(std.testing.allocator, Chunk.max_lines);
+    const table = chunk.ensureGrams().?;
+    try std.testing.expectEqual(1, table.candidates("qZ", true));
+    try std.testing.expectEqual(2, table.candidates("pQr", false));
+    const last: u64 = 1 << 63;
+    try std.testing.expectEqual(last | 2, table.candidates("pqr", true));
+    var mask_bits = last | 3;
+    try std.testing.expectEqual(.{ 0, 128 }, nextRun(&mask_bits, Chunk.max_lines).?);
+    try std.testing.expectEqual(.{ 4032, 4096 }, nextRun(&mask_bits, Chunk.max_lines).?);
+    try std.testing.expectEqual(null, nextRun(&mask_bits, Chunk.max_lines));
+    mask_bits = all;
+    try std.testing.expectEqual(.{ 0, 4096 }, nextRun(&mask_bits, Chunk.max_lines).?);
+}

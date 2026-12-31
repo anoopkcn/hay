@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 const literal = @import("literal.zig");
 const match = @import("match.zig");
 const threads = @import("threads.zig");
+pub const Grams = @import("Grams.zig");
 
 gpa: Allocator,
 thread_limit: ?usize = null,
@@ -77,6 +78,9 @@ pub const Chunk = struct {
     first_line: u64 = 0,
     retired: [max_lines / 64]u64 = @splat(0),
     index: ?*Index = null,
+    gram_index: ?*Grams = null,
+    grams_ready: bool = false,
+    gram_scans: u8 = 0,
     gram: struct {
         key: u32 = 0,
         covered: u16 = 0,
@@ -154,6 +158,21 @@ pub const Chunk = struct {
         if (c.masks == null) c.masks = try gpa.create([max_lines]u64);
     }
 
+    pub fn reserveGrams(c: *Chunk, gpa: Allocator, count: u32) void {
+        if (count != max_lines or c.gram_index != null or c.index != null) return;
+        if (c.byteCount(count) > 1 << 20) return;
+        c.gram_index = gpa.create(Grams) catch return;
+    }
+
+    pub fn ensureGrams(c: *Chunk) ?*const Grams {
+        const table = c.gram_index orelse return null;
+        if (!c.grams_ready) {
+            table.build(c, max_lines);
+            c.grams_ready = true;
+        }
+        return table;
+    }
+
     /// Computes the masks of the first `count` lines that lack one, and zeroes
     /// the rest of the last word of 64, since a search reads masks a word at
     /// a time. Assumes that no other thread uses the chunk's masks meanwhile.
@@ -175,6 +194,7 @@ pub fn init(gpa: Allocator) Allocator.Error!Store {
 pub fn deinit(s: *Store) void {
     for (s.chunks[0..s.chunk_count.raw]) |c| {
         if (c.index) |index| s.gpa.destroy(index);
+        if (c.gram_index) |grams| s.gpa.destroy(grams);
         if (c.masks) |masks| s.gpa.destroy(masks);
         s.gpa.destroy(c);
     }

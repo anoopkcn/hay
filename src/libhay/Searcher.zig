@@ -16,6 +16,7 @@ const literal = @import("literal.zig");
 const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Chunk = Store.Chunk;
+const Grams = Store.Grams;
 const ScoreCache = @import("ScoreCache.zig");
 const threads = @import("threads.zig");
 
@@ -283,6 +284,7 @@ pub fn search(
     const reuse = query.len != 0 and base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
     if (s.cache) |*cache| cache.term = null;
     const use_masks = s.use_masks and query.isRanked();
+    const learn_grams = s.use_masks and base == null and Grams.useful(query);
     try out.reserve(s.gpa, chunks.len);
     const previous = if (same_query) base.?.* else undefined;
     const growing = same_query and start < previous.chunk_count;
@@ -321,9 +323,13 @@ pub fn search(
         const n = chunk.count.load(.acquire);
         total_lines += n;
         if (use_masks) try chunk.allocateMasks(s.store.gpa);
-        if (query.content and use_masks and n == Chunk.max_lines and chunk.index == null) {
+        if (!query.content or n != Chunk.max_lines or chunk.index != null or chunk.gram_index != null) continue;
+        if (use_masks) {
             chunk.index = try s.store.gpa.create(Chunk.Index);
             chunk.index.?.ready = 0;
+        } else if (learn_grams) {
+            chunk.gram_scans +|= 1;
+            if (chunk.gram_scans >= 3 + i % 8) chunk.reserveGrams(s.store.gpa, n);
         }
     }
     s.chunk_starts.items[chunks.len] = total_lines;
@@ -593,24 +599,43 @@ const Gram = struct {
     }
 };
 
-fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usize, count: u32) ?Words {
+const Candidates = struct {
+    words: Words,
+    exact: bool = false,
+};
+
+fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usize, count: u32, blocks: u64) ?Candidates {
     if (first == count) return null;
-    const end = chunk.offsets[count] - 1;
-    const data = chunk.slab[chunk.offsets[first]..end];
+    var sample = blocks;
+    const from_line, const to_line = Grams.nextRun(&sample, count) orelse return null;
+    const data = chunk.slab[chunk.offsets[@max(first, from_line)] .. chunk.offsets[to_line] - 1];
     const re = job.query.regex;
-    const probe = if (job.fixed != null) null else if (re) |r| scan.selector.choose(&r.filter, data, r.fold) orelse return null else return null;
+    const literals = if (re) |r| if (r.literals) |*set| set else null else null;
+    const probe = if (job.fixed != null or literals != null) null else blk: {
+        const regex = re orelse return null;
+        break :blk scan.selector.choose(&regex.filter, data, regex.fold) orelse return null;
+    };
     const lines = if (job.fixed) |fixed| scan.selector.fixed.lines(data, fixed.text, fixed.fold) else undefined;
     var words: Words = @splat(0);
-    var i: usize = first;
-    while (i < count) {
-        const start = chunk.offsets[i];
-        const rest = chunk.slab[start..end];
-        const at = (if (probe) |p| p.find(rest, re.?.fold) else lines.locate(rest)) orelse break;
-        i = lineAt(chunk, i, count, start + at);
-        words[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-        i += 1;
+    var remaining = blocks;
+    while (Grams.nextRun(&remaining, count)) |run| {
+        const from, const to = run;
+        var i = @max(first, from);
+        while (i < to) {
+            const start = chunk.offsets[i];
+            const rest = chunk.slab[start .. chunk.offsets[to] - 1];
+            const at = if (literals) |set|
+                (set.find(rest) orelse break).start
+            else if (probe) |p|
+                p.find(rest, re.?.fold) orelse break
+            else
+                lines.locate(rest) orelse break;
+            i = lineAt(chunk, i, to, start + at);
+            words[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            i += 1;
+        }
     }
-    return words;
+    return .{ .words = words, .exact = probe == null };
 }
 
 fn recencyBonus(position: usize) u32 {
@@ -632,18 +657,26 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         }
     }
     const narrow = job.query.content and known_count == count;
-    const masked = job.use_masks or (job.query.literal_text != null and chunk.masked >= count);
+    const grams = if (!ranked and known_count == 0) chunk.ensureGrams() else null;
+    const blocks = if (grams) |table| table.select(job.query) else Grams.all;
+    if (blocks == 0) {
+        job.out.bits[c] = @splat(0);
+        job.out.matched[c] = 0;
+        job.out.covered[c] = count;
+        return;
+    }
+    const masked = job.use_masks or (job.query.literal_text != null and chunk.masked >= count and blocks == Grams.all);
     const indexed = if (job.query.content and !narrow and masked) chunk.index else null;
-    const gram = if (!ranked and indexed == null and known_count == 0 and job.gram != null)
+    const gram = if (!ranked and grams == null and indexed == null and known_count == 0 and job.gram != null)
         job.gram.?.candidates(chunk, count, !masked)
     else
         null;
-    const candidates_by_word: ?Words = if (indexed) |index|
-        index.intersect(chunk, job.query.mask)
-    else if (gram != null)
-        gram
+    const selected: ?Candidates = if (indexed) |index|
+        .{ .words = index.intersect(chunk, job.query.mask) }
+    else if (gram) |words|
+        .{ .words = words }
     else if (!ranked and !masked and (known_count == 0 or job.same_query))
-        scanCandidates(scan, job, chunk, known_count, count)
+        scanCandidates(scan, job, chunk, known_count, count, blocks)
     else
         null;
 
@@ -660,6 +693,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         // and their hits are in.
         const n_known = @min(n, known_count -| first);
         var candidates = firstBits(n) & ~firstBits(n_known);
+        if (!ranked and (blocks >> @intCast(word)) & 1 == 0) candidates = 0;
         var columns: [64]u32 = undefined;
         var saved: usize = 0;
         var found: u64 = 0;
@@ -671,8 +705,12 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
             if (job.canceled.load(.monotonic)) return;
             candidates &= ~chunk.retired[word];
         }
-        if (candidates_by_word) |*words| {
-            candidates &= words[word];
+        if (selected) |*set| {
+            candidates &= set.words[word];
+            if (!ranked and set.exact) {
+                found |= candidates;
+                candidates = 0;
+            }
         } else if (masked and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
             // One comparison per line rejects those that lack a query
             // character.
@@ -680,10 +718,6 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
             candidates &= @bitCast((masks & wanted) == wanted);
         }
 
-        if (!ranked and job.fixed != null and indexed == null and gram == null and candidates_by_word != null) {
-            found |= candidates;
-            candidates = 0;
-        }
         if (word == ScoreCache.sample_words and sample != null) {
             block = sample.?.activate(job.io, w.matcher.takeScoringPassCount());
         }
@@ -1399,6 +1433,8 @@ test "cached fragments match individual lines across alternatives, case changes,
             0 => "needle B\n",
             1 => "NEEDLE A\n",
             2 => "other\n",
+            63 => "2005-09 foo qZ\n",
+            64 => "2006-10 bar Qz\n",
             else => "common line\n",
         });
     }
@@ -1407,7 +1443,12 @@ test "cached fragments match individual lines across alternatives, case changes,
     for ([_]match.Kind{ .literal, .regex }) |kind| {
         for ([_]bool{ true, false }) |fold| {
             const options: match.Options = .{ .content = true, .kind = kind, .ignore_case = fold };
-            for ([_][]const u8{ "needle A", "needle B", "other", "needle A|other", "(needle|other).*", "common", "line", "missing", "no", "NEEDLE [ABC]" }) |text| {
+            for ([_][]const u8{
+                "needle A",         "needle B", "other",   "needle A|other", "(needle|other).*",
+                "common",           "line",     "missing", "no",             "NEEDLE [ABC]",
+                "QZ",               "qZ",       "(?i)Qz",  "\\d{4}-\\d{2}",  "(?i)foo.*qz|bAr.*qz",
+                "\\w{3}\\s+\\w{3}",
+            }) |text| {
                 const query = try options.parse(text, &program);
                 const hits = (try bed.searcher.search(&query, null, &set, 7, false, &bed.canceled)).?;
                 var expected: usize = 0;
@@ -1428,6 +1469,8 @@ test "cached fragments match individual lines across alternatives, case changes,
             }
         }
     }
+    try testing.expect(bed.store.chunks[0].grams_ready);
+    try testing.expect(bed.store.chunks[1].gram_index == null);
     try bed.store.append("trailing needle");
     try bed.store.finish();
     const query = try (match.Options{ .kind = .literal }).parse("trailing needle", &program);
