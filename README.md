@@ -128,6 +128,8 @@ hay -fzp --in ~/develop
 
 If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips unreadable files and continues searching the others.
 
+When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.
+
 In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules. Use `-I` to skip those rules and `.gitignore` files.
 
 Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.

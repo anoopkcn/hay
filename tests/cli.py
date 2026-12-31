@@ -268,6 +268,15 @@ class Cli(unittest.TestCase):
             self.assertCountEqual(grep(""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
                                                   exact, "rdcfg:1:1:name only"])
 
+    def test_grep_final_carriage_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "target").write_bytes(b"one\r\ntwo\r")
+            out = subprocess.check_output([hay, "--in", "target", ""], cwd=tmp, timeout=5)
+            self.assertEqual(out, b"target:1:1:one\ntarget:2:1:two\r\n")
+            with self.session("--in", "target", "-esj", cwd=tmp) as child:
+                hits = self.session_pages(child, 1, r"\r$")[-1]["results"]
+                self.assertEqual([(h["line"], h["column"], h["text"]) for h in hits], [(2, 4, "two\r")])
+
     def test_grep_picker(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("first\n  readConfig(value)\n")

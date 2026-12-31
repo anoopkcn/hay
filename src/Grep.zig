@@ -398,18 +398,17 @@ fn Readers(comptime Sink: type) type {
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
             if (std.mem.findScalar(u8, bytes[0..n], 0) != null or !std.unicode.utf8ValidateSlice(bytes[0..n])) return;
             var len = n;
-            if (bytes[n - 1] != '\n') {
-                bytes[n] = '\n';
-                len += 1;
-            }
-            if (std.mem.findScalar(u8, bytes[0..len], '\r') != null) {
-                var j: usize = 0;
-                for (bytes[0..len]) |c| {
-                    if (c == '\n' and j > 0 and bytes[j - 1] == '\r') j -= 1;
-                    bytes[j] = c;
-                    j += 1;
+            if (std.mem.findScalar(u8, bytes[0..n], '\r') != null) {
+                len = 0;
+                for (bytes[0..n]) |c| {
+                    if (c == '\n' and len > 0 and bytes[len - 1] == '\r') len -= 1;
+                    bytes[len] = c;
+                    len += 1;
                 }
-                len = j;
+            }
+            if (bytes[len - 1] != '\n') {
+                bytes[len] = '\n';
+                len += 1;
             }
             if (scoring) return pool.sink.scoreFile(state, path, bytes[0..len]);
             if (Sink == *Filter) return pool.sink.consume(state, path, bytes[0..len]);
