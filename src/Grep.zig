@@ -107,7 +107,10 @@ fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
     }
     const i = g.by_path.get(path) orelse return false;
     const file = &g.files.items[i];
-    if (!std.meta.eql(file.stamp, stamp)) return false;
+    if (!std.meta.eql(file.stamp, stamp)) {
+        g.retire(file);
+        return false;
+    }
     file.seen = true;
     return true;
 }
@@ -116,6 +119,15 @@ const bytes_per_line = @sizeOf(u32) + 2 * @sizeOf(u64);
 
 fn cacheCost(data: []const u8, count: u64) usize {
     return data.len + bytes_per_line * count;
+}
+
+fn retire(g: *Grep, file: *File) void {
+    file.live = false;
+    _ = g.by_path.remove(file.path);
+    g.store.retire(file.first, file.count);
+    const cost = cacheCost(file.data, file.count);
+    g.used.store(g.used.raw - cost, .monotonic);
+    g.garbage += cost;
 }
 
 fn deferFile(g: *Grep, path: []const u8, stamp: Stamp, cost: usize) !void {
@@ -181,13 +193,14 @@ pub fn load(g: *Grep, source: Source) !void {
 pub fn refresh(g: *Grep, source: Source) !bool {
     const gpa = g.store.gpa;
     const before = g.files.items.len;
+    const garbage = g.garbage;
     g.overflow_changed = false;
     for (g.overflow.values()) |*file| file.seen = false;
     for (g.files.items) |*file| file.seen = false;
     g.refreshing = true;
     defer g.refreshing = false;
     try g.load(source);
-    var changed = g.overflow_changed or before != g.files.items.len;
+    var changed = g.overflow_changed or before != g.files.items.len or garbage != g.garbage;
     var remaining = g.overflow.count();
     while (remaining > 0) {
         remaining -= 1;
@@ -197,15 +210,12 @@ pub fn refresh(g: *Grep, source: Source) !bool {
         gpa.free(path);
         changed = true;
     }
-    for (g.files.items[0..before], 0..) |*file, i| {
+    for (g.files.items[0..before]) |*file| {
         if (!file.live or file.seen) continue;
-        file.live = false;
-        if (g.by_path.get(file.path) == i) _ = g.by_path.remove(file.path);
-        g.store.retire(file.first, file.count);
-        g.garbage += cacheCost(file.data, file.count);
+        g.retire(file);
         changed = true;
     }
-    if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.overflow.count() != 0)) {
+    if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.garbage > g.options.memory - g.used.raw or g.overflow.count() != 0)) {
         var store: Store = try .init(gpa);
         errdefer store.deinit();
         var fresh: Grep = .{ .store = &store, .io = g.io, .options = g.options };

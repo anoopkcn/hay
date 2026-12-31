@@ -844,6 +844,23 @@ class Cli(unittest.TestCase):
                         self.assertCountEqual([hit["path"] for hit in hits], paths)
                         self.assertCountEqual(opens(), paths if seq == 1 else uncached)
 
+    def test_grep_refresh_reuses_the_replaced_files_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            path.write_text("row\n" * 30000 + "first\n")
+            with self.session("-sj", "-m", "1", cwd=tmp) as child:
+                def search(seq, query, refresh=False):
+                    page = self.session_pages(child, seq, query, mode="grep", literal=True, refresh=refresh)[-1]
+                    return [hit["text"] for hit in page["results"]]
+
+                self.assertEqual(search(1, "first"), ["first"])
+                path.write_text("row\n" * 30000 + "second\n")
+                self.assertEqual(search(2, "second", True), ["second"])
+                path.write_text("third\n")
+                self.assertEqual(search(3, "econd"), ["second"])
+                self.assertEqual(search(4, "third", True), ["third"])
+                self.assertEqual(search(5, "second"), [])
+
     def test_grep_rereads_files_outside_the_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")
