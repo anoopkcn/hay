@@ -4,26 +4,120 @@ const Block = @Vector(width, u8);
 pub const neon_masks = @import("builtin").cpu.arch == .aarch64 and width == 16;
 
 pub const Plan = struct {
-    const sample_interval = 256 << 10;
-    selected: Choices = undefined,
-    remaining: usize = 0,
+    const window = 4096;
+    const sample_size = 1024;
+    const pair_vectors = if (width >= 32) 8 else 4;
 
-    fn choose(p: *Plan, data: []const u8, text: []const u8, fold: bool) ?*const Choices {
-        if (text.len < 3 or text.len > Choices.max_len) return null;
-        if (p.remaining != 0 and p.selected.check_count != 0) {
-            const previous = p.selected.texts[0][0..p.selected.len];
-            const same = if (fold) std.ascii.eqlIgnoreCase(previous, text) else std.mem.eql(u8, previous, text);
-            if (!same) p.remaining = 0;
+    offsets: [Choices.max_checks - 1]u8 = undefined,
+    count: u8 = 0,
+    progress: usize = 0,
+    resume_at: usize = 0,
+    len: usize = 0,
+
+    pub fn begin(p: *Plan, data: []const u8, text: []const u8) ?*Plan {
+        if (text.len < 3 or text.len > Choices.max_len or data.len < window) return null;
+        p.* = .{ .len = text.len };
+        return p;
+    }
+
+    fn endsRejectAll(sample: *const [sample_size]u8, text: []const u8, comptime fold: bool) bool {
+        const last = text.len - 1;
+        var pos: usize = 0;
+        while (pos + width + last <= sample.len) : (pos += width) {
+            const heads = matchesByte(sample[pos..][0..width].*, text[0], fold);
+            const tails = matchesByte(sample[pos + last ..][0..width].*, text[last], fold);
+            if (@reduce(.Or, heads & tails)) return false;
         }
-        if (p.remaining == 0) {
-            if (data.len < 4096) return null;
-            p.selected = .{ .len = text.len };
-            p.selected.add(text, fold);
-            p.selected.selectBytes(data[0..@min(sample_interval, data.len)], fold);
-            p.remaining = sample_interval;
+        return true;
+    }
+
+    noinline fn learn(p: *Plan, remaining: []const u8, text: []const u8, comptime fold: bool) void {
+        const last = text.len - 1;
+        var j = last;
+        while (j > 0 and equal(remaining[j..][0..1], text[j..][0..1], fold)) j -= 1;
+        std.debug.assert(j != 0);
+        if (p.count == 1 and j == last and endsRejectAll(remaining[0..sample_size], text, fold)) {
+            p.offsets[0] = @intCast(last);
+        } else {
+            p.offsets[p.count] = @intCast(j);
+            p.count += 1;
         }
-        p.remaining -|= data.len;
-        return if (p.selected.check_count != 0) &p.selected else null;
+        p.resume_at = @intFromPtr(remaining.ptr) +| window;
+        p.progress = 0;
+    }
+
+    pub fn scan(p: *Plan, data: []const u8, text: []const u8, fold: bool) ?usize {
+        if (p.len == 0 or text.len != p.len) return first(data, text, fold);
+        switch (p.count) {
+            inline 0...Choices.max_checks - 1 => |learned| return switch (fold) {
+                inline else => |f| p.run(data, text, f, learned),
+            },
+            else => unreachable,
+        }
+    }
+
+    noinline fn run(p: *Plan, data: []const u8, text: []const u8, comptime fold: bool, comptime learned: usize) ?usize {
+        if (text.len > data.len) return null;
+        const credit = switch (learned) {
+            0 => 512,
+            1 => 256,
+            2, 3 => 128,
+            else => 0,
+        };
+        const vectors = if (learned < 2) pair_vectors else 4;
+        const starts = data.len - text.len + 1;
+        const gap = if (learned == 0) text.len - 1 else p.offsets[0];
+        const right = data.ptr + gap;
+        const head = text[0];
+        const tail = text[gap];
+        var progress = p.progress;
+        var pos: usize = 0;
+        while (pos + vectors * width <= starts) : (pos += vectors * width) {
+            const a = data.ptr + pos;
+            const b = right + pos;
+            var hits: [vectors]@Vector(width, bool) = undefined;
+            inline for (0..vectors) |i| {
+                const off = i * width;
+                hits[i] = matchesByte((a + off)[0..width].*, head, fold) & matchesByte((b + off)[0..width].*, tail, fold);
+                inline for (1..@max(learned, 1)) |j| {
+                    const offset = p.offsets[j];
+                    hits[i] &= matchesByte((a + off + offset)[0..width].*, text[offset], fold);
+                }
+            }
+            var any = (hits[0] | hits[1]) | (hits[2] | hits[3]);
+            if (vectors == 8) any |= (hits[4] | hits[5]) | (hits[6] | hits[7]);
+            if (!@reduce(.Or, any)) {
+                @branchHint(.likely);
+                continue;
+            }
+            inline for (0..vectors / 4) |j| {
+                const base = j * 4;
+                const join = std.simd.join;
+                const lanes = join(join(hits[base], hits[base + 1]), join(hits[base + 2], hits[base + 3]));
+                var mask: @Int(.unsigned, 4 * width) = if (neon_masks) mask64(lanes) else @bitCast(lanes);
+                while (mask != 0) : (mask &= mask - 1) {
+                    const at = pos + base * width + @ctz(mask);
+                    const same = if (learned == 0)
+                        equal(data[at + 1 ..][0 .. text.len - 2], text[1 .. text.len - 1], fold)
+                    else
+                        equal(data[at..][0..text.len], text, fold);
+                    if (same) {
+                        if (credit != 0) p.progress = progress;
+                        return at;
+                    }
+                    if (credit != 0) {
+                        const address = @intFromPtr(data.ptr + at);
+                        if (learned != 0 and address < p.resume_at) continue;
+                        progress = @max(progress, address -| window) +| credit;
+                        if (progress >= address and data.len - at >= sample_size) {
+                            p.learn(data[at..], text, fold);
+                            return at + 1 + (p.scan(data[at + 1 ..], text, fold) orelse return null);
+                        }
+                    }
+                }
+            }
+        }
+        return pos + (first(data[pos..], text, fold) orelse return null);
     }
 
     pub fn lines(p: *Plan, data: []const u8, text: []const u8, ignore_case: bool) Lines {
@@ -31,13 +125,13 @@ pub const Plan = struct {
             .data = data,
             .text = text,
             .fold = ignore_case,
-            .probe = p.choose(data, text, ignore_case),
+            .plan = p.begin(data, text),
         };
     }
 
     pub fn find(p: *Plan, data: []const u8, text: []const u8, ignore_case: bool) ?usize {
-        if (p.choose(data, text, ignore_case)) |probe| return probe.find(data, ignore_case);
-        return first(data, text, ignore_case);
+        const it = p.lines(data, text, ignore_case);
+        return it.locate(data);
     }
 };
 
@@ -45,7 +139,8 @@ pub const Lines = struct {
     data: []const u8,
     text: []const u8,
     fold: bool,
-    probe: ?*const Choices,
+    probe: ?*const Choices = null,
+    plan: ?*Plan = null,
     start: usize = 0,
     end: usize = 0,
     column: usize = 0,
@@ -53,6 +148,7 @@ pub const Lines = struct {
     consecutive: u8 = 0,
 
     pub fn locate(it: *const Lines, bytes: []const u8) ?usize {
+        if (it.plan) |p| return p.scan(bytes, it.text, it.fold);
         if (it.probe) |p| return p.find(bytes, it.fold);
         return first(bytes, it.text, it.fold);
     }
@@ -882,12 +978,12 @@ test "numbered blocks keep offsets through sparse dense and folded matches" {
     try std.testing.expect(it.nextNumbered() == null);
 }
 
-test "a sampled plan can reject frequent endpoints and accept a new query" {
+test "a plan can learn from frequent misses and accept a new query" {
     const sample: [8192]u8 = @splat('a');
     var plan: Plan = .{};
     const text = "aaaaaaaZaaaaaaa";
     try std.testing.expectEqual(null, plan.find(&sample, text, false));
-    try std.testing.expect(plan.selected.check_count != 0);
+    try std.testing.expect(plan.count != 0);
     try std.testing.expectEqual(3, plan.find("aaa" ++ text, text, false));
     try std.testing.expectEqual(1, plan.find("xAbCd", "abcd", true));
 }
@@ -968,4 +1064,137 @@ test "a sampled shared trigram still verifies every alternative including its fi
     c.selectBytes(std.mem.asBytes(&common), true);
     try std.testing.expectEqual(0, c.anchor);
     try std.testing.expectEqual(0, c.check_count);
+}
+
+test "the first real match can overlap the rejection that changes the plan" {
+    var data: [8192]u8 = @splat('a');
+    var plan: Plan = .{};
+    for (0..Plan.pair_vectors * width) |pad| {
+        @memset(data[0..pad], '.');
+        data[pad + 11] = 'X';
+        try std.testing.expectEqual(pad + 10, plan.find(&data, "aXaa", false));
+        try std.testing.expectEqual(1, plan.count);
+        try std.testing.expectEqual(pad + 10, plan.find(&data, "AxAA", true));
+        try std.testing.expectEqual(1, plan.count);
+        data[pad + 11] = 'a';
+    }
+}
+
+test "a changing mismatch can activate every byte check" {
+    var blocks: [5][1024][8]u8 = .{
+        @splat("axcde..\n".*),
+        @splat("abxde..\n".*),
+        @splat("abcxe..\n".*),
+        @splat("abcdx..\n".*),
+        @splat("axcde..\n".*),
+    };
+    const data = std.mem.asBytes(&blocks);
+    var plan: Plan = .{};
+    try std.testing.expectEqual(null, plan.find(data, "abcde", false));
+    try std.testing.expectEqual(Choices.max_checks - 1, plan.count);
+    @memcpy(data[data.len - 6 ..][0..5], "AbCdE");
+    try std.testing.expectEqual(data.len - 6, plan.find(data, "abcde", true));
+    try std.testing.expectEqual(null, plan.find(data, "abcde", false));
+}
+
+test "a short burst of failures does not keep adding checks" {
+    const burst: [128][32]u8 = @splat("aXcde..\nabXde..\nabcXe..\nabcdX..\n".*);
+    const quiet: [8192]u8 = @splat('.');
+    const data = std.mem.asBytes(&burst) ++ &quiet ++ "abcde";
+    var plan: Plan = .{};
+    try std.testing.expectEqual(data.len - 5, plan.find(data, "abcde", false));
+    try std.testing.expectEqual(1, plan.count);
+}
+
+test "a poor replacement can restore the last byte once and still add checks later" {
+    const prefix: [256][8]u8 = @splat("aXcde..\n".*);
+    const changed: [1024][8]u8 = @splat("abcdX..\n".*);
+    const data = std.mem.asBytes(&prefix) ++ std.mem.asBytes(&changed);
+    var plan: Plan = .{};
+    for ([_]bool{ false, true }) |fold| {
+        const text = if (fold) "AbCdE" else "abcde";
+        try std.testing.expectEqual(null, plan.find(data, text, fold));
+        try std.testing.expectEqual(1, plan.count);
+        try std.testing.expectEqual(4, plan.offsets[0]);
+
+        const again = data ++ std.mem.asBytes(&prefix) ++ "abcde";
+        try std.testing.expectEqual(again.len - 5, plan.find(again, text, fold));
+        try std.testing.expectEqual(2, plan.count);
+        try std.testing.expectEqualSlices(u8, &.{ 4, 1 }, plan.offsets[0..2]);
+    }
+}
+
+test "retain both checks when neither pair rejects enough candidates" {
+    const rows: [1024][16]u8 = @splat("aXcde..\nabcdX..\n".*);
+    const data = std.mem.asBytes(&rows) ++ "abcde";
+    var plan: Plan = .{};
+    try std.testing.expectEqual(data.len - 5, plan.find(data, "abcde", false));
+    try std.testing.expectEqual(2, plan.count);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 4 }, plan.offsets[0..2]);
+}
+
+test "adaptive search matches direct search on binary and folded inputs" {
+    var random = std.Random.DefaultPrng.init(4250);
+    const rand = random.random();
+    var input: [8192 + width * 4]u8 = undefined;
+    var pattern: [Choices.max_len + 1]u8 = undefined;
+    for (0..400) |i| {
+        const text = pattern[0 .. 1 + i % pattern.len];
+        const data = input[0 .. 4095 + rand.uintLessThan(usize, input.len - 4094)];
+        const fold = i % 2 == 0;
+        const alphabet = "aA\x00\xffzZ";
+        for (text) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        for (data) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        if (i % 3 != 0) {
+            const pos = if (i % 3 == 1) data.len - text.len else rand.uintLessThan(usize, data.len - text.len + 1);
+            @memcpy(data[pos..][0..text.len], text);
+        }
+        var plan: Plan = .{};
+        const expected = if (fold) std.ascii.findIgnoreCase(data, text) else std.mem.find(u8, data, text);
+        try std.testing.expectEqual(expected, plan.find(data, text, fold));
+    }
+}
+
+test "sparse failures stay cheap and a late burst can still change the plan" {
+    var data: [96 << 10]u8 = @splat('.');
+    const pattern = "abcde";
+    var plan: Plan = .{};
+    for (0..data.len / 1024) |i| @memcpy(data[i * 1024 ..][0..5], "abXde");
+    try std.testing.expectEqual(null, plan.find(&data, pattern, false));
+    try std.testing.expectEqual(0, plan.count);
+    for (0..1024) |i| @memcpy(data[(64 << 10) + i * 16 ..][0..5], "abcXe");
+    @memcpy(data[data.len - 5 ..], pattern);
+    try std.testing.expectEqual(data.len - 5, plan.find(&data, pattern, false));
+    try std.testing.expect(plan.count != 0);
+}
+
+test "matching lines preserve evidence of earlier failures" {
+    const row = "abcXe.....abcXe.....abcXe.....abcXe.....abcde\n";
+    const rows: [256][row.len]u8 = @splat(row.*);
+    var plan: Plan = .{};
+    var lines = plan.lines(std.mem.asBytes(&rows), "abcde", false);
+    for (1..rows.len + 1) |n| {
+        try std.testing.expectEqualStrings(row[0 .. row.len - 1], lines.nextNumbered().?);
+        try std.testing.expectEqual(n, lines.number);
+        try std.testing.expectEqual(40, lines.column);
+    }
+    try std.testing.expectEqual(null, lines.nextNumbered());
+    try std.testing.expectEqual(1, plan.count);
+}
+
+test "short literals match across the last full vector group" {
+    const group_len = Plan.pair_vectors * width;
+    var buffer: [Plan.window + group_len + Choices.max_len]u8 = undefined;
+    const pattern = "aBCDefgHIjkLmnoa";
+    var plan: Plan = .{};
+    for (3..pattern.len + 1) |len| {
+        const text = pattern[0..len];
+        for (0..group_len + 1) |extra| {
+            const data = buffer[0 .. Plan.window + len - 1 + extra];
+            @memset(data, '.');
+            @memcpy(data[data.len - len ..], text);
+            try std.testing.expectEqual(data.len - len, plan.find(data, text, false));
+            try std.testing.expectEqual(data.len - len, plan.find(data, text, true));
+        }
+    }
 }
