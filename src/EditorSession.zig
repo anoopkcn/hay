@@ -129,10 +129,21 @@ const Contents = struct {
     stale: bool = false,
     initial: bool = true,
     next_mask: usize = 0,
+    stop_scoring: std.atomic.Value(bool) = .init(false),
+    first_hits: ?[]Page.Item = null,
+
+    fn discardHits(c: *Contents) void {
+        const hits = c.first_hits orelse return;
+        const gpa = c.index.store.gpa;
+        for (hits) |item| gpa.free(item.owned.?);
+        gpa.free(hits);
+        c.first_hits = null;
+    }
 
     fn finish(c: *Contents, io: Io) void {
         c.loader.?.await(io);
         c.loader = null;
+        if (c.stop_scoring.load(.acquire)) c.discardHits();
         if (c.borrowed_paths) |*paths| paths.deinit();
         c.borrowed_paths = null;
         c.initial = false;
@@ -142,6 +153,7 @@ const Contents = struct {
 
     fn deinit(c: *Contents, io: Io) void {
         if (c.loader != null) c.finish(io);
+        c.discardHits();
         c.grep.deinit();
         c.index.deinit();
     }
@@ -251,9 +263,27 @@ fn finishScan(s: *EditorSession) void {
     previous.deinit();
 }
 
-fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source) void {
+fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const Command) !void {
+    var program: match.Regex = undefined;
+    const query = try cmd.matching.parse(cmd.text[0..cmd.len], &program);
+    if (query.isEmpty()) return c.grep.load(source);
+    if (query.regex != null) program.canceled = &c.stop_scoring;
+    var page: Page = .{
+        .gpa = s.gpa,
+        .io = s.io,
+        .query = &query,
+        .limit = cmd.limit,
+        .canceled = &c.stop_scoring,
+        .cache = &c.grep,
+    };
+    errdefer page.deinit();
+    try Grep.scan(s.gpa, s.io, source, c.grep.options.max_file_size, &page, null);
+    c.first_hits = try s.gpa.dupe(Page.Item, page.items[0..page.len]);
+}
+
+fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: Command) void {
     if (c.initial) {
-        c.grep.load(source) catch |err| return s.post(.{ .failed = err });
+        s.loadInitial(c, source, &cmd) catch |err| return s.post(.{ .failed = err });
         s.post(.{ .contents_ready = false });
     } else {
         const changed = c.grep.refresh(source) catch |err| return s.post(.{ .failed = err });
@@ -291,9 +321,13 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
     }
     const c = &s.contents.?;
     c.stale = false;
-    const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .snapshot = s.files.store.chunkSlice() };
-    c.loader = try s.io.concurrent(loadContents, .{ s, c, source });
+    if (cmd.grep_options.memory == 0) return &c.index;
+    c.loader = try s.io.concurrent(loadContents, .{ s, c, s.contentSource(), cmd.* });
     return null;
+}
+
+fn contentSource(s: *EditorSession) Grep.Source {
+    return if (s.root.dir == null) .{ .tree = s.root } else .{ .snapshot = s.files.store.chunkSlice() };
 }
 
 fn read(s: *EditorSession) void {
@@ -342,6 +376,9 @@ fn loop(s: *EditorSession) !void {
             },
             .progress => if (current == null or !current.?.matching.content) continue,
             .request => |cmd| {
+                if (s.contents) |*c| {
+                    if (c.loader == null) c.discardHits() else c.stop_scoring.store(true, .release);
+                }
                 current = cmd;
                 parsed = null;
                 refresh = refresh or cmd.refresh;
@@ -462,11 +499,18 @@ fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query,
 
 fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer) !bool {
     const grep = &contents.grep;
+    defer if (contents.loader == null) contents.discardHits();
+    var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
+    defer page.deinit();
+    const matcher = &contents.index.session.searcher.workers[0].matcher;
+    if (grep.options.memory == 0) {
+        try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options.max_file_size, &page, &s.canceled);
+        if (!s.canceled.load(.acquire)) try page.write(matcher, out);
+        return false;
+    }
     const text = cmd.text[0..cmd.len];
     const result = try contents.index.session.search(text, query, cmd.limit, &s.canceled) orelse return false;
     if (contents.loader != null and result.hits.len == 0) return false;
-    var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
-    defer page.deinit();
     for (result.hits) |hit| {
         page.items[page.len] = .{
             .loc = grep.location(hit.line()),
@@ -475,10 +519,17 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         };
         page.len += 1;
     }
-    const matcher = &contents.index.session.searcher.workers[0].matcher;
     page.updateFloor();
+    if (contents.loader != null and page.full()) contents.stop_scoring.store(true, .release);
     const needs_overflow = contents.loader == null and !page.full() and grep.overflow.count() != 0;
-    if (needs_overflow) {
+    if (needs_overflow and contents.first_hits != null) {
+        for (contents.first_hits.?) |hit| {
+            const pos = page.position(hit) orelse break;
+            var borrowed = hit;
+            borrowed.owned = null;
+            page.insert(pos, borrowed);
+        }
+    } else if (needs_overflow) {
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
             defer partial.deinit();
@@ -509,6 +560,7 @@ const Page = struct {
     gpa: Allocator,
     io: Io,
     canceled: *const std.atomic.Value(bool),
+    cache: ?*Grep = null,
     query: *const match.Query,
     limit: usize,
     items: [Session.page_size]Item = undefined,
@@ -533,6 +585,23 @@ const Page = struct {
 
     fn updateFloor(p: *Page) void {
         if (p.len == p.limit) p.floor.store(if (p.query.isRanked()) p.items[p.len - 1].rank() else 1, .monotonic);
+    }
+
+    fn position(p: *const Page, hit: Item) ?usize {
+        var pos = p.len;
+        if (p.query.isRanked()) {
+            while (pos != 0 and hit.rank() > p.items[pos - 1].rank()) pos -= 1;
+        }
+        return if (pos == p.limit) null else pos;
+    }
+
+    fn insert(p: *Page, pos: usize, hit: Item) void {
+        if (p.len == p.limit) {
+            if (p.items[p.len - 1].owned) |old| p.gpa.free(old);
+        } else p.len += 1;
+        @memmove(p.items[pos + 1 .. p.len], p.items[pos .. p.len - 1]);
+        p.items[pos] = hit;
+        p.updateFloor();
     }
 
     pub fn scoreFile(p: *Page, state: *State, path: []const u8, data: []const u8) !void {
@@ -560,21 +629,12 @@ const Page = struct {
             if (p.query.isRanked() and hit.rank() <= p.floor.load(.monotonic)) continue;
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
-            var pos = p.len;
-            if (p.query.isRanked()) {
-                while (pos != 0 and hit.rank() > p.items[pos - 1].rank()) pos -= 1;
-                if (pos == p.limit) continue;
-            } else if (pos == p.limit) return;
+            const pos = p.position(hit) orelse continue;
             const owned = try std.mem.concat(p.gpa, u8, &.{ path, line });
             hit.owned = owned;
             hit.loc.path = owned[0..path.len];
             hit.text = owned[path.len..];
-            if (p.len == p.limit) {
-                if (p.items[p.len - 1].owned) |old| p.gpa.free(old);
-            } else p.len += 1;
-            @memmove(p.items[pos + 1 .. p.len], p.items[pos .. p.len - 1]);
-            p.items[pos] = hit;
-            p.updateFloor();
+            p.insert(pos, hit);
             if (p.full()) return;
         }
     }

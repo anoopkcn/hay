@@ -807,6 +807,43 @@ class Cli(unittest.TestCase):
                         if child.poll() is None:
                             child.kill()
 
+    @unittest.skipUnless(sys.platform == "linux", "requires inotify")
+    def test_initial_grep_opens_each_file_once(self):
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "small").write_text("needle\n")
+            (root / "dense").write_text("x\n" * 50000 + "needle\n")
+            (root / "large").write_text("x" * (1 << 20) + "\nneedle\n")
+            fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            self.assertGreaterEqual(fd, 0)
+            self.addCleanup(os.close, fd)
+            self.assertGreaterEqual(libc.inotify_add_watch(fd, os.fsencode(root), 0x20 | 0x10), 0)
+
+            def opens():
+                names = []
+                while True:
+                    try:
+                        data = os.read(fd, 4096)
+                    except BlockingIOError:
+                        return names
+                    i = 0
+                    while i < len(data):
+                        _, mask, _, size = struct.unpack_from("iIII", data, i)
+                        if mask == 0x20:
+                            names.append(os.fsdecode(data[i + 16:i + 16 + size].rstrip(b"\0")))
+                        i += 16 + size
+
+            paths = ["small", "dense", "large"]
+            for budget, uncached in ((0, paths), (1, ["dense", "large"]), (4, [])):
+                with self.subTest(budget=budget), self.session("-sjHI", "-S", "2000000", "-m", str(budget), cwd=tmp) as child:
+                    for seq in (1, 2):
+                        hits = self.session_pages(child, seq, "needle$", mode="grep", regex=True)[-1]["results"]
+                        self.assertCountEqual([hit["path"] for hit in hits], paths)
+                        self.assertCountEqual(opens(), paths if seq == 1 else uncached)
+
     def test_grep_rereads_files_outside_the_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")

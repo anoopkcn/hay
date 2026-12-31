@@ -138,7 +138,7 @@ fn deferRead(g: *Grep, path: []const u8, stamp: Stamp) !bool {
     return true;
 }
 
-fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *Store.FileIndex) !void {
+fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *Store.FileIndex) !bool {
     const limit = (g.options.memory -| data.len) / bytes_per_line;
     const count = try index.split(g.store.gpa, data, limit);
     var announce = false;
@@ -146,7 +146,10 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *S
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     const cost = cacheCost(data, count);
-    if (cost > g.options.memory -| g.used.raw) return g.deferFile(path, stamp, cost);
+    if (cost > g.options.memory -| g.used.raw) {
+        try g.deferFile(path, stamp, cost);
+        return false;
+    }
     try g.add(path, stamp, data, count, index);
     if (g.progress != null) {
         const now = Io.Timestamp.now(g.io, .awake).nanoseconds;
@@ -155,6 +158,7 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *S
             announce = true;
         }
     }
+    return true;
 }
 
 fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, index: ?*Store.FileIndex) !void {
@@ -234,6 +238,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .gpa = gpa,
         .io = io,
         .sink = sink,
+        .cache = if (@TypeOf(sink) == *Grep) sink else if (Pool.scoring) sink.cache else null,
         .max_size = max_size,
         .jobs = .init(&queue),
         .source = source,
@@ -280,6 +285,7 @@ fn Readers(comptime Sink: type) type {
         gpa: Allocator,
         io: Io,
         sink: Sink,
+        cache: ?*Grep,
         max_size: usize,
         jobs: Io.Queue([]const u8),
         source: Source,
@@ -503,7 +509,7 @@ fn Readers(comptime Sink: type) type {
         };
 
         fn stopped(pool: *Pool) bool {
-            if (scoring and pool.sink.full()) return true;
+            if (scoring and pool.cache == null and pool.sink.full()) return true;
             return if (pool.canceled) |flag| flag.load(.monotonic) else false;
         }
 
@@ -597,10 +603,14 @@ fn Readers(comptime Sink: type) type {
         fn read(pool: *Pool, path: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const state = &worker.state;
-            if (Sink == *Grep and pool.sink.refreshing) {
-                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
-                if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
-                if (pool.sink.keep(path, .from(stat))) return;
+            const score = scoring and !pool.sink.full() and !pool.sink.canceled.load(.monotonic);
+            if (pool.cache) |cache| {
+                if (cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)) {
+                    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
+                    if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+                    if (cache.refreshing and cache.keep(path, .from(stat))) return;
+                    if (!score and try cache.deferRead(path, .from(stat))) return;
+                }
             }
             const handle = std.posix.openat(Io.Dir.cwd().handle, path, .{
                 .ACCMODE = .RDONLY,
@@ -613,13 +623,14 @@ fn Readers(comptime Sink: type) type {
             defer file.close(io);
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
-            if (Sink == *Grep and try pool.sink.deferRead(path, .from(stat))) return;
+            const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
+            if (Sink != *Filter and !score and !cacheable) return;
             if (pool.source == .tree and stat.size >= 128 << 10 and pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
-            const direct = Sink == *Grep and stat.size >= 1 << 20;
+            const direct = cacheable and stat.size >= 1 << 20;
             var owned: std.ArrayList(u8) = if (direct) try worker.index.allocate(stat.size) else undefined;
             defer if (direct) worker.index.release();
             const buffer = if (direct) &owned else &worker.buffer;
@@ -629,9 +640,9 @@ fn Readers(comptime Sink: type) type {
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
             const info = text.inspect(buffer.items, false) orelse return;
             const data = text.normalize(buffer, info.cr);
-            if (scoring) return pool.sink.scoreFile(state, path, data);
             if (Sink == *Filter) return pool.sink.consume(state, path, data, 0);
-            try pool.sink.consume(path, .from(stat), data, &worker.index);
+            if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;
+            if (scoring and score) try pool.sink.scoreFile(state, path, data);
         }
     };
 }
