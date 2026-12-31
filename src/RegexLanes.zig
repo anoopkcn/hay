@@ -198,14 +198,20 @@ fn target(m: *const Regex.Matcher, row: usize, column: usize) u16 {
 }
 
 fn split(l: *Lanes, data: []const u8, pos: usize) usize {
-    const span = @min(max_span, (data.len - pos) / count);
+    var cursor = pos;
     l.starts[0] = pos;
-    for (l.starts[1..], 1..) |*start, i| start.* = std.mem.findScalarPos(u8, data, pos + i * span - 1, '\n').? + 1;
-    return l.starts[count];
+    for (l.starts[1..], 0..) |*start, i| {
+        if (cursor < data.len) {
+            const span = std.math.clamp((data.len - cursor) / (count - i), 1, max_span);
+            cursor = std.mem.findScalarPos(u8, data, cursor + span - 1, '\n').? + 1;
+        }
+        start.* = cursor;
+    }
+    return cursor;
 }
 
 fn run(l: *Lanes, data: []const u8) void {
-    var shortest: usize = std.math.maxInt(usize);
+    var shortest: usize = std.math.maxInt(u16);
     for (l.starts[0..count], l.starts[1..]) |start, end| shortest = @min(shortest, end - start);
     const table = &l.table;
     var state: [count]usize = @splat(0);
@@ -225,8 +231,11 @@ fn run(l: *Lanes, data: []const u8) void {
     }
     for (&state, 0..) |*s, k| {
         const len = l.starts[k + 1] - l.starts[k];
-        if (len > std.math.maxInt(u16)) s.* = sink;
-        for (shortest..@min(len, std.math.maxInt(u16))) |i| {
+        if (len > std.math.maxInt(u16) or s.* == sink) {
+            l.sunk[k] = true;
+            continue;
+        }
+        for (shortest..len) |i| {
             s.* = table[s.* + from[k][i]];
             if (s.* == hit) l.record(k, i);
         }
@@ -237,4 +246,27 @@ fn run(l: *Lanes, data: []const u8) void {
 fn record(l: *Lanes, lane: usize, i: usize) void {
     l.ends[lane][l.found[lane]] = @intCast(i);
     l.found[lane] += 1;
+}
+
+test "each lane starts after the preceding long line" {
+    const stride = 2 * max_span;
+    var data: [count * stride]u8 = @splat('a');
+    for (1..count + 1) |i| data[i * stride - 1] = '\n';
+    var lanes: Lanes = undefined;
+    try std.testing.expectEqual(data.len, lanes.split(&data, 0));
+    for (lanes.starts, 0..) |start, i| try std.testing.expectEqual(i * stride, start);
+}
+
+test "lanes fall back when a line ending cannot fit in a match offset" {
+    const stride = std.math.maxInt(u16) + 2;
+    const data = try std.testing.allocator.alloc(u8, count * stride);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'a');
+    for (1..count + 1) |i| data[i * stride - 1] = '\n';
+    var lanes: Lanes = undefined;
+    @memset(&lanes.table, 0);
+    lanes.table['\n'] = hit;
+    try std.testing.expectEqual(data.len, lanes.split(data, 0));
+    lanes.run(data);
+    for (lanes.sunk) |sunk| try std.testing.expect(sunk);
 }
