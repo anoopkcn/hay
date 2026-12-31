@@ -129,17 +129,13 @@ pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, option
 pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
     if (text.len == 0) return 0;
     if (text.len > line.len) return null;
-    if (text.len > TwoWay.limit) {
-        const pattern = TwoWay.init(text, ignore_case);
-        return pattern.searchFrom(line, text, ignore_case, 0);
-    }
     return switch (ignore_case) {
         inline else => |fold| find(line, text, fold),
     };
 }
 
 const TwoWay = struct {
-    const limit = 64;
+    const limit = Choices.max_len;
     cut: usize = 0,
     period: usize = 1,
     overlap: usize = 0,
@@ -564,6 +560,7 @@ fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize
     const len = if (@TypeOf(needle) == *const Alternatives) Alternatives.word_size else needle.text.len;
     if (len > bytes.len) return null;
     const starts = bytes.len - len + 1;
+    var checked: usize = 0;
     var pos: usize = 0;
     while (pos + 4 * width <= starts) : (pos += 4 * width) {
         const at = bytes.ptr + pos;
@@ -573,7 +570,17 @@ fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize
         const d = candidates(at + 3 * width, needle, ignore_case);
         if (!@reduce(.Or, (a | b) | (c | d))) continue;
         const join = std.simd.join;
-        if (verify(bytes, pos, join(join(a, b), join(c, d)), needle, ignore_case)) |found| return found;
+        const hits = join(join(a, b), join(c, d));
+        if (verify(bytes, pos, hits, needle, ignore_case)) |found| return found;
+        if (@TypeOf(needle) == Needle(1, 1) and len > TwoWay.limit) {
+            const mask: @Int(.unsigned, 4 * width) = @bitCast(hits);
+            checked +|= @as(usize, @popCount(mask)) *| len;
+            if (checked / 2 > pos +| len) {
+                const pattern = TwoWay.init(needle.text, ignore_case);
+                const offset = pos + 4 * width;
+                return offset + (pattern.searchFrom(bytes[offset..], needle.text, ignore_case, 0) orelse return null);
+            }
+        }
     }
     while (pos + width <= starts) : (pos += width) {
         const hits = candidates(bytes.ptr + pos, needle, ignore_case);
@@ -926,4 +933,23 @@ test "long periodic colored matches merge overlapping spans" {
     var out: Io.Writer = .fixed(&buffer);
     try std.testing.expect(try printMatches(data, text, &out, .{ .color = true, .ignore_case = true }));
     try std.testing.expectEqualStrings("x" ++ Highlight.matched ++ std.mem.asBytes(&lower) ++ Highlight.unmatched ++ "y\n", out.buffered());
+}
+
+test "long SIMD scans preserve offsets when switching to two way search" {
+    var data: [8 * width + 128]u8 = @splat('a');
+    var pattern: [121]u8 = @splat('a');
+    for ([_]usize{ 17, 33, 65, 121 }) |len| {
+        const text = pattern[0..len];
+        text[len / 2] = 'Z';
+        defer text[len / 2] = 'a';
+        try std.testing.expectEqual(null, first(&data, text, false));
+        for (0..data.len - len + 1) |at| {
+            const middle = &data[at + len / 2];
+            defer middle.* = 'a';
+            middle.* = 'Z';
+            try std.testing.expectEqual(at, first(&data, text, false));
+            middle.* = 'z';
+            try std.testing.expectEqual(at, first(&data, text, true));
+        }
+    }
 }
