@@ -103,8 +103,9 @@ const Index = struct {
     recent: [8]Cached = @splat(.{}),
     next: usize = 0,
 
-    fn init(index: *Index, gpa: Allocator, io: Io) !void {
+    fn init(index: *Index, gpa: Allocator, io: Io, thread_limit: ?usize) !void {
         index.* = .{ .store = try .init(gpa), .session = undefined };
+        index.store.thread_limit = thread_limit;
         errdefer index.store.deinit();
         index.session = try .init(gpa, io, &index.store);
     }
@@ -185,7 +186,7 @@ pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: Grep.Optio
         .out = out,
         .events = .init(&buffer),
     };
-    try server.files.init(gpa, io);
+    try server.files.init(gpa, io, source.options.thread_limit);
     defer server.files.deinit();
     defer if (server.contents) |*c| c.deinit(io);
     try server.startScan(source, &server.files.store);
@@ -277,7 +278,7 @@ fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const
         .cache = &c.grep,
     };
     errdefer page.deinit();
-    try Grep.scan(s.gpa, s.io, source, c.grep.options.max_file_size, &page, null);
+    try Grep.scan(s.gpa, s.io, source, c.grep.options, &page, null);
     c.first_hits = try s.gpa.dupe(Page.Item, page.items[0..page.len]);
 }
 
@@ -311,7 +312,7 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
         s.contents = .{ .index = undefined, .grep = undefined };
         const c = &s.contents.?;
         errdefer s.contents = null;
-        try c.index.init(s.gpa, s.io);
+        try c.index.init(s.gpa, s.io, s.root.options.thread_limit);
         c.grep = .{
             .store = &c.index.store,
             .io = s.io,
@@ -387,6 +388,7 @@ fn loop(s: *EditorSession) !void {
         const cmd = if (current) |*c| c else continue;
         if (refresh and s.scanner == null) {
             s.replacement = try .init(s.gpa);
+            s.replacement.?.thread_limit = s.root.options.thread_limit;
             try s.startScan(try s.root.reopen(s.io), &s.replacement.?);
             refresh = false;
         }
@@ -504,7 +506,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
     defer page.deinit();
     const matcher = &contents.index.session.searcher.workers[0].matcher;
     if (grep.options.memory == 0) {
-        try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options.max_file_size, &page, &s.canceled);
+        try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options, &page, &s.canceled);
         if (!s.canceled.load(.acquire)) try page.write(matcher, out);
         return false;
     }
@@ -537,7 +539,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
             try s.reply(cmd.id, false, partial.writer.buffered());
         }
         const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .paths = grep.overflow.keys() };
-        try Grep.scan(s.gpa, s.io, source, grep.options.max_file_size, &page, &s.canceled);
+        try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
     }
     if (s.canceled.load(.acquire)) return false;
     try page.write(matcher, out);

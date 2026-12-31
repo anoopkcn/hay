@@ -328,7 +328,7 @@ fn run(process: runtime.Process) !void {
     defer arena.deinit();
     const args = try process.args.toSlice(arena.allocator());
     var options: Options = .parse(@ptrCast(args));
-    threads.limit = options.threads;
+    options.files.thread_limit = options.threads;
     try options.selectInput(io, args.len == 1);
     const files = try options.openFiles(io);
     search(process, options, files) catch |err| {
@@ -360,7 +360,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         return;
     }
 
-    var config: Grep.Options = .{};
+    var config: Grep.Options = .{ .thread_limit = options.threads };
     config.setLimits(options.max_file_size, options.grep_memory);
     if (options.command == .session) {
         if (options.json) {
@@ -370,6 +370,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
             };
         }
         var store: Store = try .init(gpa);
+        store.thread_limit = options.threads;
         defer store.deinit();
         try files.?.walk(gpa, io, &store);
         var session: Session = try .init(gpa, io, &store);
@@ -390,10 +391,10 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     var program: match.Regex = undefined;
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
     if (options.command == .print and !query.isRanked()) {
-        if (!options.matching.content) return streamFilter(gpa, io, files, &query, &stdout, color_stdout);
+        if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout);
         if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
         var sink: Grep.Filter = .{ .io = io, .out = out, .query = &query, .color = color_stdout };
-        Grep.scan(gpa, io, .{ .tree = files.? }, config.max_file_size, &sink, null) catch |err| switch (err) {
+        Grep.scan(gpa, io, .{ .tree = files.? }, config, &sink, null) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),
             else => |e| return e,
         };
@@ -401,6 +402,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         std.process.exit(if (sink.printed) 0 else exit_no_match);
     }
     var store: Store = try .init(gpa);
+    store.thread_limit = options.threads;
     config.memory = std.math.maxInt(usize);
     var corpus: Grep = .{ .store = &store, .io = io, .options = config };
     const grep = if (options.matching.content) &corpus else null;
@@ -436,7 +438,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         // The store maps a regular file, and loses pages of it when another
         // process cuts the file short. Reading one of those raises this signal.
         watchMappedInput();
-        more_input = !try store.readInitial(io, .stdin(), if (threads.limit == 1) std.math.maxInt(usize) else Searcher.pipe_workers);
+        more_input = !try store.readInitial(io, .stdin(), if (options.threads == 1) std.math.maxInt(usize) else Searcher.pipe_workers);
     }
 
     const printed = filter(gpa, io, &store, grep, &query, out, color_stdout, more_input) catch |err| switch (err) {
@@ -468,6 +470,8 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
 
 const LineFilter = struct {
     const read_size = 64 * 1024;
+
+    thread_limit: ?usize = null,
 
     out: *Io.Writer,
     query: *const match.Query,
@@ -553,7 +557,7 @@ const LineFilter = struct {
 
     fn filterFile(self: *LineFilter, gpa: Allocator, io: Io, len: usize) !void {
         const file = Io.File.stdin();
-        const plan = threads.planFile(io, file, len, self.query, .stdin);
+        const plan = threads.planFile(self.thread_limit, io, file, len, self.query, .stdin);
         if (plan.workers == 0) return;
         const buffers = if (self.color) null else std.heap.page_allocator.alloc(u8, threads.buffer_per_worker * plan.workers) catch return;
         defer if (buffers) |buf| std.heap.page_allocator.free(buf);
@@ -636,7 +640,7 @@ const LineFilter = struct {
         printed: bool = false,
 
         fn start(p: *Stream) void {
-            const count = threads.count(max_workers + 1);
+            const count = threads.count(p.filter.thread_limit, max_workers + 1);
             p.slots[0].turn.set(p.io);
             for (1..count) |_| {
                 p.slots[p.count].vacant.set(p.io);
@@ -706,7 +710,7 @@ const LineFilter = struct {
         if (size) |len| try self.filterFile(gpa, io, len);
         var stream: Stream = .{ .io = io, .filter = self, .output = stdout };
         defer stream.stop(gpa);
-        const can_split = size == null and !self.color and threads.limit != 1 and self.regex != null and self.query.regex.?.fixed == .no;
+        const can_split = size == null and !self.color and self.thread_limit != 1 and self.regex != null and self.query.regex.?.fixed == .no;
         var sample: usize = if (can_split) Stream.sample_bytes else 0;
         var elapsed: i96 = 0;
         var batches: usize = 0;
@@ -793,9 +797,10 @@ const LineFilter = struct {
     }
 };
 
-fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
+fn streamFilter(gpa: Allocator, io: Io, thread_limit: ?usize, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
     var locator: match.Regex.Locator = undefined;
     var output: LineFilter = .{
+        .thread_limit = thread_limit,
         .out = &stdout.interface,
         .query = query,
         .color = color,
@@ -839,7 +844,7 @@ fn filter(
     more_input: bool,
 ) !u64 {
     if (store.lineCount() == 0) return 0;
-    const workers = threads.count(if (more_input) Searcher.pipe_workers else store.chunkSlice().len);
+    const workers = threads.count(store.thread_limit, if (more_input) Searcher.pipe_workers else store.chunkSlice().len);
     var searcher: Searcher = try .init(gpa, io, store, workers);
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.

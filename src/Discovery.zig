@@ -14,6 +14,7 @@ max_file_size: ?usize = null,
 spare_threads: usize = 0,
 
 pub const Options = struct {
+    thread_limit: ?usize = null,
     hidden: bool = false,
     no_ignore: bool = false,
 };
@@ -78,7 +79,7 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     const root = std.mem.trimEnd(u8, buf[0..len], "/");
     const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
     const Pool = Workers(@TypeOf(sink));
-    const count = threads.count(source.max_threads);
+    const count = threads.count(source.options.thread_limit, source.max_threads);
     const queues = try gpa.alloc(Queue, count + source.spare_threads);
     @memset(queues, .{});
     defer {

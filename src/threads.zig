@@ -2,7 +2,6 @@ const std = @import("std");
 const match = @import("match.zig");
 const literal = @import("literal.zig");
 
-pub var limit: ?usize = null;
 pub const piece_size = 256 << 10;
 pub const large_piece_size = 2 * piece_size;
 const max_workers = 12;
@@ -15,10 +14,10 @@ pub const FilePlan = struct {
     collect: bool = false,
 };
 
-pub fn planFile(io: std.Io, file: std.Io.File, size: usize, query: *const match.Query, comptime input: enum { stdin, path }) FilePlan {
+pub fn planFile(limit: ?usize, io: std.Io, file: std.Io.File, size: usize, query: *const match.Query, comptime input: enum { stdin, path }) FilePlan {
     if (size < (if (input == .path) 3 << 20 else 8 << 20)) return .{};
     const reserve: usize = @intFromBool(input == .stdin and limit != null);
-    const total = count(max_workers + reserve);
+    const total = count(limit, max_workers + reserve);
     if (input == .stdin and total < 2) return .{};
     var plan: FilePlan = .{ .workers = @min(total - reserve, size / large_piece_size) };
     const batches = size / buffer_per_worker;
@@ -53,22 +52,22 @@ fn skipsSample(query: *const match.Query, sample: []const u8) bool {
     return literal.first(sample, query.literal_text orelse return false, query.ignore_case) == null;
 }
 
-pub fn count(max: usize) usize {
+pub fn count(limit: ?usize, max: usize) usize {
     const cores = std.Thread.getCpuCount() catch 1;
-    return @min(max, cores, limit orelse cores);
+    return @min(max, cores, @max(1, limit orelse cores));
 }
 
 test "a thread limit lowers the count and never raises it" {
-    defer limit = null;
-    const default = count(4);
+    var limit: ?usize = null;
+    const default = count(limit, 4);
     limit = 1;
-    try std.testing.expectEqual(1, count(4));
+    try std.testing.expectEqual(1, count(limit, 4));
     limit = 1000;
-    try std.testing.expectEqual(default, count(4));
+    try std.testing.expectEqual(default, count(limit, 4));
 }
 
 test "only reduce the worker count if the sample can be skipped" {
-    defer limit = null;
+    var limit: ?usize = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -88,24 +87,25 @@ test "only reduce the worker count if the sample can be skipped" {
     try std.testing.expect(skipsSample(&try regex.parse("ms=(899|898|897)", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("err.*", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("[a-z]+", &re), std.mem.asBytes(&data)));
-    try std.testing.expectEqual(0, planFile(io, file, (3 << 20) - 1, &common, .path).workers);
-    try std.testing.expectEqual(count(6), planFile(io, file, 3 << 20, &common, .path).workers);
-    try std.testing.expectEqual(0, planFile(io, file, (5 << 20) - 1, &rare, .path).workers);
-    try std.testing.expect(planFile(io, file, 5 << 20, &rare, .path).collect);
-    try std.testing.expect(!planFile(io, file, 8 << 20, &common, .path).collect);
-    try std.testing.expectEqual(0, planFile(io, file, (8 << 20) - 1, &rare, .stdin).workers);
-    try std.testing.expectEqual(count(8), planFile(io, file, 8 << 20, &rare, .path).workers);
-    try std.testing.expectEqual(count(12), planFile(io, file, 8 << 20, &common, .path).workers);
-    try std.testing.expectEqual(count(12), planFile(io, file, 50 << 20, &rare, .path).workers);
+    try std.testing.expectEqual(0, planFile(limit, io, file, (3 << 20) - 1, &common, .path).workers);
+    try std.testing.expectEqual(count(limit, 6), planFile(limit, io, file, 3 << 20, &common, .path).workers);
+    try std.testing.expectEqual(0, planFile(limit, io, file, (5 << 20) - 1, &rare, .path).workers);
+    try std.testing.expect(planFile(limit, io, file, 5 << 20, &rare, .path).collect);
+    try std.testing.expect(!planFile(limit, io, file, 8 << 20, &common, .path).collect);
+    try std.testing.expectEqual(0, planFile(limit, io, file, (8 << 20) - 1, &rare, .stdin).workers);
+    try std.testing.expectEqual(count(limit, 8), planFile(limit, io, file, 8 << 20, &rare, .path).workers);
+    try std.testing.expectEqual(count(limit, 12), planFile(limit, io, file, 8 << 20, &common, .path).workers);
+    try std.testing.expectEqual(count(limit, 12), planFile(limit, io, file, 50 << 20, &rare, .path).workers);
     limit = 1;
-    try std.testing.expectEqual(1, planFile(io, file, 8 << 20, &rare, .path).workers);
-    try std.testing.expectEqual(0, planFile(io, file, 8 << 20, &rare, .stdin).workers);
+    try std.testing.expectEqual(1, planFile(limit, io, file, 8 << 20, &rare, .path).workers);
+    try std.testing.expectEqual(0, planFile(limit, io, file, 8 << 20, &rare, .stdin).workers);
     limit = 3;
-    try std.testing.expectEqual(count(3) - 1, planFile(io, file, 50 << 20, &rare, .stdin).workers);
+    try std.testing.expectEqual(count(limit, 3) - 1, planFile(limit, io, file, 50 << 20, &rare, .stdin).workers);
 }
 
 test "only redirected files with long lines use larger pieces" {
-    if (count(2) == 1) return error.SkipZigTest;
+    const limit: ?usize = null;
+    if (count(limit, 2) == 1) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -115,8 +115,8 @@ test "only redirected files with long lines use larger pieces" {
     var sample: [32 << 10]u8 = @splat('x');
     sample[4] = '\n';
     try file.writeStreamingAll(io, &sample);
-    try std.testing.expectEqual(large_piece_size, planFile(io, file, 8 << 20, &query, .stdin).piece_bytes);
-    try std.testing.expectEqual(piece_size, planFile(io, file, 8 << 20, &query, .path).piece_bytes);
+    try std.testing.expectEqual(large_piece_size, planFile(limit, io, file, 8 << 20, &query, .stdin).piece_bytes);
+    try std.testing.expectEqual(piece_size, planFile(limit, io, file, 8 << 20, &query, .path).piece_bytes);
     try file.writePositionalAll(io, "\n", sample.len - 1);
-    try std.testing.expectEqual(piece_size, planFile(io, file, 8 << 20, &query, .stdin).piece_bytes);
+    try std.testing.expectEqual(piece_size, planFile(limit, io, file, 8 << 20, &query, .stdin).piece_bytes);
 }

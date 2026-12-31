@@ -16,6 +16,7 @@ const match = @import("match.zig");
 const threads = @import("threads.zig");
 
 gpa: Allocator,
+thread_limit: ?usize = null,
 /// A fixed table, so that readers never see it move.
 chunks: []*Chunk,
 chunk_count: std.atomic.Value(u32) = .init(0),
@@ -409,7 +410,7 @@ fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
 
     var split: Split = .{ .gpa = s.gpa, .bytes = slab[0..len], .piece_len = s.piece_len, .pieces = pieces };
     var group: Io.Group = .init;
-    const tasks = threads.count(piece_count);
+    const tasks = threads.count(s.thread_limit, piece_count);
     // Without a free thread, the tasks that run take every piece.
     for (1..tasks) |_| group.concurrent(io, Split.work, .{&split}) catch break;
     split.work();

@@ -13,6 +13,7 @@ const os = @import("builtin").os.tag;
 const max_readers = if (os == .macos) 12 else 8;
 
 pub const Options = struct {
+    thread_limit: ?usize = null,
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
 
@@ -189,7 +190,7 @@ fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, i
 }
 
 pub fn load(g: *Grep, source: Source) !void {
-    try scan(g.store.gpa, g.io, source, g.options.max_file_size, g, null);
+    try scan(g.store.gpa, g.io, source, g.options, g, null);
 }
 
 pub fn refresh(g: *Grep, source: Source) !bool {
@@ -219,6 +220,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
     }
     if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.garbage > g.options.memory - g.used.raw or g.overflow.count() != 0)) {
         var store: Store = try .init(gpa);
+        store.thread_limit = g.store.thread_limit;
         errdefer store.deinit();
         var fresh: Grep = .{ .store = &store, .io = g.io, .options = g.options };
         errdefer fresh.deinit();
@@ -243,7 +245,8 @@ pub const Source = union(enum) {
     paths: []const []const u8,
 };
 
-pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
+pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
+    const max_size = options.max_file_size;
     const Pool = Readers(@TypeOf(sink));
     var pool: Pool = .{
         .gpa = gpa,
@@ -254,7 +257,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .source = source,
         .canceled = canceled,
     };
-    const count = threads.count(max_readers);
+    const count = threads.count(options.thread_limit, max_readers);
     if (source == .tree) {
         var tree = source.tree;
         tree.max_threads = count;
@@ -262,7 +265,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
             sink.query.hasLiteralFilter()
         else
             @TypeOf(sink) == *Grep and sink.print_query != null;
-        if (os == .macos and prefiltered and threads.limit == null and count > 6) {
+        if (os == .macos and prefiltered and options.thread_limit == null and count > 6) {
             tree.max_threads = 6;
             tree.spare_threads = count - 6;
         }
@@ -635,7 +638,7 @@ fn Readers(comptime Sink: type) type {
             if (os == .macos and (Sink == *Filter or Sink == *Grep))
                 worker.large_files = if (stat.size >= 128 << 10) worker.large_files + 1 else 0;
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
-                const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
+                const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
             const direct = cacheable and stat.size >= 1 << 20;

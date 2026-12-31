@@ -201,7 +201,7 @@ const Job = struct {
 
 /// A `count` of 0 uses every CPU that the thread limit allows.
 pub fn init(gpa: Allocator, io: Io, store: *const Store, count: usize) Allocator.Error!Searcher {
-    const n = if (count != 0) count else threads.count(std.math.maxInt(usize));
+    const n = if (count != 0) count else threads.count(store.thread_limit, std.math.maxInt(usize));
     const workers = try gpa.alloc(Worker, n);
     for (workers) |*w| w.* = .{};
     return .{ .gpa = gpa, .io = io, .store = store, .workers = workers };
