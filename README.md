@@ -31,15 +31,6 @@ We timed Hay 0.15.1 on an Apple M6 Mac and an Intel Core 5 210H machine running 
 
 The log search returned 28,166 lines.
 
-### Searching the Linux kernel for `PM_RESUME`
-
-| Platform | `rg` (ms) | `hay` (ms) |
-|---|---:|---:|
-| Mac | 406.34 | 331.94 |
-| Linux | 58.27 | 52.12 |
-
-Both tools returned 39 lines. Hay now prints matches while it searches the remaining files. Compared with 0.15.0, the [wait for the first line](BENCHMARK.md#time-to-the-first-kernel-match) fell from 391.61 ms to 11.53 ms on the Mac and from 51.80 ms to 4.27 ms on Linux. Total search time changed little between versions.
-
 ### Finding Linux kernel headers
 
 | Platform | `fd` (ms) | `hay` (ms) |
