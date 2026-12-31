@@ -235,6 +235,20 @@ class Cli(unittest.TestCase):
         self.assertIn(b"-R", self.wait_for(b"3/103"))
         self.accept(b"", b"./git status\n")
 
+    def test_history_ranks_option_names_like_words(self):
+        build = b"zig build --release\n"
+        show = b"lb show release-note\n"
+        for data in (build + show, show + build):
+            out = subprocess.check_output([hay, "-R", "release"], input=data, timeout=5)
+            self.assertEqual(out, data)
+
+        self.start("--history", "-p", env=color_env(NO_COLOR="1"))
+        self.feed(b"  101  " + build + b"  100  " + show + b"   99  echo releas\n")
+        self.wait_for(b"3/3")
+        os.write(self.master, b"release")
+        self.wait_for(b"2/3")
+        self.accept(b"", b"  101  " + build)
+
     def test_history_picker_with_numbers(self):
         self.start("-Rp", "git", env=color_env())
         self.feed(b"  101  git status\n   99* ls\n   98  git log\n")

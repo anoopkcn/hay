@@ -265,6 +265,8 @@ The functions below bind Hay to Ctrl-R and pass each command to `--history` once
 
 Hay uses input order to estimate recency. The first line gets eight extra points. The bonus drops by one point at lines 2, 4, 8 and so on, reaching zero at line 256. A stronger match can still outrank a more recent command. Ties go to the earlier line. Paths earn no file name bonus.
 
+In history searches, a contiguous match just after an option's leading `-` or `--` earns the same bonus as a match at the start of a word. For example, `release` matches `zig build --release` and `lb show release-note` equally well, so the more recent command comes first.
+
 For zsh, add this to `~/.zshrc`:
 
 ```zsh

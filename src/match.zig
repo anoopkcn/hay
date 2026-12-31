@@ -473,14 +473,30 @@ const Scored = struct {
     in_name: bool,
 };
 
-/// The score of a one-character term: its best-placed occurrence, the first
-/// of which is at `first`. The file name starts at `name_start`.
-fn scoreSingle(t: *const Term, hay: []const u8, first: usize, name_start: usize) Scored {
-    const single = bestSingle(t, hay, first);
-    return .{ .score = single.score, .in_name = single.at >= name_start };
+fn startsOptionName(hay: []const u8, at: usize) bool {
+    if (at == 0 or hay[at - 1] != '-') return false;
+    const start = if (at >= 2 and hay[at - 2] == '-') at - 2 else at - 1;
+    return start == 0 or std.ascii.isWhitespace(hay[start - 1]);
 }
 
-fn bestSingle(t: *const Term, hay: []const u8, first: usize) struct { score: u32, at: usize } {
+const Run = struct { score: u32, at: usize };
+
+fn singleOrHistoryRun(t: *const Term, hay: []const u8, first: usize, history: bool) ?Run {
+    if (t.len == 1) return bestSingle(t, hay, first, history);
+    if (!history) return null;
+
+    var at = first;
+    while (literal.first(hay[at..], t.slice(), !t.case_sensitive)) |offset| {
+        at += offset;
+        if (at == 0 or std.ascii.isWhitespace(hay[at - 1]) or startsOptionName(hay, at)) {
+            return .{ .score = maxTermScore(t.len, max_bonus), .at = at };
+        }
+        at = (std.mem.findAnyPos(u8, hay, at, &std.ascii.whitespace) orelse return null) + 1;
+    }
+    return null;
+}
+
+fn bestSingle(t: *const Term, hay: []const u8, first: usize, history: bool) Run {
     var best: u8 = 0;
     var best_at = first;
     var at = first;
@@ -489,7 +505,7 @@ fn bestSingle(t: *const Term, hay: []const u8, first: usize) struct { score: u32
         var hits = v.eqMask(t, 0);
         while (hits != 0) : (hits &= hits - 1) {
             const position = v.start + @ctz(hits);
-            const bonus = bonusAt(hay, position);
+            const bonus = if (history and startsOptionName(hay, position)) max_bonus else bonusAt(hay, position);
             if (bonus > best) {
                 best = bonus;
                 best_at = position;
@@ -944,13 +960,16 @@ fn scoreTerm(
     span: *Span,
     end_known: bool,
     name_start: usize,
+    history: bool,
     s: *Scratch,
     prefix: ?*PrefixScores,
     comptime count_passes: bool,
 ) Scored {
     const previous = if (prefix) |row| row.* else PrefixScores{};
     if (prefix) |row| row.len = 0;
-    if (t.len == 1) return scoreSingle(t, hay, span.first[0], name_start);
+    if (singleOrHistoryRun(t, hay, span.first[0], history)) |run| {
+        return .{ .score = run.score, .in_name = run.at + t.len > name_start };
+    }
     if (!end_known) findEnd(t, hay, span);
     if (winningRunStart(t, hay, span)) |start| {
         return .{
@@ -1050,7 +1069,7 @@ pub const Matcher = struct {
         var in_name: u32 = 0;
         for (q.slice(), self.spans[0..q.len]) |*t, *span| {
             locateLast(t, hay, span);
-            const bound = boundTerm(t, span, bestBonus(t, hay, mask));
+            const bound = boundTerm(t, span, bestBonus(t, hay, mask, q.history));
             base += bound;
             // A term counts toward the file name bonus only when its last
             // character is in the name.
@@ -1066,7 +1085,7 @@ pub const Matcher = struct {
         const path = pathOf(hay);
         const name_start = nameStartFor(q, path);
         if (!reuse and row != null) row.?.len = 0;
-        const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, &self.scratch, row, true);
+        const value = scoreTerm(&q.terms[0], hay, &self.spans[0], bounded, name_start, q.history, &self.scratch, row, true);
         if (q.history or q.content) return value.score;
         return value.score + fileNameBonus(q, path, name_start, &.{value}, value.score);
     }
@@ -1080,7 +1099,7 @@ pub const Matcher = struct {
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), self.spans[0..q.len], scored[0..q.len]) |*t, *span, *term_scored| {
-            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, &self.scratch, null, false);
+            term_scored.* = scoreTerm(t, hay, span, bounded, name_start, q.history, &self.scratch, null, false);
             base += term_scored.score;
         }
         if (q.history or q.content) return base;
@@ -1104,7 +1123,7 @@ pub const Matcher = struct {
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), scored[0..q.len]) |*t, *term_scored| {
-            const points = termPositions(t, hay, &self.scratch, found[0..t.len]) orelse
+            const points = termPositions(t, hay, q.history, &self.scratch, found[0..t.len]) orelse
                 return null;
             term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
             base += points;
@@ -1120,7 +1139,7 @@ pub const Matcher = struct {
         var n: usize = 0;
         for (q.slice()) |*t| {
             if (out.len - n < t.len) break;
-            _ = termPositions(t, hay, &self.scratch, out[n..][0..t.len]) orelse return 0;
+            _ = termPositions(t, hay, q.history, &self.scratch, out[n..][0..t.len]) orelse return 0;
             n += t.len;
         }
         return n;
@@ -1178,9 +1197,9 @@ fn mayEqualName(t: *const Term, hay: []const u8) bool {
 }
 
 /// The highest bonus a character of the term can earn in a line with this
-/// mask. Without whitespace, only a match at the start of the line earns the
-/// highest bonus, and only a term's first character can be there.
-fn bestBonus(t: *const Term, hay: []const u8, mask: u64) u32 {
+/// mask.
+fn bestBonus(t: *const Term, hay: []const u8, mask: u64, history: bool) u32 {
+    if (history and hay[0] == '-') return max_bonus;
     const has_white = mask >> white_bit & 1 != 0;
     return if (has_white or t.eql(0, hay[0])) bonus_boundary_white else bonus_boundary_delim;
 }
@@ -1193,7 +1212,7 @@ fn bestBonus(t: *const Term, hay: []const u8, mask: u64) u32 {
 pub fn upperBound(q: *const Query, hay: []const u8, mask: u64) u32 {
     assert(hay.len > 0);
     var base: u32 = 0;
-    for (q.slice()) |*t| base += maxTermScore(t.len, bestBonus(t, hay, mask));
+    for (q.slice()) |*t| base += maxTermScore(t.len, bestBonus(t, hay, mask, q.history));
     if (q.history or q.content) return base;
     return base + nameBonus(base, q.len == 1 and mayEqualName(&q.terms[0], pathOf(hay)));
 }
@@ -1252,13 +1271,12 @@ fn fileNameBonus(
 }
 
 /// The scalar form of the scoring pass, which also recovers the alignment.
-fn termPositions(t: *const Term, hay: []const u8, s: *Scratch, positions: []u32) ?u32 {
+fn termPositions(t: *const Term, hay: []const u8, history: bool, s: *Scratch, positions: []u32) ?u32 {
     var span: Span = .{};
     if (!locateTerm(t, hay, &span)) return null;
-    if (t.len == 1) {
-        const single = bestSingle(t, hay, span.first[0]);
-        positions[0] = @intCast(single.at);
-        return single.score;
+    if (singleOrHistoryRun(t, hay, span.first[0], history)) |run| {
+        for (positions, 0..) |*pos, i| pos.* = @intCast(run.at + i);
+        return run.score;
     }
     findEnd(t, hay, &span);
     if (!fitsScoringPass(t, &span)) {
@@ -1526,6 +1544,35 @@ test "history ranking gives no file name bonus" {
     try testing.expect(m.boundLocated(&q, path.line(), ~@as(u64, 0)) >= path_score);
 }
 
+test "history scores and highlights option names at word starts" {
+    var q = Query.parse("release");
+    var m: Matcher = .{};
+    const word = "lb show release-note";
+    const flag = "zig build --release";
+    try testing.expect(m.score(&q, word).? > m.score(&q, flag).?);
+    q.history = true;
+    const expected = m.score(&q, word).?;
+    for ([_][]const u8{ flag, "run -release", "--release", "rg pre-release\t--RELEASE=safe" }) |line| {
+        try testing.expectEqual(expected, m.score(&q, line).?);
+        try testing.expectEqual(expected, m.scoreReference(&q, line).?);
+        const mask = lineMask(line);
+        try testing.expect(upperBound(&q, line, mask) >= expected);
+        try testing.expect(m.locate(&q, line));
+        try testing.expect(m.boundLocated(&q, line, mask) >= expected);
+        var row: PrefixScores = .{};
+        try testing.expectEqual(expected, m.scoreCached(&q, line, true, &row, false));
+    }
+    try testing.expect(m.score(&q, "git pre-release").? < expected);
+    var pos: [7]u32 = undefined;
+    try testing.expectEqual(7, m.positions(&q, "rg pre-release --release", &pos));
+    try testing.expectEqualSlices(u32, &.{ 17, 18, 19, 20, 21, 22, 23 }, &pos);
+    q = Query.parse("r");
+    q.history = true;
+    try testing.expectEqual(m.score(&q, word).?, m.score(&q, flag).?);
+    try testing.expectEqual(1, m.positions(&q, "grep -r release", &pos));
+    try testing.expectEqual(6, pos[0]);
+}
+
 test "the best alignment is found, not the first" {
     // The first "abc" subsequence is spread out. The run at the end is better.
     const spread = testScore("abc", "xaxbxc").?;
@@ -1604,11 +1651,11 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         const t = &q.terms[0];
 
         var pos: [max_term_len]u32 = undefined;
-        const want = termPositions(t, p.line(), &matcher.scratch, pos[0..t.len]);
+        const want = termPositions(t, p.line(), false, &matcher.scratch, pos[0..t.len]);
         var span: Span = .{};
         const split = rand.uintLessThan(usize, len + 1);
         const got: ?Scored = if (locateTerm(t, p.line(), &span))
-            scoreTerm(t, p.line(), &span, false, split, &matcher.scratch, null, false)
+            scoreTerm(t, p.line(), &span, false, split, false, &matcher.scratch, null, false)
         else
             null;
         try testing.expectEqual(want, if (got) |scored| scored.score else null);
