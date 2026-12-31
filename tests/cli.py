@@ -258,6 +258,30 @@ class Cli(unittest.TestCase):
         self.assertIn(b"\x1b[2m98   \x1b[0m", screen)
         self.accept(b"", b"  101  git status\n")
 
+    def test_directory_size_limit_preserves_nested_rules_and_batch_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "sub"
+            sub.mkdir()
+            (root / ".gitignore").write_text("ignored*\n")
+            (sub / ".gitignore").write_text("!ignored-ok\n")
+            (root / "ignored").write_bytes(b"find")
+            (sub / "ignored-ok").write_bytes(b"find")
+            (sub / "link").symlink_to("ignored-ok")
+            (root / "empty").touch()
+            (root / ".hidden").write_bytes(b"find")
+            expected = ["sub/ignored-ok:1:1:find"]
+            for i in range(1200):
+                path = root / f"part-{i:04}"
+                if i % 53 == 0:
+                    path.write_bytes(b"find")
+                    expected.append(f"{path.name}:1:1:find")
+                else:
+                    path.write_bytes(b"find\n")
+            for args in ([], ["--threads", "1"], ["-e"], ["-z"]):
+                output = subprocess.check_output([hay, "--in", ".", "-S", "4", *args, "find"], cwd=root)
+                self.assertCountEqual(output.decode().splitlines(), expected)
+
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

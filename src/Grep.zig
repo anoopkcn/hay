@@ -9,7 +9,8 @@ const literal = @import("literal.zig");
 const text = @import("text.zig");
 const threads = @import("threads.zig");
 
-const max_readers = if (@import("builtin").os.tag == .macos) 12 else 8;
+const os = @import("builtin").os.tag;
+const max_readers = if (os == .macos) 12 else 8;
 
 pub const Options = struct {
     max_file_size: usize = 1 << 20,
@@ -257,7 +258,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
     var count = threads.count(max_readers);
     const limited = threads.limit != null;
     const walking = source == .tree and source.tree.dir != null;
-    if (@import("builtin").os.tag == .macos and @TypeOf(sink) == *Filter and
+    if (os == .macos and @TypeOf(sink) == *Filter and
         walking and !limited and count > 6 and sink.query.hasLiteralFilter())
     {
         pool.spare = .init(count - 6);
@@ -269,17 +270,18 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .paths => |paths| @min(count, paths.len),
     };
     if (workers == 0) return;
+    if (os == .macos and walking and max_size <= 64 << 10) pool.source.tree.max_file_size = max_size;
     if (source == .tree and workers == 1) {
         const worker = try Pool.Worker.create(&pool);
         defer worker.destroy(gpa);
         pool.walker = worker;
-        return source.tree.walk(gpa, io, &pool);
+        return pool.source.tree.walk(gpa, io, &pool);
     }
     const walkers = if (!walking or limited) 1 else @max(1, workers / 4);
     pool.unstarted = .init(workers - walkers);
     if (walking) try pool.startReader();
     const result = if (source == .tree) walk: {
-        var tree = source.tree;
+        var tree = pool.source.tree;
         tree.max_threads = walkers;
         break :walk tree.walk(gpa, io, &pool);
     } else {};
@@ -320,12 +322,14 @@ fn Readers(comptime Sink: type) type {
             state: State,
             index: Store.FileIndex,
             large_files: usize,
+            rejected: usize,
 
             fn create(pool: *Pool) !*Worker {
                 const worker = try pool.gpa.create(Worker);
                 worker.buffer = .empty;
                 worker.index = .{};
                 worker.large_files = 0;
+                worker.rejected = 0;
                 if (Sink == *Filter) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
@@ -622,14 +626,22 @@ fn Readers(comptime Sink: type) type {
             if (pool.source == .tree and pool.source.tree.dir == null) return err;
         }
 
+        fn eligible(pool: *const Pool, stat: Io.File.Stat) bool {
+            return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
+        }
+
         fn read(pool: *Pool, path: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const state = &worker.state;
             const score = scoring and !pool.sink.full() and !pool.sink.canceled.load(.monotonic);
-            if (pool.cache) |cache| {
-                if (cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)) {
-                    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
-                    if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+            const check_cache = if (pool.cache) |cache|
+                cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)
+            else
+                false;
+            if (check_cache or (os == .linux and worker.rejected >= 4)) {
+                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
+                if (!pool.eligible(stat)) return;
+                if (pool.cache) |cache| {
                     if (cache.refreshing and cache.keep(path, .from(stat))) return;
                     if (!score and try cache.deferRead(path, .from(stat))) return;
                 }
@@ -644,11 +656,15 @@ fn Readers(comptime Sink: type) type {
             const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
             defer file.close(io);
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
-            if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+            if (!pool.eligible(stat)) {
+                if (os == .linux) worker.rejected += 1;
+                return;
+            }
+            worker.rejected = 0;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (Sink != *Filter and !score and !cacheable) return;
             if (pool.source == .tree and stat.size >= 128 << 10) {
-                if (@import("builtin").os.tag == .macos and Sink == *Filter) {
+                if (os == .macos and Sink == *Filter) {
                     worker.large_files += 1;
                     if (worker.large_files == 4) {
                         const extra = pool.spare.swap(0, .monotonic);

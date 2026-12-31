@@ -4,11 +4,13 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ignore = @import("Ignore.zig");
 const threads = @import("threads.zig");
+const DarwinEntries = @import("DarwinEntries.zig");
 
 dir: ?Io.Dir,
 prefix: []const u8,
 options: Options,
 max_threads: usize = if (@import("builtin").os.tag == .macos) 6 else 12,
+max_file_size: ?usize = null,
 
 pub const Options = struct {
     hidden: bool = false,
@@ -114,14 +116,17 @@ const Worker = struct {
 
     const RuleFiles = struct { git: bool, ignore: bool };
 
-    fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, options: Options) !RuleFiles {
+    fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, bulk: *DarwinEntries, options: Options) !RuleFiles {
         var entries: [128]Io.Dir.Entry = undefined;
         w.names.clearRetainingCapacity();
         w.entries.clearRetainingCapacity();
         var has_ignore = false;
         var has_git = false;
         while (reader.state != .finished and w.entries.items.len < 512) {
-            const n = try reader.read(io, &entries);
+            const n = if (@import("builtin").os.tag == .macos)
+                try bulk.read(io, reader, &entries)
+            else
+                try reader.read(io, &entries);
             for (entries[0..n]) |entry| {
                 const name = entry.name;
                 if (name[0] == '.') {
@@ -226,10 +231,11 @@ fn Workers(comptime Sink: type) type {
             var buf: [32768]u8 align(@alignOf(usize)) = undefined;
             var reader: Io.Dir.Reader = .init(dir, &buf);
             reader.state = .reading;
+            var bulk: DarwinEntries = .{ .limit = pool.source.max_file_size };
             var ignore = job.ignore;
             var first = true;
             while (reader.state != .finished) {
-                const found = try w.readBatch(pool.gpa, pool.io, &reader, options);
+                const found = try w.readBatch(pool.gpa, pool.io, &reader, &bulk, options);
                 if (first and !options.no_ignore) {
                     if (found.git) ignore = try Ignore.excludeFile(pool.arena, pool.io, dir, base, ignore);
                     if (found.ignore) ignore = try Ignore.load(pool.arena, pool.io, dir, base, ignore);
