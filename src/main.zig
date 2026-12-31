@@ -844,9 +844,8 @@ fn filter(
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.
     searcher.use_masks = false;
-    if (grep != null and !color) searcher.columns = try gpa.alloc(u32, store.lineCount());
-    defer if (searcher.columns) |columns| gpa.free(columns);
     var set: Searcher.MatchSet = .{};
+    if (grep != null and !color) try set.keepColumns(gpa, store);
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
@@ -858,7 +857,7 @@ fn filter(
         break :blk (try searcher.search(query, null, &set, everything, false, &canceled)).?;
     };
     if (grep != null or color) {
-        const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color, .columns = searcher.columns };
+        const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color, .matches = &set };
         try printer.write(&searcher, hits, out);
         return hits.len;
     }
@@ -891,7 +890,7 @@ const RankedPrinter = struct {
     grep: ?*const Grep,
     query: *const match.Query,
     color: bool,
-    columns: ?[]const u32 = null,
+    matches: *const Searcher.MatchSet,
 
     const batch_size = 2048;
     const Batch = struct {
@@ -947,7 +946,7 @@ const RankedPrinter = struct {
         var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
         const positions = if (p.color) matcher.sortedPositions(p.query, line, &buffer) else &.{};
         if (p.grep) |g| {
-            const first = if (p.color) positions[0] else p.columns.?[p.store.chunks[index.chunk].first_line + index.pos];
+            const first = if (p.color) positions[0] else p.matches.column(index);
             const loc = g.loadedLocation(index);
             try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, first + 1 });
         }
@@ -980,7 +979,7 @@ test "parallel ranked output retries whole rows that outgrow a batch" {
     const hits = (try searcher.search(&query, null, &set, std.math.maxInt(usize), false, &canceled)).?;
     try testing.expectEqual(RankedPrinter.batch_size + 2, hits.len);
     try testing.expect(store.line(hits[1].line()).len > threads.large_piece_size);
-    const printer: RankedPrinter = .{ .store = &store, .grep = null, .query = &query, .color = true };
+    const printer: RankedPrinter = .{ .store = &store, .grep = null, .query = &query, .color = true, .matches = &set };
     var expected: Io.Writer.Allocating = .init(testing.allocator);
     defer expected.deinit();
     for (hits) |hit| try printer.writeHit(hit, &searcher.workers[0].matcher, &expected.writer);

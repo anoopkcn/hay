@@ -37,7 +37,6 @@ chunk_starts: std.ArrayList(usize) = .empty,
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
 use_masks: bool = true,
-columns: ?[]u32 = null,
 cache: ?ScoreCache = null,
 
 /// The match bits of one chunk's lines.
@@ -79,6 +78,19 @@ pub const Hit = packed struct(u64) {
 
 /// The lines that matched a query, one bit per line.
 pub const MatchSet = struct {
+    const Columns = struct {
+        starts: [][Chunk.max_lines / 64]u32,
+        values: []u32,
+        used: std.atomic.Value(usize) = .init(0),
+
+        fn save(cols: *Columns, chunk: usize, word: usize, values: []const u32) void {
+            const start = cols.used.fetchAdd(values.len, .monotonic);
+            cols.starts[chunk][word] = @intCast(start);
+            @memcpy(cols.values[start..][0..values.len], values);
+        }
+    };
+
+    columns: ?Columns = null,
     bits: []Words = &.{},
     matched: []u32 = &.{},
     /// For each chunk, how many of its lines the search looked at. Lines that
@@ -89,10 +101,29 @@ pub const MatchSet = struct {
     examined: u64 = 0,
 
     pub fn deinit(set: *MatchSet, gpa: Allocator) void {
+        if (set.columns) |cols| {
+            gpa.free(cols.starts);
+            gpa.free(cols.values);
+        }
         gpa.free(set.bits);
         gpa.free(set.matched);
         gpa.free(set.covered);
         set.* = undefined;
+    }
+
+    pub fn keepColumns(set: *MatchSet, gpa: Allocator, store: *const Store) !void {
+        assert(set.columns == null);
+        const starts = try gpa.alloc([Chunk.max_lines / 64]u32, store.chunkSlice().len);
+        errdefer gpa.free(starts);
+        set.columns = .{ .starts = starts, .values = try gpa.alloc(u32, store.lineCount()) };
+    }
+
+    pub fn column(set: *const MatchSet, index: Store.LineIndex) u32 {
+        assert(set.contains(index));
+        const word = index.pos / 64;
+        const earlier = set.bits[index.chunk][word] & firstBits(index.pos % 64);
+        const cols = &set.columns.?;
+        return cols.values[cols.starts[index.chunk][word] + @popCount(earlier)];
     }
 
     fn reserve(set: *MatchSet, gpa: Allocator, chunk_count: usize) Allocator.Error!void {
@@ -148,7 +179,7 @@ const Job = struct {
     /// Every hit is kept, so each chunk's hits go to a place of their own in
     /// `best`, where they lie in input order.
     ordered: bool,
-    columns: ?[]u32 = null,
+    columns: ?*MatchSet.Columns = null,
     use_masks: bool,
     gram: ?Gram,
     fixed: ?Fixed,
@@ -287,6 +318,11 @@ pub fn search(
     }
 
     // Room for every hit that can be kept, so that no worker allocates.
+    if (out.columns) |*cols| {
+        assert(base == null and query.content and query.isRanked() and limit >= total_lines);
+        assert(cols.starts.len == chunks.len and cols.values.len == total_lines);
+        cols.used.store(0, .monotonic);
+    }
     const ordered = query.isRanked() and total_lines > 256 and limit >= total_lines and !same_query;
     s.best.clearRetainingCapacity();
     try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
@@ -303,7 +339,7 @@ pub fn search(
         .same_query = same_query,
         .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
-        .columns = s.columns,
+        .columns = if (out.columns) |*cols| cols else null,
         .use_masks = use_masks,
         .gram = if (s.use_masks and !query.isRanked()) Gram.required(query) else null,
         .fixed = Fixed.fromQuery(query),
@@ -597,6 +633,8 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         // and their hits are in.
         const n_known = @min(n, known_count -| first);
         var candidates = firstBits(n) & ~firstBits(n_known);
+        var columns: [64]u32 = undefined;
+        var saved: usize = 0;
         var found: u64 = 0;
         if (known_words) |known| {
             const known_bits = known[word] & firstBits(n_known);
@@ -666,9 +704,11 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
                     if (ruled_out) continue;
                 }
             }
-            const score = if (job.columns) |columns|
-                w.matcher.scoreAndColumn(job.query, line, &columns[chunk.first_line + pos])
-            else if (block) |b| score: {
+            const score = if (job.columns != null) score: {
+                const value = w.matcher.scoreAndColumn(job.query, line, &columns[saved]);
+                saved += 1;
+                break :score value;
+            } else if (block) |b| score: {
                 const row = b.row(pos);
                 const flag = @as(u64, 1) << bit;
                 const reuse = previous & flag != 0;
@@ -686,6 +726,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
             w.batch_len += 1;
         }
         if (block) |b| b.valid[word] = cached;
+        if (saved != 0) job.columns.?.save(c, word, columns[0..saved]);
         out_word.* = found;
         matched += @popCount(found);
         // Hits that can raise the floor go in at once, since a higher floor
@@ -1165,6 +1206,34 @@ test "ranking sealed chunks matches a full search across partial slabs and an un
         defer set.deinit(testing.allocator);
         const full = (try bed.searcher.search(&q, null, &set, std.math.maxInt(usize), false, &bed.canceled)).?;
         try testing.expectEqualSlices(Hit, saved, full);
+    }
+}
+
+test "columns follow sorted matches across sparse and full words" {
+    var bed: TestBed = undefined;
+    try bed.init(3);
+    defer bed.deinit();
+    bed.searcher.use_masks = false;
+    const gap: [320]u8 = @splat('x');
+    for (0..2 * Chunk.max_lines + 65) |i| {
+        const line = switch (i % 256) {
+            0, 63, 64 => "xx needle\n",
+            128...191 => &gap ++ "needle\n",
+            255 => "needle\n",
+            else => "skip\n",
+        };
+        try bed.store.append(line);
+    }
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    try set.keepColumns(testing.allocator, &bed.store);
+    var q = match.Query.parse("ndl");
+    q.content = true;
+    const hits = (try bed.searcher.search(&q, null, &set, std.math.maxInt(usize), false, &bed.canceled)).?;
+    try testing.expectEqual(32 * 68 + 3, hits.len);
+    try testing.expectEqual(hits.len, set.columns.?.used.load(.monotonic));
+    for (hits) |hit| {
+        try testing.expectEqual(std.mem.findScalar(u8, bed.lineOf(hit), 'n').?, set.column(hit.line()));
     }
 }
 
