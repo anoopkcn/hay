@@ -181,6 +181,8 @@ class Cli(unittest.TestCase):
         for option in (b"-f, --files", b"-z, --fuzzy", b"--in <path>"):
             self.assertIn(option, help_text)
         self.assertNotRegex(help_text, rb"--(file|dir)\b")
+        self.assertNotIn(b"-R", help_text)
+        self.assertNotIn(b"--history", help_text)
         for stdin in (slave, subprocess.DEVNULL):
             with self.subTest(stdin=stdin):
                 result = subprocess.run([hay], stdin=stdin, capture_output=True, timeout=5)
@@ -224,7 +226,7 @@ class Cli(unittest.TestCase):
             self.accept(b"", b"src/main.zig\n")
 
     def test_history_picker(self):
-        self.start("-Rp", "git", env=color_env(NO_COLOR="1"))
+        self.start("--history", "-p", "git", env=color_env(NO_COLOR="1"))
         self.feed(b"git status\nls\n")
         self.assertIn(b"-R", self.wait_for(b"git status"))
         self.accept(b"", b"git status\n")

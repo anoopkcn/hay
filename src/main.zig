@@ -46,7 +46,6 @@ const usage =
     \\  -i, --ignore-case         Ignore ASCII case
     \\  -z, --fuzzy               Rank fuzzy matches
     \\  -e, --regex               Match a regular expression
-    \\  -R, --history             Rank shell history supplied newest first
     \\
     \\Picker
     \\  -p, --picker              Pick matches and print the selection
