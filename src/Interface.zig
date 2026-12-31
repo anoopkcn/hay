@@ -1343,3 +1343,27 @@ test "an oversized interactive query cannot accept a partial result" {
     _ = try t.ui.handle(.search_done);
     try t.selected(.{ .key = .enter }, "abcdefgh");
 }
+
+test "redrawing a cached row preserves long combining sequences and skips unchanged rows" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(testing.io, "output", .{ .read = true });
+    defer file.close(testing.io);
+    var t: TestInterface = undefined;
+    try t.init("");
+    defer t.deinit();
+    const marks: [1100][2]u8 = @splat("\u{301}".*);
+    const text = "first" ++ std.mem.asBytes(&marks) ++ "end";
+    try t.store.append(text ++ "\nsecond\nthird\n");
+    t.ui.terminal = .{ .tty = file, .wake = -1, .full_screen = true };
+    t.ui.out = file.writerStreaming(testing.io, &t.ui.out_buffer);
+    try t.ui.draw();
+    try t.ui.draw();
+    t.ui.selected = 1;
+    try t.ui.draw();
+    var buffer: [8192]u8 = undefined;
+    const out = buffer[0..try file.readPositionalAll(testing.io, &buffer, 0)];
+    try testing.expectEqual(2, std.mem.count(u8, out, text));
+    try testing.expectEqual(2, std.mem.count(u8, out, "second"));
+    try testing.expectEqual(1, std.mem.count(u8, out, "third"));
+}

@@ -825,6 +825,36 @@ const RankedPrinter = struct {
     }
 };
 
+test "parallel ranked output retries whole rows that outgrow a batch" {
+    const testing = std.testing;
+    var store: Store = try .init(testing.allocator);
+    defer store.deinit();
+    for (0..RankedPrinter.batch_size) |_| try store.append("aXb\n");
+    const large = try testing.allocator.alloc(u8, threads.large_piece_size + 1);
+    defer testing.allocator.free(large);
+    @memset(large, 'x');
+    try store.append("ab\nab");
+    try store.append(large);
+    try store.append("\n");
+    const query = match.Query.parse("ab");
+    var searcher: Searcher = try .init(testing.allocator, testing.io, &store, 2);
+    defer searcher.deinit();
+    var set: Searcher.MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const hits = (try searcher.search(&query, null, &set, std.math.maxInt(usize), false, &canceled)).?;
+    try testing.expectEqual(RankedPrinter.batch_size + 2, hits.len);
+    try testing.expect(store.line(hits[1].line()).len > threads.large_piece_size);
+    const printer: RankedPrinter = .{ .store = &store, .grep = null, .query = &query, .color = true };
+    var expected: Io.Writer.Allocating = .init(testing.allocator);
+    defer expected.deinit();
+    for (hits) |hit| try printer.writeHit(hit, &searcher.workers[0].matcher, &expected.writer);
+    var actual: Io.Writer.Allocating = .init(testing.allocator);
+    defer actual.deinit();
+    try printer.write(&searcher, hits, &actual.writer);
+    try testing.expectEqualSlices(u8, expected.written(), actual.written());
+}
+
 test "the positional argument is always a query in a search" {
     const query: Options = .parse(&.{ "hay", "main" });
     try std.testing.expectEqualStrings("main", query.query.?);
