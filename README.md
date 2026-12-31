@@ -18,25 +18,40 @@ Hay runs on macOS and Linux. It uses only Zig's standard library and has no exte
 
 ## Performance
 
-The table shows median times in milliseconds over nine warm runs on an Apple M6 Mac and idli, an Intel machine running Linux.
+We benchmarked the search code in [`v0.13.0`](https://github.com/anoopkcn/hay/releases/tag/v0.13.0) on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [benchmark inputs and commands](BENCHMARK.md#reproducing-the-searches).
 
-| Search | Tool | Hay (Mac) | Tool (Mac) | Hay (idli) | Tool (idli) |
-|---|---|---:|---:|---:|---:|
-| Regex in a 50 MB log | `rg` | 4.80 | 30.83 | 5.07 | 42.62 |
-| Find Linux kernel headers | `fd` | 32.01 | 41.45 | 11.05 | 14.75 |
-| Fuzzy `main` in 1 million paths | `fzf` | 22.81 | 287.24 | 31.30 | 299.54 |
+### Regex search in a 50 MB log
 
-On idli, `rg` was faster on four of the five [kernel searches with matches](BENCHMARK.md#linux-kernel-and-openssl). See the [full benchmarks and test setup](BENCHMARK.md).
+| Platform | `rg` (ms) | `hay` (ms) |
+|---|---:|---:|
+| Mac | 31.79 | 5.18 |
+| Linux | 41.41 | 4.90 |
 
-## How `hay` compares with `rg`
+On both machines, `hay` was faster than `rg` in all five searches that returned matches in the Linux kernel source tree.
 
-| Task | hay | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) |
+### Finding Linux kernel headers
+
+| Platform | `fd` (ms) | `hay` (ms) |
+|---|---:|---:|
+| Mac | 46.70 | 45.32 |
+| Linux | 14.70 | 10.57 |
+
+### Fuzzy search for `main` in 1 million paths
+
+| Platform | `fzf` (ms) | `hay` (ms) |
+|---|---:|---:|
+| Mac | 295.36 | 25.01 |
+| Linux | 297.92 | 36.23 |
+
+## How `hay` compares with `rg` commands
+
+| Task | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | `hay` |
 |---|---|---|
-| List files under `src/` | `hay -f --in src` | `rg --files src` |
-| Search file contents under `src/` | `hay 'fn main' --in src` | `rg -n 'fn main' src` |
-| Print lines containing `main` from stdin, in order | `hay main` | `rg -F main` |
-| Rank fuzzy matches from stdin | `hay -z srcmain` | No fuzzy ranking |
-| Search with a regular expression | `hay -e 'fn [a-z]+' --in src` | `rg 'fn [a-z]+' src` |
+| List files under `src/` | `rg --files src` | `hay -f --in src` |
+| Search file contents under `src/` | `rg -n 'fn main' src` | `hay 'fn main' --in src` |
+| Print lines containing `main` from stdin, in order | `rg -F main` | `hay main` |
+| Rank fuzzy matches from stdin | No fuzzy ranking | `hay -z srcmain` |
+| Search with a regular expression | `rg 'fn [a-z]+' src` | `hay -e 'fn [a-z]+' --in src` |
 
 ## Install
 
