@@ -6,7 +6,6 @@ const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
 const match = @import("match.zig");
 const literal = @import("literal.zig");
-const Highlight = @import("Highlight.zig");
 const text = @import("text.zig");
 const threads = @import("threads.zig");
 
@@ -83,6 +82,10 @@ pub fn deinit(g: *Grep) void {
 pub fn location(g: *Grep, index: Store.LineIndex) Location {
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
+    return g.loadedLocation(index);
+}
+
+pub fn loadedLocation(g: *const Grep, index: Store.LineIndex) Location {
     const ordinal = g.store.chunks[index.chunk].first_line + index.pos;
     var start: usize = 0;
     var end = g.files.items.len;
@@ -630,17 +633,4 @@ pub const Filter = struct {
 pub fn writeLocation(g: *Grep, index: Store.LineIndex, column: u32, out: *Io.Writer) !void {
     const loc = g.location(index);
     try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, column });
-}
-
-pub fn writeHit(g: *Grep, index: Store.LineIndex, query: *const match.Query, matcher: *match.Matcher, out: *Io.Writer, color: bool) !void {
-    const line = g.store.line(index);
-    var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
-    const positions = matcher.sortedPositions(query, line, &buffer);
-    try g.writeLocation(index, positions[0] + 1, out);
-    if (color) {
-        var highlight: Highlight = .{ .out = out, .line = line };
-        for (positions) |pos| try highlight.add(pos, 1);
-        try highlight.finish();
-    } else try out.writeAll(line);
-    try out.writeByte('\n');
 }

@@ -942,6 +942,10 @@ fn boundTerm(t: *const Term, span: *const Span, bonus: u32) u32 {
     return bound;
 }
 
+fn perfectRun(t: *const Term, hay: []const u8, span: *const Span) bool {
+    return span.first[t.len - 1] - span.first[0] == t.len - 1 and bonusAt(hay, span.first[0]) == max_bonus;
+}
+
 fn winningRunStart(t: *const Term, hay: []const u8, span: *const Span) ?u32 {
     const start = span.end - t.len;
     if (span.first[0] == start) return start;
@@ -969,6 +973,9 @@ fn scoreTerm(
     if (prefix) |row| row.len = 0;
     if (singleOrHistoryRun(t, hay, span.first[0], history)) |run| {
         return .{ .score = run.score, .in_name = run.at + t.len > name_start };
+    }
+    if (perfectRun(t, hay, span)) {
+        return .{ .score = maxTermScore(t.len, max_bonus), .in_name = span.first[t.len - 1] >= name_start };
     }
     if (!end_known) findEnd(t, hay, span);
     if (winningRunStart(t, hay, span)) |start| {
@@ -1123,7 +1130,7 @@ pub const Matcher = struct {
         var scored: [max_terms]Scored = undefined;
         var base: u32 = 0;
         for (q.slice(), scored[0..q.len]) |*t, *term_scored| {
-            const points = termPositions(t, hay, q.history, &self.scratch, found[0..t.len]) orelse
+            const points = termPositions(t, hay, q.history, &self.scratch, found[0..t.len], .reference) orelse
                 return null;
             term_scored.* = .{ .score = points, .in_name = found[t.len - 1] >= name_start };
             base += points;
@@ -1139,16 +1146,28 @@ pub const Matcher = struct {
         var n: usize = 0;
         for (q.slice()) |*t| {
             if (out.len - n < t.len) break;
-            _ = termPositions(t, hay, q.history, &self.scratch, out[n..][0..t.len]) orelse return 0;
+            _ = termPositions(t, hay, q.history, &self.scratch, out[n..][0..t.len], .full) orelse return 0;
             n += t.len;
         }
         return n;
     }
 
+    pub fn firstPosition(self: *Matcher, q: *const Query, hay: []const u8) u32 {
+        assert(q.isRanked());
+        var found: [max_term_len]u32 = undefined;
+        var first: u32 = std.math.maxInt(u32);
+        for (q.slice()) |*t| {
+            _ = termPositions(t, hay, q.history, &self.scratch, found[0..t.len], .first) orelse unreachable;
+            first = @min(first, found[0]);
+            if (first == 0) break;
+        }
+        return first;
+    }
+
     pub fn highlights(self: *Matcher, q: *const Query, hay: []const u8, out: []u32) Highlights {
         if (!q.isRanked()) return .{ .range = q.findRange(hay) };
         const found = out[0..self.positions(q, hay, out)];
-        std.mem.sortUnstable(u32, found, {}, std.sort.asc(u32));
+        if (q.len > 1) std.mem.sortUnstable(u32, found, {}, std.sort.asc(u32));
         return .{ .positions = found };
     }
 
@@ -1271,20 +1290,38 @@ fn fileNameBonus(
 }
 
 /// The scalar form of the scoring pass, which also recovers the alignment.
-fn termPositions(t: *const Term, hay: []const u8, history: bool, s: *Scratch, positions: []u32) ?u32 {
+fn termPositions(
+    t: *const Term,
+    hay: []const u8,
+    history: bool,
+    s: *Scratch,
+    positions: []u32,
+    comptime mode: enum { reference, full, first },
+) ?u32 {
     var span: Span = .{};
     if (!locateTerm(t, hay, &span)) return null;
+    const out = if (mode == .first) positions[0..1] else positions;
     if (singleOrHistoryRun(t, hay, span.first[0], history)) |run| {
-        for (positions, 0..) |*pos, i| pos.* = @intCast(run.at + i);
+        for (out, 0..) |*pos, i| pos.* = @intCast(run.at + i);
         return run.score;
     }
+    if (mode != .reference and perfectRun(t, hay, &span)) {
+        @memcpy(out, span.first[0..out.len]);
+        return maxTermScore(t.len, max_bonus);
+    }
     findEnd(t, hay, &span);
+    if (mode != .reference) {
+        if (winningRunStart(t, hay, &span)) |start| {
+            for (out, 0..) |*pos, i| pos.* = @intCast(start + i);
+            return scoreFrom(hay, start, span.first[1..t.len]);
+        }
+    }
     if (!fitsScoringPass(t, &span)) {
         greedyPositions(t, hay, &span, positions);
         return scorePositions(hay, positions);
     }
     fillWindow(t, hay, span.first[0], span.end, s);
-    return scoreRuns(t, &span, 0, s, positions).score;
+    return scoreRuns(t, &span, 0, s, out).score;
 }
 
 fn scoreRuns(t: *const Term, span: *const Span, name_start: usize, s: *Scratch, positions: ?[]u32) Scored {
@@ -1345,7 +1382,11 @@ fn scoreRuns(t: *const Term, span: *const Span, name_start: usize, s: *Scratch, 
         while (true) {
             const n = cells[i * w + j].len;
             assert(n != 0);
-            for (0..n) |offset| out[i - offset] = @intCast(start + j - offset);
+            if (out.len == 1) {
+                if (n == i + 1) out[0] = @intCast(start + j - i);
+            } else {
+                for (0..n) |offset| out[i - offset] = @intCast(start + j - offset);
+            }
             if (n == i + 1) break;
             const first = (i + 1 - n) * w + j + 1 - n;
             j = s.gap_from[first];
@@ -1580,11 +1621,11 @@ test "the best alignment is found, not the first" {
     try testing.expect(both > spread);
 }
 
-test "a fixed suffix skips the scoring pass only when the adjacent start wins" {
+test "a perfect run or a winning fixed suffix skips the scoring pass" {
     var matcher: Matcher = .{};
     const q = Query.parse("main");
     const lines = [_][]const u8{ "m/Main.zig", "m main", "mmain", "m/xain", "main/main", "m/ma-in" };
-    for (lines, [_]usize{ 0, 0, 1, 1, 1, 1 }) |line, passes| {
+    for (lines, [_]usize{ 0, 0, 1, 1, 0, 1 }) |line, passes| {
         const expected = matcher.scoreReference(&q, line).?;
         try testing.expectEqual(expected, matcher.score(&q, line).?);
         try testing.expect(matcher.locate(&q, line));
@@ -1651,7 +1692,7 @@ test "the SIMD pass agrees with the scalar pass on random input" {
         const t = &q.terms[0];
 
         var pos: [max_term_len]u32 = undefined;
-        const want = termPositions(t, p.line(), false, &matcher.scratch, pos[0..t.len]);
+        const want = termPositions(t, p.line(), false, &matcher.scratch, pos[0..t.len], .reference);
         var span: Span = .{};
         const split = rand.uintLessThan(usize, len + 1);
         const got: ?Scored = if (locateTerm(t, p.line(), &span))
@@ -1807,6 +1848,42 @@ test "both scoring paths agree with exhaustive alignments" {
         try testing.expectEqual(best, m.scoreReference(&q, &line).?);
         try testing.expectEqual(n, m.positions(&q, &line, &pos));
         try testing.expectEqual(best, scorePositions(&line, pos[0..n]));
+        var reference: [max_term_len]u32 = undefined;
+        _ = termPositions(&q.terms[0], &line, false, &m.scratch, reference[0..n], .reference).?;
+        q.history = false;
+        try testing.expectEqual(n, m.positions(&q, &line, &pos));
+        try testing.expectEqualSlices(u32, reference[0..n], pos[0..n]);
+        try testing.expectEqual(reference[0], m.firstPosition(&q, &line));
+    }
+}
+
+test "the first column uses the earliest winning position across terms" {
+    var m: Matcher = .{};
+    var pos: [max_terms * max_term_len]u32 = undefined;
+    const gap: [2500]u8 = @splat('x');
+    const cases = [_][2][]const u8{
+        .{ "ab", "xxab ab" },
+        .{ "ab", "ab ab" },
+        .{ "éa", "xéa éa" },
+        .{ "foo bar", "xfoo bar --foo" },
+        .{ "level err", "xerr ERROR level" },
+        .{ "aaab", "baaAab" },
+        .{ "aba", "a" ++ &gap ++ "aba" },
+    };
+    for (cases) |case| {
+        var q = Query.parse(case[0]);
+        for ([_]bool{ false, true }) |history| {
+            q.history = history;
+            var count: usize = 0;
+            for (q.slice()) |*t| {
+                _ = termPositions(t, case[1], history, &m.scratch, pos[count..][0..t.len], .reference).?;
+                count += t.len;
+            }
+            std.mem.sortUnstable(u32, pos[0..count], {}, std.sort.asc(u32));
+            try testing.expectEqual(pos[0], m.firstPosition(&q, case[1]));
+            var actual: [max_terms * max_term_len]u32 = undefined;
+            try testing.expectEqualSlices(u32, pos[0..count], m.sortedPositions(&q, case[1], &actual));
+        }
     }
 }
 

@@ -27,8 +27,7 @@ workers: []Worker,
 best: std.ArrayList(Hit) = .empty,
 result: std.ArrayList(Hit) = .empty,
 /// Counters for `sortOrdered`, one for each value of a hit's score and one
-/// for each value of its brevity. Allocated by the first search that keeps
-/// every hit.
+/// for each value of its brevity.
 counts: []u32 = &.{},
 /// Cumulative line count before each chunk for the search in progress, used
 /// to size and partition `best` in ordered searches.
@@ -79,6 +78,7 @@ pub const Hit = packed struct(u64) {
 /// The lines that matched a query, one bit per line.
 pub const MatchSet = struct {
     bits: []Words = &.{},
+    matched: []u32 = &.{},
     /// For each chunk, how many of its lines the search looked at. Lines that
     /// arrived later are not in the set either way.
     covered: []u32 = &.{},
@@ -88,6 +88,7 @@ pub const MatchSet = struct {
 
     pub fn deinit(set: *MatchSet, gpa: Allocator) void {
         gpa.free(set.bits);
+        gpa.free(set.matched);
         gpa.free(set.covered);
         set.* = undefined;
     }
@@ -96,6 +97,7 @@ pub const MatchSet = struct {
         if (set.covered.len >= chunk_count) return;
         const n = @max(chunk_count, set.covered.len * 2);
         set.bits = try gpa.realloc(set.bits, n);
+        set.matched = try gpa.realloc(set.matched, n);
         set.covered = try gpa.realloc(set.covered, n);
     }
 
@@ -242,7 +244,6 @@ pub fn search(
 
     // Room for every hit that can be kept, so that no worker allocates.
     const ordered = total_lines > 256 and limit >= total_lines and !same_query;
-    if (ordered and s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     s.best.clearRetainingCapacity();
     try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
     const eligible = !ordered and !same_query and total_lines >= Chunk.max_lines and
@@ -291,10 +292,9 @@ pub fn search(
     for (workers) |*w| out.count += w.count;
     if (ordered and out.count != 0) {
         try s.sortOrdered(out, query.history);
-        if (query.history) return s.result.items;
-    } else {
-        std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
+        return s.result.items;
     }
+    std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
     // The hits of the last search that finished stay in `result` until the
     // next one finishes, canceled searches or not.
     std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
@@ -471,6 +471,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
         }
     }
     if (block) |b| b.finish(w.matcher.takeScoringPassCount(), reused);
+    job.out.matched[c] = @intCast(matched);
     job.out.covered[c] = count;
     w.count += matched;
     if (job.ordered) {
@@ -487,13 +488,6 @@ const value_count = 1 << 16;
 comptime {
     assert(@bitSizeOf(@FieldType(Hit, "score")) == 16);
     assert(@bitSizeOf(@FieldType(Hit, "brevity")) == 16);
-}
-
-/// How many lines of chunk `c` are in the set.
-fn matchedIn(set: *const MatchSet, c: usize) usize {
-    var n: usize = 0;
-    for (set.bits[c]) |word| n += @popCount(word);
-    return n;
 }
 
 /// Turns the number of hits with each value into where the hits with that
@@ -514,6 +508,18 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
     // The hits of the search before are not needed any more.
     try s.result.resize(s.gpa, total);
     const first_pass = s.result.items;
+    if (total <= 1024) {
+        var next: usize = 0;
+        for (0..set.chunk_count) |c| {
+            const n = set.matched[c];
+            @memcpy(first_pass[next..][0..n], s.best.items.ptr[s.chunk_starts.items[c]..][0..n]);
+            next += n;
+        }
+        assert(next == total);
+        std.mem.sortUnstable(Hit, first_pass, s.store, Hit.better);
+        return;
+    }
+    if (s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
     const by_score = s.best.allocatedSlice()[0..total];
     const scores = s.counts[0..value_count];
     const brevities = s.counts[value_count..];
@@ -522,7 +528,7 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
 
     for (0..set.chunk_count) |c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
-        for (place[0..matchedIn(set, c)]) |hit| {
+        for (place[0..set.matched[c]]) |hit| {
             scores[hit.score] += 1;
             if (!history) brevities[hit.brevity] += 1;
         }
@@ -532,7 +538,7 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
     const first_long = if (history) total else brevities[0];
     for (0..set.chunk_count) |c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
-        for (place[0..matchedIn(set, c)]) |hit| {
+        for (place[0..set.matched[c]]) |hit| {
             const at = if (history) &scores[hit.score] else &brevities[hit.brevity];
             first_pass[at.*] = hit;
             at.* += 1;
@@ -546,6 +552,7 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
         scores[hit.score] += 1;
     }
     s.best.items.len = total;
+    std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
 }
 
 /// Moves the worker's hits to the job's best hits.
@@ -953,7 +960,7 @@ test "a published empty chunk cannot carry stale matches into the first search" 
     try testing.expectEqual(1, extended.len);
 }
 
-test "equal scores compare full line lengths in the heap and counting sort" {
+test "equal scores compare full line lengths in the heap and both full sorts" {
     var bed: TestBed = undefined;
     try bed.init(1);
     defer bed.deinit();
@@ -972,6 +979,11 @@ test "equal scores compare full line lengths in the heap and counting sort" {
         try testing.expectEqual(@min(limit, positions.len), hits.len);
         for (hits, 0..) |hit, i| try testing.expectEqual(positions[i], hit.line().pos);
     }
+    try testing.expectEqual(0, bed.searcher.counts.len);
+    for (0..1200) |_| try bed.store.append("ab\n");
+    const hits = try bed.run("ab", null, &set, std.math.maxInt(usize));
+    try testing.expectEqual(1200 + positions.len, hits.len);
+    for (hits[1200..], 0..) |hit, i| try testing.expectEqual(positions[i], hit.line().pos);
 }
 
 test "history sorting keeps equal scores in input order across chunks" {

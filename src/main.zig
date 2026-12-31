@@ -723,20 +723,9 @@ fn filter(
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
     const hits = (try searcher.search(query, null, &set, everything, false, &canceled)).?;
-    if (grep) |g| {
-        for (hits) |hit| try g.writeHit(hit.line(), query, &searcher.workers[0].matcher, out, color);
-        return hits.len;
-    }
-    if (color) {
-        var positions: [match.max_terms * match.max_term_len]u32 = undefined;
-        const matcher = &searcher.workers[0].matcher;
-        for (hits) |hit| {
-            const line = store.line(hit.line());
-            var highlight: Highlight = .{ .out = out, .line = line };
-            for (matcher.sortedPositions(query, line, &positions)) |pos| try highlight.add(pos, 1);
-            try highlight.finish();
-            try out.writeByte('\n');
-        }
+    if (grep != null or color) {
+        const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color };
+        try printer.write(&searcher, hits, out);
         return hits.len;
     }
     // Ranked hits name lines all over the input, and each was a cache miss
@@ -762,6 +751,79 @@ fn filter(
     }
     return hits.len;
 }
+
+const RankedPrinter = struct {
+    store: *const Store,
+    grep: ?*const Grep,
+    query: *const match.Query,
+    color: bool,
+
+    const batch_size = 2048;
+    const Batch = struct {
+        data: [threads.large_piece_size]u8 = undefined,
+        written: usize = 0,
+        remaining: []const Searcher.Hit,
+    };
+
+    fn write(p: *const RankedPrinter, searcher: *Searcher, hits: []const Searcher.Hit, out: *Io.Writer) !void {
+        const workers = searcher.workers[0..@min(searcher.workers.len, 12, std.math.divCeil(usize, hits.len, batch_size) catch unreachable)];
+        const matcher = &searcher.workers[0].matcher;
+        if (workers.len < 2) {
+            for (hits) |hit| try p.writeHit(hit, matcher, out);
+            return;
+        }
+        const batches = try searcher.gpa.alloc(Batch, workers.len);
+        defer searcher.gpa.free(batches);
+        var remaining = hits;
+        while (remaining.len > 0) {
+            const n = @min(batches.len, std.math.divCeil(usize, remaining.len, batch_size) catch unreachable);
+            var group: Io.Group = .init;
+            for (batches[0..n], workers[0..n], 0..) |*batch, *worker, i| {
+                const count = @min(remaining.len, batch_size);
+                batch.remaining = remaining[0..count];
+                remaining = remaining[count..];
+                if (i + 1 == n) {
+                    p.render(batch, &worker.matcher);
+                } else {
+                    group.concurrent(searcher.io, render, .{ p, batch, &worker.matcher }) catch p.render(batch, &worker.matcher);
+                }
+            }
+            try group.await(searcher.io);
+            for (batches[0..n]) |*batch| {
+                try out.writeAll(batch.data[0..batch.written]);
+                for (batch.remaining) |hit| try p.writeHit(hit, matcher, out);
+            }
+        }
+    }
+
+    fn render(p: *const RankedPrinter, batch: *Batch, matcher: *match.Matcher) void {
+        var out: Io.Writer = .fixed(&batch.data);
+        batch.written = 0;
+        while (batch.remaining.len != 0) {
+            p.writeHit(batch.remaining[0], matcher, &out) catch break;
+            batch.written = out.end;
+            batch.remaining = batch.remaining[1..];
+        }
+    }
+
+    fn writeHit(p: *const RankedPrinter, hit: Searcher.Hit, matcher: *match.Matcher, out: *Io.Writer) Io.Writer.Error!void {
+        const index = hit.line();
+        const line = p.store.line(index);
+        var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
+        const positions = if (p.color) matcher.sortedPositions(p.query, line, &buffer) else &.{};
+        if (p.grep) |g| {
+            const first = if (p.color) positions[0] else matcher.firstPosition(p.query, line);
+            const loc = g.loadedLocation(index);
+            try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, first + 1 });
+        }
+        if (p.color) {
+            var highlight: Highlight = .{ .out = out, .line = line };
+            for (positions) |pos| try highlight.add(pos, 1);
+            try highlight.finish();
+        } else try out.writeAll(line);
+        try out.writeByte('\n');
+    }
+};
 
 test "the positional argument is always a query in a search" {
     const query: Options = .parse(&.{ "hay", "main" });

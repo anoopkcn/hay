@@ -42,7 +42,7 @@ rows: u16,
 redraw_all: bool = true,
 /// A hash of what each row of the list shows, or null for a row that the
 /// next frame must draw. A row that would show the same is not drawn again.
-drawn: std.ArrayList(?u64) = .empty,
+drawn: std.ArrayList(Drawn) = .empty,
 out: Io.File.Writer,
 out_buffer: [32 * 1024]u8 = undefined,
 event_buffer: [64]Event = undefined,
@@ -523,9 +523,11 @@ fn toggleMark(ui: *Interface, line: LineIndex) !void {
     }
     var mark: Selection = .{ .line = line };
     if (ui.grep != null) {
-        var buffer: [Prompt.max_len]u32 = undefined;
-        const hits = ui.matcher.highlights(&ui.query, ui.store.line(line), &buffer);
-        mark.column = @intCast(hits.first() + 1);
+        const text = ui.store.line(line);
+        mark.column = if (ui.query.isRanked())
+            ui.matcher.firstPosition(&ui.query, text) + 1
+        else
+            @intCast(ui.query.findRange(text).?.start + 1);
     }
     try ui.marks.append(ui.gpa, mark);
 }
@@ -685,6 +687,14 @@ fn drawPrompt(ui: *const Interface, w: *Io.Writer) !usize {
     return lead + 1 + cursor_col - skipped;
 }
 
+const Drawn = struct {
+    hash: ?u64 = null,
+    index: ?LineIndex = null,
+    generation: ?u64 = null,
+    label_columns: usize = 0,
+    row: Row = .{},
+};
+
 fn draw(ui: *Interface) !void {
     const w = &ui.out.interface;
     const cols: usize = ui.size.cols;
@@ -701,7 +711,7 @@ fn draw(ui: *Interface) !void {
         try ui.terminal.reserve(w, ui.rows);
         try w.writeAll(style.clear_below);
         try ui.drawn.resize(ui.gpa, ui.listRows());
-        @memset(ui.drawn.items, null);
+        @memset(ui.drawn.items, .{});
         ui.redraw_all = false;
     }
 
@@ -710,48 +720,59 @@ fn draw(ui: *Interface) !void {
     // Finding a line by its place in the input walks the chunks, so only the
     // first one is found that way.
     var next_in_input = if (empty) ui.store.nth(ui.top) else null;
-    if (ui.grep != null or ui.matching.history) {
-        var next = next_in_input;
-        for (0..list_rows) |row| {
-            const index = (if (empty) next else ui.lineAt(ui.top + row)) orelse break;
-            if (empty) next = ui.store.after(index);
-            const line = ui.store.line(index);
-            const labeled: Row = .{
-                .line = line,
-                .location = if (ui.grep) |grep| grep.location(index) else null,
-                .number = if (ui.matching.history) .parse(line) else null,
-            };
-            ui.label_width = @max(ui.label_width, labeled.labelColumns(cols));
+    const visible = ui.drawn.items[0..list_rows];
+    for (visible, 0..) |*cached, row| {
+        const found = if (empty) next_in_input else ui.lineAt(ui.top + row);
+        if (empty and found != null) next_in_input = ui.store.after(found.?);
+        if (cached.index != found) {
+            cached.* = .{ .index = found, .hash = cached.hash };
+            if (found) |index| {
+                const line = ui.store.line(index);
+                cached.row = .{
+                    .line = line,
+                    .location = if (ui.grep) |grep| grep.location(index) else null,
+                    .number = if (ui.matching.history) .parse(line) else null,
+                };
+                if (ui.grep != null or ui.matching.history) cached.label_columns = cached.row.labelColumns(cols);
+            }
         }
+        ui.label_width = @max(ui.label_width, cached.label_columns);
     }
     // How far the cursor is below the prompt's row.
     var down: usize = 0;
-    for (0..list_rows) |row| {
-        const item = ui.top + row;
-        const found_line = if (empty) next_in_input else ui.lineAt(item);
+    var buffer: [2048]u8 = undefined;
+    for (visible, 0..) |*cached, row| {
         var shown: Row = .{};
         if (ui.query_error) |message| {
             if (row == 0) shown.line = message;
-        } else if (found_line) |index| {
-            if (empty) next_in_input = ui.store.after(index);
-            const line = ui.store.line(index);
-            shown = .{
-                .line = line,
-                .location = if (ui.grep) |grep| grep.location(index) else null,
-                .number = if (ui.matching.history) .parse(line) else null,
-                .label_width = ui.label_width,
-                .highlights = if (empty or (!ui.color and ui.grep == null)) .{} else ui.matcher.highlights(&ui.query, line, &positions),
-                .selected = item == ui.selected,
-                .marked = ui.markIndex(index) != null,
-            };
+        } else if (cached.index) |index| {
+            const selected = ui.top + row == ui.selected;
+            const marked = ui.markIndex(index) != null;
+            if (cached.generation == ui.generation and cached.row.label_width == ui.label_width and
+                cached.row.selected == selected and cached.row.marked == marked) continue;
+            cached.generation = ui.generation;
+            cached.row.label_width = ui.label_width;
+            cached.row.selected = selected;
+            cached.row.marked = marked;
+            shown = cached.row;
+            if (!empty and (ui.color or ui.grep != null)) {
+                if (!ui.color and ui.query.isRanked()) {
+                    positions[0] = ui.matcher.firstPosition(&ui.query, shown.line.?);
+                    shown.highlights = .{ .positions = positions[0..1] };
+                } else {
+                    shown.highlights = ui.matcher.highlights(&ui.query, shown.line.?, &positions);
+                }
+            }
         } else if (row == 0 and ui.input_done) {
             shown.line = if (ui.marks.items.len > 0) "No matches. Enter prints the marked selection." else "No matches.";
         }
-        var hashing: Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &.{});
+        var hashing: Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buffer);
         shown.write(&hashing.writer, cols, ui.color) catch unreachable;
+        const buffered = hashing.hasher.total_len == 0;
+        hashing.hasher.update(hashing.writer.buffered());
         const hash = hashing.hasher.final();
-        if (ui.drawn.items[row] == hash) continue;
-        ui.drawn.items[row] = hash;
+        if (cached.hash == hash) continue;
+        cached.hash = hash;
         // Unchanged rows are skipped with one move down. The rows exist, so
         // neither move needs to scroll.
         const next = row + 1;
@@ -762,7 +783,7 @@ fn draw(ui: *Interface) !void {
         }
         try w.writeAll(style.clear_to_end);
         down = next;
-        try shown.write(w, cols, ui.color);
+        if (buffered) try w.writeAll(hashing.writer.buffered()) else try shown.write(w, cols, ui.color);
     }
 
     if (down > 0) try w.print("\x1b[{d}A", .{down});
@@ -1183,6 +1204,7 @@ const TestInterface = struct {
 
     fn deinit(t: *TestInterface) void {
         const ui = &t.ui;
+        ui.drawn.deinit(ui.gpa);
         ui.deferred.deinit(ui.gpa);
         ui.hits.deinit(ui.gpa);
         ui.marks.deinit(ui.gpa);

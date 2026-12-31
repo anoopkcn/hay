@@ -1160,6 +1160,24 @@ class Cli(unittest.TestCase):
                     output.seek(0)
                     self.assertEqual(output.read(), data)
 
+    def test_ranked_file_output_keeps_columns_and_order_when_a_batch_overflows(self):
+        with tempfile.TemporaryDirectory() as root:
+            lines = [b"ab-", b"xx ab", b"a-b", b"prefix ab " + b"x" * (550 << 10)]
+            rows = lines[:3] * 5000 + [lines[-1]]
+            path = Path(root, "large")
+            path.write_bytes(b"\n".join(rows))
+            args = ["-z", "--in", path.name, "ab"]
+            serial = subprocess.check_output([hay, "--threads", "1", *args], cwd=root, timeout=15)
+            parallel = subprocess.check_output([hay, "--threads", "4", *args], cwd=root, timeout=15)
+            self.assertTrue(parallel == serial)
+            output = parallel.splitlines()
+            self.assertEqual(len(output), len(rows))
+            for record in output:
+                name, number, column, body = record.split(b":", 3)
+                self.assertEqual(name, b"large")
+                self.assertEqual(body, rows[int(number) - 1])
+                self.assertEqual(int(column), body.index(b"a") + 1)
+
     def test_ranked_output_across_buffer_boundaries(self):
         sizes = (65535, 65536, 65537, 131073)
         lines = [b"main" + b"x" * (size - 4) for size in sizes]
