@@ -20,30 +20,41 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We benchmarked Hay 0.15.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md) and the [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
+We timed Hay 0.15.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. See the [full benchmarks, inputs and commands](BENCHMARK.md) and the [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
 
 ### Regex search in a 50 MB log redirected to stdin
 
 | Platform | `rg` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 30.66 | 4.82 |
-| Linux | 42.95 | 5.34 |
+| Mac | 28.64 | 5.96 |
+| Linux | 41.18 | 5.14 |
 
-The log search returned 28,166 lines. On both machines, `hay` also finished faster than `rg` in all five searches that returned matches in the Linux kernel source tree.
+The log search returned 28,166 lines.
+
+### Searching the Linux kernel for `PM_RESUME`
+
+Hay now prints matches while it searches the remaining files. In Hay 0.15.0, the [wait for the first line](BENCHMARK.md#time-to-the-first-kernel-match) was 391.61 ms on the Mac and 51.80 ms on Linux. Both versions took about the same time to finish.
+
+| Platform | Tool | First line (ms) | All 39 lines and exit (ms) |
+|---|---|---:|---:|
+| Mac | `rg` | 22.83 | 418.81 |
+| Mac | `hay` | 11.53 | 385.88 |
+| Linux | `rg` | 5.90 | 57.52 |
+| Linux | `hay` | 4.27 | 51.69 |
 
 ### Finding Linux kernel headers
 
 | Platform | `fd` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 41.59 | 30.61 |
-| Linux | 14.53 | 10.65 |
+| Mac | 41.92 | 32.43 |
+| Linux | 14.26 | 10.73 |
 
 ### Fuzzy search for `main` in 1 million paths
 
 | Platform | `fzf` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 296.27 | 18.40 |
-| Linux | 300.98 | 29.24 |
+| Mac | 295.73 | 22.54 |
+| Linux | 298.36 | 29.28 |
 
 ## How `hay` compares with `rg` commands
 
@@ -129,7 +140,7 @@ When printing fuzzy matches with `-z --in`, Hay only indexes files that can cont
 
 On macOS, Hay starts with up to six workers when printing directory matches for a fuzzy query, a literal or a regex with a required literal. This reduces contention when opening many small files. Hay can bring in more readers for runs of large files. Setting `--threads` overrides this starting limit.
 
-On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. This can shorten large searches at the cost of more CPU time.
+On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 10% and used 26% more CPU time.
 
 If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips unreadable files and continues searching the others.
 
@@ -346,10 +357,10 @@ python3 -I tests/bench_session.py zig-out/bin/hay ~/develop main README haysrcma
 
 The benchmark times each query through the blank line that ends its reply. The launch column includes startup and a directory scan. The in-memory column measures each query once after the scan, and the repeat column measures the same query again. All three include pipe traffic. The benchmark excludes editor rendering.
 
-To measure how much work the block index saves, use the [prepared kernel and OpenSSL trees](BENCHMARK.md#inputs).
+To measure [how much work the block index saves](BENCHMARK.md#repeated-searches-in-memory), use the [prepared kernel and OpenSSL trees](BENCHMARK.md#inputs).
 
 ```sh
-python3 -I tests/bench_snapshot.py zig-out/bin/hay kernel openssl --runs 5
+python3 -I tests/bench_snapshot.py zig-out/bin/hay kernel ssl --runs 9
 ```
 
 The script checks that Hay, `rg` and both snapshot searches return the same lines and columns. Compare `Fresh Hay` with `Fresh rg` for the time to launch each command, read the files and deliver all matches. Compare `RAM scan` with `RAM index` to measure how much time skipping blocks saves on the same data in memory. Both in-memory searches use one thread. The benchmark reports the cost of loading and indexing the entire tree separately. An editor session can search while its index is incomplete.

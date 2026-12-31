@@ -1,15 +1,17 @@
 # Hay benchmarks
 
-Hay had the lowest median time in all 62 paired comparisons on both machines. For the 50 MB log, Hay took 4.82 ms on the Mac and 5.34 ms on idli, compared with 30.66 ms and 42.95 ms for `rg`. Some results were close. On idli, the regex search on long JSON lines took 46.56 ms with Hay and 47.71 ms with `rg`.
+Hay had the lowest median elapsed time in all 62 paired tests on each machine. The size of the difference depended on the search. On Linux, Hay searched a 50 MB log in 5.14 ms and `rg` took 41.18 ms. For a literal search across the kernel tree, the same tools took 52.12 ms and 58.27 ms. The two were within 0.2 ms on long JSON lines.
 
-We built Hay 0.15.1 from the search code in [`3c417d7`](https://github.com/anoopkcn/hay/commit/3c417d7547f1d29c240d9cc883a6ccf3d7329069) with Zig 0.17.1 and `zig build --release` on each machine. Times are **median elapsed milliseconds** unless stated otherwise. Lower is faster. Compare tools on the same machine.
+We built Hay 0.15.1 from the search code in [`25afea0`](https://github.com/anoopkcn/hay/commit/25afea0e028a51296c3d7062db2bf01bbe12bd16) with Zig 0.17.1 and `zig build --release` on each machine. Times are **median elapsed milliseconds** unless stated otherwise. Lower is faster. Compare tools on the same machine.
 
 | Machine | CPU | System | `rg` | `fd` | `fzf` |
 |---|---|---|---:|---:|---:|
 | Mac | Apple M6, 12 cores | macOS 27.3, arm64, APFS | 16.0.0 | 10.5.2 | 0.77.0 |
 | idli | Intel Core 5 210H, 12 logical CPUs | Linux, x86_64, Btrfs | 16.0.0 | 10.5.2 | 0.75.0 |
 
-In the 67 warm command-line tests, each command ran nine times after an output check and a warmup. The tools took turns running first. Timing started at process launch and included delivering all output to a pipe. The [fresh volume test](#first-walk-on-a-fresh-volume), [version comparison](#short-pipes-and-fuzzy-file-searches) and [editor sessions](#hay-editor-sessions) used separate trials. Small differences can be noise.
+Each of the 67 command-line tests started a fresh process with warm filesystem caches. After an output check and a warmup, each command ran nine times. The tools took turns running first. We timed each command from launch through delivery of all output to a pipe. Five tests measured Hay alone. Small differences can be noise.
+
+Separate trials measured [time to the first match](#time-to-the-first-kernel-match), [directory walks after mounting a volume](#first-walk-on-a-fresh-volume), [changes across releases](#short-pipes-and-fuzzy-file-searches), [editor sessions](#hay-editor-sessions) and [repeated searches in memory](#repeated-searches-in-memory).
 
 ## Text search with ripgrep
 
@@ -19,9 +21,9 @@ The [Blood regex workload](https://github.com/anomalyco/blood-benchmarks/blob/51
 
 | 50 MB input | Lines | Mac Hay | Mac `rg` | idli Hay | idli `rg` |
 |---|---:|---:|---:|---:|---:|
-| One file, one thread | 28,166 | 9.43 | 31.09 | 11.50 | 39.52 |
-| One file, defaults | 28,166 | 4.82 | 30.66 | 5.34 | 42.95 |
-| 72 files, defaults | 28,166 | 5.74 | 11.59 | 6.99 | 12.93 |
+| One file, one thread | 28,166 | 11.32 | 28.75 | 12.24 | 39.22 |
+| One file, defaults | 28,166 | 5.96 | 28.64 | 5.14 | 41.18 |
+| 72 files, defaults | 28,166 | 6.54 | 11.94 | 7.20 | 12.64 |
 
 The single log was a regular file redirected to stdin. Both tools used their default parallelism except in the first row. The directory test split the same lines across 72 files and printed the file, line and column with each match.
 
@@ -31,16 +33,34 @@ These searches cover 79,290 Linux source files (953 MB) and 4,619 OpenSSL 3.1.2 
 
 | Tree and query | Lines | Mac Hay | Mac `rg` | idli Hay | idli `rg` |
 |---|---:|---:|---:|---:|---:|
-| Kernel, literal `PM_RESUME` | 39 | 308.04 | 375.38 | 52.30 | 57.52 |
-| Kernel, `[A-Z]+_RESUME` | 2,132 | 309.46 | 378.57 | 54.26 | 60.76 |
-| Kernel, `\bPM_RESUME\b` | 9 | 310.79 | 378.61 | 52.73 | 58.95 |
-| Kernel, four alternatives | 92 | 318.74 | 379.90 | 60.51 | 67.08 |
-| Kernel, five groups of five word characters | 719 | 375.80 | 422.78 | 119.66 | 207.38 |
-| OpenSSL, `FIXME\|TODO` | 73 | 16.91 | 24.22 | 5.77 | 8.33 |
-| OpenSSL, `char\|int\|long\|size_t\|void` | 101,445 | 21.15 | 28.04 | 12.73 | 15.50 |
-| OpenSSL, `ssl-?3(\.[0-9]+)?` | 660 | 17.65 | 25.12 | 6.71 | 8.24 |
+| Kernel, literal `PM_RESUME` | 39 | 331.94 | 406.34 | 52.12 | 58.27 |
+| Kernel, `[A-Z]+_RESUME` | 2,132 | 340.77 | 404.09 | 54.91 | 60.10 |
+| Kernel, `\bPM_RESUME\b` | 9 | 348.50 | 405.19 | 52.93 | 59.08 |
+| Kernel, four alternatives | 92 | 363.49 | 410.27 | 60.91 | 68.40 |
+| Kernel, five groups of five word characters | 719 | 401.06 | 454.80 | 146.97 | 209.05 |
+| OpenSSL, `FIXME\|TODO` | 73 | 19.21 | 26.48 | 5.71 | 8.51 |
+| OpenSSL, `char\|int\|long\|size_t\|void` | 101,445 | 24.12 | 30.02 | 12.91 | 18.42 |
+| OpenSSL, `ssl-?3(\.[0-9]+)?` | 660 | 19.50 | 27.22 | 5.50 | 8.95 |
 
 The four alternatives were `ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT`. The five-group regex was `\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}`.
+
+### Time to the first kernel match
+
+Hay 0.15.1 sends the first batch of directory matches to the caller while it continues searching. For `PM_RESUME`, this cut the wait for the first line from 391.61 ms to 11.53 ms on the Mac and from 51.80 ms to 4.27 ms on idli. The time to finish changed little.
+
+| Machine | Command | First line | All 39 lines and exit | CPU ms |
+|---|---|---:|---:|---:|
+| Mac | Hay 0.15.0 | 391.61 | 391.98 | 2280.32 |
+| Mac | Hay 0.15.1 | 11.53 | 385.88 | 2239.49 |
+| Mac | `rg` | 22.83 | 418.81 | 4145.25 |
+| idli | Hay 0.15.0 | 51.80 | 52.22 | 393.63 |
+| idli | Hay 0.15.1 | 4.27 | 51.69 | 389.20 |
+| idli | `rg` | 5.90 | 57.52 | 615.90 |
+| idli | Hay 0.15.1 `--threads 12` | 3.90 | 46.31 | 490.99 |
+
+For this separate test, we ran the [kernel commands](#commands-and-checks) in random order for one warmup and nine timed rounds with warm filesystem caches. We timed from launch until the reader received a complete line through a pipe and again until the process exited. We checked all 39 lines after sorting each run. File order can vary between runs.
+
+On idli, raising the limit from the default of eight workers to twelve cut elapsed time by 10% and raised CPU time by 26%.
 
 ### Large files
 
@@ -48,18 +68,18 @@ The subtitle sample contains 4,640,140 lines in 134 MB. The long JSON lines occu
 
 | Input and query | Lines | Mac Hay | Mac `rg` | idli Hay | idli `rg` |
 |---|---:|---:|---:|---:|---:|
-| Subtitles, literal `Sherlock Holmes` | 20 | 3.64 | 10.88 | 5.15 | 14.83 |
-| Subtitles, `Sherlock Holmes` ignoring case | 20 | 3.93 | 18.57 | 5.41 | 22.16 |
-| Subtitles, five names | 20 | 4.10 | 18.61 | 5.64 | 22.88 |
-| Subtitles, `\w+\s+Holmes\s+\w+` | 29 | 3.79 | 11.03 | 5.25 | 14.97 |
-| Subtitles, seven groups of five word characters | 0 | 7.81 | 156.38 | 14.69 | 184.32 |
-| JSON, `abc[a-z0-9]+` | 840 | 20.49 | 24.64 | 46.56 | 47.71 |
-| enwik8, literal `rol` | 13,543 | 7.06 | 14.95 | 7.28 | 20.06 |
-| enwik8, `cycles\|semigroups` | 347 | 4.74 | 16.13 | 5.50 | 20.26 |
-| enwik8, `[A-Z][a-z]{11}ny` | 5 | 6.49 | 11.82 | 8.12 | 16.98 |
-| enwik8, year/month or month/year | 1,020 | 10.01 | 22.14 | 13.74 | 31.51 |
-| enwik8 by name, literal `cycles` | 346 | 6.93 | 13.16 | 7.51 | 16.48 |
-| 10,169-byte Zig file by name, literal `int` | 15 | 2.41 | 3.06 | 0.537 | 1.72 |
+| Subtitles, literal `Sherlock Holmes` | 20 | 4.39 | 13.18 | 5.23 | 14.83 |
+| Subtitles, `Sherlock Holmes` ignoring case | 20 | 4.67 | 20.92 | 5.75 | 22.15 |
+| Subtitles, five names | 20 | 4.80 | 20.82 | 5.64 | 22.69 |
+| Subtitles, `\w+\s+Holmes\s+\w+` | 29 | 4.44 | 13.44 | 5.29 | 15.90 |
+| Subtitles, seven groups of five word characters | 0 | 9.85 | 159.17 | 26.00 | 182.88 |
+| JSON, `abc[a-z0-9]+` | 840 | 24.52 | 29.99 | 47.25 | 47.44 |
+| enwik8, literal `rol` | 13,543 | 8.01 | 16.49 | 7.11 | 18.34 |
+| enwik8, `cycles\|semigroups` | 347 | 5.68 | 17.25 | 5.20 | 18.32 |
+| enwik8, `[A-Z][a-z]{11}ny` | 5 | 7.27 | 13.41 | 7.63 | 15.26 |
+| enwik8, year/month or month/year | 1,020 | 10.86 | 24.22 | 12.98 | 31.83 |
+| enwik8 by name, literal `cycles` | 346 | 8.20 | 14.96 | 7.40 | 13.32 |
+| 10,169-byte Zig file by name, literal `int` | 15 | 2.73 | 3.45 | 0.575 | 1.79 |
 
 These regexes select the five names, the seven groups of word characters and the two date formats, respectively.
 
@@ -75,9 +95,9 @@ These searches use the same million paths as the fuzzy tests. They match contigu
 
 | Query | Paths | Mac Hay | Mac `rg` | idli Hay | idli `rg` |
 |---|---:|---:|---:|---:|---:|
-| `main` | 125,000 | 7.49 | 15.21 | 8.06 | 21.10 |
-| `main` ignoring case | 375,000 | 13.29 | 32.17 | 17.00 | 47.30 |
-| `module-987654` | 1 | 4.47 | 9.85 | 4.10 | 10.99 |
+| `main` | 125,000 | 8.78 | 17.00 | 7.62 | 19.78 |
+| `main` ignoring case | 375,000 | 16.27 | 34.22 | 16.99 | 46.98 |
+| `module-987654` | 1 | 5.64 | 11.31 | 4.01 | 12.30 |
 
 ## Finding files with fd
 
@@ -85,11 +105,11 @@ The photo tree contains 32,768 empty files in 512 leaf directories. The kernel t
 
 | Tree and filter | Paths | Mac Hay | Mac `fd` | idli Hay | idli `fd` |
 |---|---:|---:|---:|---:|---:|
-| Photos, all files | 32,768 | 10.40 | 16.10 | 3.19 | 8.58 |
-| Photos, `\.jpg$` | 16,384 | 10.33 | 16.06 | 4.51 | 9.28 |
-| Photos, `[0-9]\.jpg$` | 8,192 | 10.29 | 16.39 | 5.10 | 7.95 |
-| Kernel, all files | 79,290 | 32.48 | 42.06 | 10.38 | 14.43 |
-| Kernel, `\.h$` | 23,532 | 30.61 | 41.59 | 10.65 | 14.53 |
+| Photos, all files | 32,768 | 10.89 | 16.03 | 3.11 | 7.99 |
+| Photos, `\.jpg$` | 16,384 | 10.88 | 17.04 | 4.58 | 9.25 |
+| Photos, `[0-9]\.jpg$` | 8,192 | 11.24 | 17.11 | 5.26 | 8.87 |
+| Kernel, all files | 79,290 | 33.95 | 42.37 | 10.67 | 14.68 |
+| Kernel, `\.h$` | 23,532 | 32.43 | 41.92 | 10.73 | 14.26 |
 
 ### First walk on a fresh volume
 
@@ -97,9 +117,9 @@ On the Mac, each tool got a separate read-only APFS mount for each of seven tria
 
 | Mac walk | Hay | `fd` |
 |---|---:|---:|
-| First | 97.04 | 206.85 |
-| Second | 9.85 | 15.86 |
-| Third | 9.50 | 15.79 |
+| First | 88.49 | 177.43 |
+| Second | 9.98 | 16.07 |
+| Third | 9.62 | 15.94 |
 
 This tests the first directory walk after a mount. The backing image may have been cached. No system caches were flushed. The idli tests used warm caches only.
 
@@ -109,18 +129,18 @@ Each command read the same list of paths from stdin and ranked the matches. All 
 
 | Input and query | Matches | Mac Hay | Mac `fzf` | idli Hay | idli `fzf` |
 |---|---:|---:|---:|---:|---:|
-| 20,000 paths, `main` | 7,500 | 2.87 | 8.22 | 2.50 | 9.14 |
-| 1,000,000 paths, `main` | 375,000 | 18.40 | 296.27 | 29.24 | 300.98 |
-| 1,000,000 paths, `cmpnt9zig` | 18,518 | 8.15 | 49.81 | 10.10 | 114.18 |
-| 1,000,000 paths, `srcmain` | 375,000 | 21.51 | 315.72 | 36.63 | 351.28 |
-| 1,000,000 paths, `main zig` | 125,000 | 10.81 | 130.65 | 14.66 | 191.74 |
-| 1,000,000 paths, `987654` | 57 | 6.58 | 31.84 | 6.94 | 88.99 |
+| 20,000 paths, `main` | 7,500 | 3.19 | 8.45 | 2.94 | 9.26 |
+| 1,000,000 paths, `main` | 375,000 | 22.54 | 295.73 | 29.28 | 298.36 |
+| 1,000,000 paths, `cmpnt9zig` | 18,518 | 9.25 | 53.85 | 9.86 | 120.23 |
+| 1,000,000 paths, `srcmain` | 375,000 | 25.34 | 317.34 | 36.11 | 348.90 |
+| 1,000,000 paths, `main zig` | 125,000 | 12.73 | 134.03 | 14.52 | 193.47 |
+| 1,000,000 paths, `987654` | 57 | 7.58 | 34.10 | 7.23 | 92.34 |
 
 The generated list contains 1,000,000 paths (81 MB). The smaller input contains its first 20,000 paths. On the full list, fuzzy `main` and case-insensitive literal `main` both matched 375,000 paths. The case-sensitive literal matched 125,000.
 
 ## Searches with no matches
 
-Splitting the same text across 16,384 files instead of 256 raised the time for a literal miss on the Mac from 7.05 ms to 51.63 ms. On idli it rose from 7.50 ms to 11.78 ms. The first three inputs contain the same 166,540,010 bytes of Zig 0.17.1 library text split at line boundaries. The last two inputs are the source trees above. Every command returned zero matches.
+Splitting the same text across 16,384 files instead of 256 raised the time for a literal miss in Hay from 8.03 ms to 68.99 ms on the Mac and from 6.64 ms to 12.05 ms on idli. The first three inputs contain the same 166,540,010 bytes of Zig 0.17.1 library text split at line boundaries. The last two inputs are the source trees above. Every command returned zero matches.
 
 ### File names
 
@@ -128,11 +148,11 @@ The path query was `nonexistent_hay_zzzzz`. Hay checked each path and `fd` check
 
 | Tree | Mac Hay | Mac `fd` | idli Hay | idli `fd` |
 |---|---:|---:|---:|---:|
-| Zig, 256 files | 2.54 | 6.17 | 0.627 | 4.35 |
-| Zig, 2,048 files | 2.99 | 6.23 | 0.798 | 4.07 |
-| Zig, 16,384 files | 6.07 | 11.36 | 2.14 | 8.41 |
-| OpenSSL | 3.93 | 8.21 | 2.24 | 5.92 |
-| Kernel | 29.35 | 42.40 | 5.81 | 14.07 |
+| Zig, 256 files | 2.77 | 6.22 | 0.540 | 4.08 |
+| Zig, 2,048 files | 3.29 | 6.56 | 0.772 | 4.34 |
+| Zig, 16,384 files | 6.31 | 12.02 | 2.15 | 8.14 |
+| OpenSSL | 4.44 | 8.13 | 2.28 | 6.72 |
+| Kernel | 30.72 | 42.34 | 6.00 | 12.38 |
 
 ### File contents
 
@@ -140,26 +160,26 @@ The literal was `nonexistent_hay_zzzzz`. The regex was `\bNONEXISTENT_HAY_[0-9]{
 
 | Tree | Query or limit | Mac Hay | Mac `rg` | idli Hay | idli `rg` |
 |---|---|---:|---:|---:|---:|
-| Zig, 256 files | Literal | 7.05 | 10.83 | 7.50 | 8.52 |
-| Zig, 256 files | Regex | 7.09 | 11.02 | 7.46 | 8.98 |
-| Zig, 256 files | 1 byte | 2.48 | 5.51 | 1.82 | 3.90 |
-| Zig, 256 files | 8,192 bytes | 2.48 | 5.53 | 1.69 | 3.95 |
-| Zig, 2,048 files | Literal | 10.34 | 17.00 | 6.44 | 10.51 |
-| Zig, 2,048 files | Regex | 10.30 | 16.97 | 6.76 | 11.51 |
-| Zig, 2,048 files | 1 byte | 3.37 | 6.95 | 2.20 | 4.95 |
-| Zig, 2,048 files | 8,192 bytes | 3.30 | 6.87 | 2.18 | 5.32 |
-| Zig, 16,384 files | Literal | 51.63 | 74.13 | 11.78 | 20.33 |
-| Zig, 16,384 files | Regex | 51.72 | 74.68 | 13.45 | 20.81 |
-| Zig, 16,384 files | 1 byte | 13.08 | 29.60 | 4.97 | 15.13 |
-| Zig, 16,384 files | 8,192 bytes | 13.11 | 30.30 | 5.30 | 14.92 |
-| OpenSSL | Literal | 18.52 | 26.75 | 5.24 | 7.82 |
-| OpenSSL | Regex | 18.16 | 25.54 | 5.42 | 8.98 |
-| OpenSSL | 1 byte | 3.97 | 8.45 | 2.50 | 5.07 |
-| OpenSSL | 8,192 bytes | 14.67 | 23.06 | 4.09 | 7.83 |
-| Kernel | Literal | 323.39 | 379.85 | 51.20 | 58.59 |
-| Kernel | Regex | 331.78 | 381.71 | 52.51 | 58.55 |
-| Kernel | 1 byte | 32.83 | 67.83 | 13.22 | 16.87 |
-| Kernel | 8,192 bytes | 229.96 | 297.36 | 37.24 | 39.13 |
+| Zig, 256 files | Literal | 8.03 | 11.89 | 6.64 | 8.67 |
+| Zig, 256 files | Regex | 8.08 | 12.28 | 7.30 | 8.94 |
+| Zig, 256 files | 1 byte | 3.03 | 6.47 | 1.77 | 3.24 |
+| Zig, 256 files | 8,192 bytes | 2.71 | 5.81 | 1.80 | 3.32 |
+| Zig, 2,048 files | Literal | 12.37 | 18.61 | 6.58 | 10.72 |
+| Zig, 2,048 files | Regex | 12.22 | 18.67 | 6.92 | 11.22 |
+| Zig, 2,048 files | 1 byte | 3.71 | 8.79 | 2.18 | 4.64 |
+| Zig, 2,048 files | 8,192 bytes | 3.94 | 8.82 | 1.86 | 5.25 |
+| Zig, 16,384 files | Literal | 68.99 | 78.19 | 12.05 | 20.15 |
+| Zig, 16,384 files | Regex | 68.25 | 76.88 | 12.59 | 20.61 |
+| Zig, 16,384 files | 1 byte | 16.00 | 33.19 | 4.97 | 14.16 |
+| Zig, 16,384 files | 8,192 bytes | 15.64 | 33.91 | 4.70 | 15.01 |
+| OpenSSL | Literal | 20.76 | 29.75 | 5.28 | 8.86 |
+| OpenSSL | Regex | 20.68 | 29.08 | 5.60 | 8.85 |
+| OpenSSL | 1 byte | 5.71 | 11.19 | 2.53 | 4.39 |
+| OpenSSL | 8,192 bytes | 17.27 | 25.65 | 4.02 | 6.76 |
+| Kernel | Literal | 409.22 | 410.54 | 51.25 | 58.05 |
+| Kernel | Regex | 383.11 | 411.68 | 52.63 | 57.15 |
+| Kernel | 1 byte | 37.46 | 72.09 | 13.42 | 16.01 |
+| Kernel | 8,192 bytes | 260.48 | 324.80 | 36.61 | 39.11 |
 
 ### Fuzzy file contents
 
@@ -167,32 +187,32 @@ Hay also ran a fuzzy search for `candidate~^~^~^~^~^~^` across file contents. Th
 
 | Tree | Mac Hay | idli Hay |
 |---|---:|---:|
-| Zig, 256 files | 6.98 | 5.96 |
-| Zig, 2,048 files | 10.11 | 5.95 |
-| Zig, 16,384 files | 51.60 | 11.10 |
-| OpenSSL | 17.98 | 5.01 |
-| Kernel | 333.63 | 52.07 |
+| Zig, 256 files | 8.11 | 7.16 |
+| Zig, 2,048 files | 11.83 | 5.65 |
+| Zig, 16,384 files | 66.44 | 10.86 |
+| OpenSSL | 20.67 | 4.99 |
+| Kernel | 372.09 | 51.81 |
 
 ## Short pipes and fuzzy file searches
 
-On idli, Hay 0.15.1 halved the time for a 1 MiB regex pipe compared with 0.15.0. The same search on the Mac changed little. Both machines spent less time on a fuzzy search that found no matches in the 50 MB log.
+On idli, Hay 0.15.1 halved the time for a 1 MiB regex pipe compared with 0.15.0, but took 19% longer for the 4 MiB digit search. Both pipe timings changed by less than 2% on the Mac. Both machines spent less time on the fuzzy search that found no matches in the 50 MB log.
 
 | Machine | Search | 0.14.0 | 0.15.0 | 0.15.1 |
 |---|---|---:|---:|---:|
-| Mac | 1 MiB pipe, log regex | 2.625 | 2.670 | 2.675 |
-| Mac | 4 MiB pipe, digit regex | 4.977 | 4.457 | 4.646 |
-| Mac | 50 MB file, fuzzy `NEEDLE_A` (502 matches) | 10.120 | 7.136 | 7.147 |
-| Mac | 50 MB file, fuzzy `NEEDLE_B` (no matches) | 7.041 | 7.458 | 6.994 |
-| idli | 1 MiB pipe, log regex | 1.057 | 2.138 | 1.069 |
-| idli | 4 MiB pipe, digit regex | 5.066 | 4.536 | 5.266 |
-| idli | 50 MB file, fuzzy `NEEDLE_A` (502 matches) | 17.234 | 12.384 | 12.457 |
-| idli | 50 MB file, fuzzy `NEEDLE_B` (no matches) | 10.880 | 12.897 | 10.903 |
+| Mac | 1 MiB pipe, log regex | 3.127 | 3.190 | 3.220 |
+| Mac | 4 MiB pipe, digit regex | 6.419 | 6.062 | 5.985 |
+| Mac | 50 MB file, fuzzy `NEEDLE_A` (502 matches) | 11.946 | 8.787 | 8.762 |
+| Mac | 50 MB file, fuzzy `NEEDLE_B` (no matches) | 8.872 | 9.404 | 9.003 |
+| idli | 1 MiB pipe, log regex | 1.073 | 2.163 | 1.074 |
+| idli | 4 MiB pipe, digit regex | 5.300 | 4.524 | 5.364 |
+| idli | 50 MB file, fuzzy `NEEDLE_A` (502 matches) | 17.385 | 12.364 | 12.502 |
+| idli | 50 MB file, fuzzy `NEEDLE_B` (no matches) | 10.991 | 12.744 | 11.010 |
 
-Hay now waits until it has processed 2 MiB of piped input before starting regex workers. This avoids starting threads for short streams but leaves less work to share on longer streams. The 4 MiB digit search took 16% longer on idli and 4% longer on the Mac than in 0.15.0.
+Hay now processes 2 MiB of piped input before starting regex workers. This avoids starting threads for short streams but leaves less work to share on longer streams.
 
 For a one-time fuzzy search, Hay now checks whether the file contains a match before building the index. The search for `NEEDLE_B` skips indexing the file entirely.
 
-These are medians of 61 warm runs per build. We alternated the order of the three builds and checked their output and exit status. The 0.15.1 column uses the search code in `3c417d7` before the version bump.
+These are medians of 61 warm runs per build. We alternated the order of the three builds and checked their output and exit status. We built 0.14.0 and 0.15.0 from their release tags with the same Zig version and build options as 0.15.1.
 
 We piped the first 1 MiB or 4 MiB of `log.txt` through `cat` and included its time. The 1 MiB test used the [log regex](#logs) and the 4 MiB test used `[a-z]+=[0-9]{7}`. The fuzzy searches used `hay -z --in log.txt -S 50347177 NEEDLE_A` and the same command with `NEEDLE_B`.
 
@@ -206,22 +226,22 @@ Each row shows the median of five sessions. The first three requests used differ
 
 | Host | Tree | Cache MiB | First | Second | Third | Repeat | Peak MiB |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Mac | Zig, 256 files | 0 | 5.33 | 2.64 | 2.49 | 2.47 | 25.8 |
-| Mac | Zig, 256 files | 64 | 9.12 | 2.28 | 2.24 | 1.85 | 77.8 |
-| Mac | Zig, 256 files | 256 | 19.51 | 1.15 | 1.07 | 0.015 | 206.8 |
-| Mac | Zig, 16,384 files | 0 | 65.50 | 58.87 | 58.69 | 58.67 | 16.2 |
-| Mac | Zig, 16,384 files | 64 | 67.51 | 43.45 | 43.44 | 43.08 | 70.3 |
-| Mac | Zig, 16,384 files | 256 | 76.03 | 1.20 | 1.09 | 0.015 | 204.8 |
-| Mac | Kernel | 0 | 382.49 | 348.40 | 349.47 | 348.06 | 41.9 |
-| Mac | Kernel | 256 | 391.18 | 284.80 | 282.60 | 281.30 | 246.0 |
-| idli | Zig, 256 files | 0 | 9.71 | 5.87 | 5.52 | 5.47 | 20.3 |
-| idli | Zig, 256 files | 64 | 20.87 | 5.41 | 5.48 | 4.81 | 73.4 |
-| idli | Zig, 256 files | 256 | 46.14 | 2.84 | 2.65 | 0.037 | 201.7 |
-| idli | Zig, 16,384 files | 0 | 15.22 | 11.17 | 11.20 | 11.32 | 17.6 |
-| idli | Zig, 16,384 files | 64 | 32.60 | 8.60 | 8.39 | 7.94 | 70.6 |
-| idli | Zig, 16,384 files | 256 | 65.69 | 2.87 | 2.63 | 0.029 | 202.4 |
-| idli | Kernel | 0 | 61.32 | 53.20 | 54.24 | 53.67 | 26.9 |
-| idli | Kernel | 256 | 135.91 | 46.55 | 46.63 | 44.57 | 224.3 |
+| Mac | Zig, 256 files | 0 | 5.76 | 2.97 | 3.09 | 3.01 | 26.7 |
+| Mac | Zig, 256 files | 64 | 10.27 | 4.72 | 2.84 | 2.79 | 82.9 |
+| Mac | Zig, 256 files | 256 | 21.32 | 1.80 | 1.19 | 0.180 | 210.4 |
+| Mac | Zig, 16,384 files | 0 | 68.96 | 61.93 | 61.98 | 62.29 | 16.1 |
+| Mac | Zig, 16,384 files | 64 | 71.51 | 45.79 | 45.84 | 45.70 | 71.0 |
+| Mac | Zig, 16,384 files | 256 | 81.33 | 2.82 | 1.53 | 0.214 | 213.5 |
+| Mac | Kernel | 0 | 413.64 | 375.60 | 377.96 | 375.91 | 41.1 |
+| Mac | Kernel | 256 | 425.73 | 312.42 | 309.78 | 309.42 | 262.4 |
+| idli | Zig, 256 files | 0 | 9.64 | 5.69 | 5.43 | 5.34 | 20.3 |
+| idli | Zig, 256 files | 64 | 19.80 | 5.89 | 5.82 | 4.89 | 73.8 |
+| idli | Zig, 256 files | 256 | 46.54 | 3.41 | 3.10 | 0.587 | 201.5 |
+| idli | Zig, 16,384 files | 0 | 15.98 | 10.70 | 10.88 | 11.14 | 17.4 |
+| idli | Zig, 16,384 files | 64 | 32.70 | 8.70 | 8.79 | 8.22 | 71.1 |
+| idli | Zig, 16,384 files | 256 | 66.40 | 3.44 | 3.14 | 0.445 | 202.5 |
+| idli | Kernel | 0 | 61.47 | 53.04 | 53.84 | 53.86 | 27.1 |
+| idli | Kernel | 256 | 134.75 | 46.80 | 47.76 | 44.50 | 223.0 |
 
 On idli, Linux inotify counted 256 opens on the first request for 256 files at each budget. With 0, 64 and 256 MiB, each later request opened 256, 186 and 0 files respectively. Hay rereads uncached files so edits can appear on the next query.
 
@@ -233,16 +253,16 @@ These are medians of three sessions with a limit of 64 results. The first two ro
 
 | Request | Query | Mac 256 MiB | Mac 0 MiB | idli 256 MiB | idli 0 MiB |
 |---|---|---:|---:|---:|---:|
-| First visible reply | `PM_RESUME` | 47.87 | 383.04 | 33.71 | 62.75 |
-| First complete reply | `PM_RESUME` | 395.79 | 383.04 | 136.06 | 62.75 |
-| Shorten | `PM` | 1.29 | 0.262 | 2.88 | 2.05 |
-| Type | `PM_` | 0.296 | 4.63 | 0.686 | 2.12 |
-| Extend | `PM_RESUM` | 291.61 | 350.15 | 45.11 | 53.85 |
-| Complete | `PM_RESUME` | 291.91 | 352.77 | 46.17 | 54.34 |
-| Backspace | `PM_RESUM` | 289.51 | 357.04 | 45.99 | 54.84 |
-| Complete again | `PM_RESUME` | 290.31 | 347.44 | 45.98 | 55.19 |
-| Refresh | `PM_RESUME` | 358.50 | 375.08 | 79.34 | 58.72 |
-| Repeat | `PM_RESUME` | 287.95 | 348.82 | 45.11 | 54.53 |
+| First visible reply | `PM_RESUME` | 50.74 | 410.08 | 26.15 | 62.24 |
+| First complete reply | `PM_RESUME` | 422.43 | 410.08 | 137.98 | 62.24 |
+| Shorten | `PM` | 2.61 | 0.368 | 3.09 | 1.80 |
+| Type | `PM_` | 2.16 | 5.12 | 1.07 | 1.44 |
+| Extend | `PM_RESUM` | 308.44 | 375.96 | 44.70 | 53.43 |
+| Complete | `PM_RESUME` | 310.23 | 378.77 | 45.03 | 54.54 |
+| Backspace | `PM_RESUM` | 307.71 | 377.02 | 45.43 | 54.77 |
+| Complete again | `PM_RESUME` | 310.41 | 376.19 | 45.91 | 55.08 |
+| Refresh | `PM_RESUME` | 383.22 | 409.28 | 78.81 | 58.51 |
+| Repeat | `PM_RESUME` | 308.63 | 377.48 | 44.71 | 53.98 |
 
 With the default 256 MiB budget, Hay can fill the page from cached matches for `PM` and `PM_`. The full `PM_RESUME` query returns only 39 lines, so Hay also searches uncached files.
 
@@ -250,93 +270,121 @@ With the default 256 MiB budget, Hay can fill the page from cached matches for `
 
 | Request | Query | Mac | idli |
 |---|---|---:|---:|
-| First visible reply | `TODO` | 12.50 | 14.97 |
-| First complete reply | `TODO` | 25.42 | 22.55 |
-| Shorten | `TO` | 0.457 | 1.17 |
-| Type | `TOD` | 0.193 | 0.413 |
-| Repeat | `TOD` | 0.038 | 0.090 |
-| Complete | `TODO` | 0.032 | 0.064 |
-| Backspace | `TOD` | 0.034 | 0.055 |
-| Complete again | `TODO` | 0.031 | 0.054 |
-| Refresh | `TODO` | 3.77 | 2.20 |
-| Repeat | `TODO` | 0.044 | 0.066 |
+| First visible reply | `TODO` | 12.79 | 5.71 |
+| First complete reply | `TODO` | 26.16 | 22.64 |
+| Shorten | `TO` | 0.586 | 1.29 |
+| Type | `TOD` | 0.298 | 0.529 |
+| Repeat | `TOD` | 0.222 | 0.364 |
+| Complete | `TODO` | 0.135 | 0.390 |
+| Backspace | `TOD` | 0.136 | 0.308 |
+| Complete again | `TODO` | 0.115 | 0.279 |
+| Refresh | `TODO` | 4.29 | 2.50 |
+| Repeat | `TODO` | 1.93 | 0.283 |
+
+## Repeated searches in memory
+
+The block index helps most when a query requires a rare sequence of bytes. For `PM_RESUME`, the index reduced the kernel text Hay had to search from 953 MB to about 0.3 MB. The five-group regex has no required literal, so Hay still searched all 953 MB.
+
+The [snapshot benchmark](tests/bench_snapshot.py) loads the entire tree and builds an index in memory. It then searches the same text on one thread with and without the index. The table shows medians of nine runs including output. These times exclude setup. A fresh `hay` command reads files as it searches and has no saved index to reuse.
+
+| Tree and query | Mac scan | Mac indexed | idli scan | idli indexed |
+|---|---:|---:|---:|---:|
+| Kernel, literal `PM_RESUME` | 19.16 | 0.280 | 40.82 | 0.569 |
+| Kernel, `[A-Z]+_RESUME` | 29.55 | 2.10 | 54.25 | 2.62 |
+| Kernel, `\bPM_RESUME\b` | 22.66 | 0.318 | 51.65 | 0.682 |
+| Kernel, four alternatives | 60.02 | 1.54 | 69.65 | 2.59 |
+| Kernel, five groups of five word characters | 196.41 | 193.17 | 478.94 | 478.05 |
+| OpenSSL, `FIXME\|TODO` | 1.84 | 0.126 | 2.89 | 0.169 |
+| OpenSSL, `char\|int\|long\|size_t\|void` | 16.36 | 16.20 | 18.82 | 17.97 |
+| OpenSSL, `ssl-?3(\.[0-9]+)?` | 1.64 | 0.989 | 2.53 | 1.19 |
+
+The setup cost matters for short sessions. The table below includes the time from launch through the first complete reply for `PM_RESUME` on the kernel and `FIXME|TODO` on OpenSSL. Each column gives its own median. The index size excludes the text itself.
+
+| Machine | Tree | Load | Build index | First reply | Index MiB |
+|---|---|---:|---:|---:|---:|
+| Mac | Kernel | 483.25 | 96.11 | 577.50 | 246.72 |
+| Mac | OpenSSL | 21.57 | 3.35 | 27.18 | 9.88 |
+| idli | Kernel | 338.88 | 128.96 | 469.15 | 246.72 |
+| idli | OpenSSL | 18.20 | 6.45 | 25.47 | 9.91 |
+
+To reproduce these measurements, run `python3 -I tests/bench_snapshot.py zig-out/bin/hay kernel ssl --runs 9` from the repository with the [prepared trees](#inputs) named `kernel` and `ssl`. The [editor session](#hay-editor-sessions) uses a cache budget and can answer queries before indexing finishes.
 
 ## CPU time
 
-CPU time adds the time spent by all threads in a process. It can exceed elapsed time when several cores work in parallel. On the Mac, Hay used 13.09 ms of CPU for the single log with default settings and `rg` used 28.63 ms. On the subtitle search for `Sherlock Holmes`, Hay finished sooner but used more CPU time (17.69 ms against 9.90 ms).
+CPU time adds the time spent by all threads in a process. It can exceed elapsed time when several cores work in parallel. On the Mac, Hay used 14.68 ms of CPU for the single log with default settings and `rg` used 26.00 ms. On the subtitle search for `Sherlock Holmes`, Hay finished sooner but used more CPU time (20.95 ms against 11.94 ms).
 
 <details>
 <summary>Median CPU milliseconds for all 67 warm command-line tests</summary>
 
 | Search | Tool | Hay (Mac) | Tool (Mac) | Hay (idli) | Tool (idli) |
 |---|---|---:|---:|---:|---:|
-| Log, one file, one thread | `rg` | 7.61 | 29.10 | 11.00 | 39.04 |
-| Log, one file, defaults | `rg` | 13.09 | 28.63 | 25.53 | 42.28 |
-| Log, 72 files, defaults | `rg` | 14.07 | 50.35 | 30.18 | 79.54 |
-| Kernel, literal `PM_RESUME` | `rg` | 1829.02 | 4001.21 | 392.69 | 611.99 |
-| Kernel, `[A-Z]+_RESUME` | `rg` | 1831.65 | 4028.03 | 410.66 | 606.13 |
-| Kernel, `\bPM_RESUME\b` | `rg` | 1838.51 | 4046.92 | 395.38 | 616.33 |
-| Kernel, four alternatives | `rg` | 1893.44 | 4091.05 | 455.54 | 726.80 |
-| Kernel, five groups of five word characters | `rg` | 4079.21 | 4673.84 | 928.62 | 2264.04 |
-| OpenSSL, `FIXME\|TODO` | `rg` | 86.91 | 209.11 | 29.34 | 43.53 |
-| OpenSSL, `char\|int\|long\|size_t\|void` | `rg` | 97.32 | 224.56 | 58.79 | 97.71 |
-| OpenSSL, `ssl-?3(\.[0-9]+)?` | `rg` | 91.17 | 207.05 | 37.08 | 40.34 |
-| Subtitles, literal `Sherlock Holmes` | `rg` | 17.69 | 9.90 | 35.17 | 14.60 |
-| Subtitles, `Sherlock Holmes` ignoring case | `rg` | 19.31 | 17.55 | 37.64 | 21.61 |
-| Subtitles, five names | `rg` | 22.03 | 17.62 | 40.76 | 22.48 |
-| Subtitles, `\w+\s+Holmes\s+\w+` | `rg` | 18.15 | 10.02 | 36.12 | 14.78 |
-| Subtitles, seven groups of five word characters | `rg` | 64.74 | 155.32 | 141.59 | 183.55 |
-| JSON, `abc[a-z0-9]+` | `rg` | 19.95 | 13.62 | 54.66 | 23.71 |
-| enwik8, literal `rol` | `rg` | 18.99 | 12.46 | 36.70 | 19.19 |
-| enwik8, `cycles\|semigroups` | `rg` | 20.31 | 14.37 | 38.65 | 19.90 |
-| enwik8, `[A-Z][a-z]{11}ny` | `rg` | 41.22 | 9.98 | 67.47 | 16.72 |
-| enwik8, year/month or month/year | `rg` | 76.29 | 20.41 | 124.43 | 31.19 |
-| enwik8 by name, literal `cycles` | `rg` | 24.01 | 10.66 | 43.13 | 16.06 |
-| 10,169-byte Zig file by name, literal `int` | `rg` | 0.853 | 1.44 | 0.428 | 1.57 |
-| Literal path, `main` | `rg` | 15.31 | 12.42 | 31.16 | 19.88 |
-| Literal path, `main` ignoring case | `rg` | 19.89 | 27.10 | 49.28 | 40.63 |
-| Literal path, `module-987654` | `rg` | 12.74 | 7.52 | 24.65 | 10.77 |
-| Photos, all files | `fd` | 46.08 | 108.99 | 11.16 | 33.35 |
-| Photos, `\.jpg$` | `fd` | 46.05 | 109.73 | 11.18 | 37.32 |
-| Photos, `[0-9]\.jpg$` | `fd` | 45.63 | 109.76 | 11.43 | 35.91 |
-| Kernel, all files | `fd` | 165.98 | 386.28 | 57.33 | 97.85 |
-| Kernel, `\.h$` | `fd` | 157.83 | 386.25 | 57.59 | 102.40 |
-| 20,000 paths, `main` | `fzf` | 1.63 | 10.31 | 3.07 | 18.97 |
-| 1,000,000 paths, `main` | `fzf` | 53.76 | 413.92 | 110.76 | 746.34 |
-| 1,000,000 paths, `cmpnt9zig` | `fzf` | 34.23 | 127.97 | 59.41 | 375.83 |
-| 1,000,000 paths, `srcmain` | `fzf` | 89.49 | 639.64 | 183.98 | 1361.72 |
-| 1,000,000 paths, `main zig` | `fzf` | 36.54 | 296.19 | 67.57 | 756.37 |
-| 1,000,000 paths, `987654` | `fzf` | 28.04 | 65.70 | 46.16 | 169.38 |
-| Zig, 256 files, path miss | `fd` | 0.946 | 2.89 | 0.488 | 4.83 |
-| Zig, 256 files, literal miss | `rg` | 23.90 | 32.07 | 36.92 | 46.96 |
-| Zig, 256 files, regex miss | `rg` | 23.42 | 32.79 | 38.31 | 48.79 |
-| Zig, 256 files, miss with a limit of 1 byte | `rg` | 0.912 | 2.47 | 3.20 | 3.37 |
-| Zig, 256 files, miss with a limit of 8,192 bytes | `rg` | 0.906 | 2.34 | 3.05 | 3.66 |
-| Zig, 256 files, fuzzy miss | - | 23.86 | - | 33.95 | - |
-| Zig, 2,048 files, path miss | `fd` | 1.39 | 3.19 | 0.668 | 5.57 |
-| Zig, 2,048 files, literal miss | `rg` | 39.17 | 96.15 | 35.67 | 57.14 |
-| Zig, 2,048 files, regex miss | `rg` | 40.04 | 98.40 | 37.69 | 56.09 |
-| Zig, 2,048 files, miss with a limit of 1 byte | `rg` | 1.76 | 4.44 | 4.70 | 4.84 |
-| Zig, 2,048 files, miss with a limit of 8,192 bytes | `rg` | 1.72 | 4.33 | 4.98 | 4.88 |
-| Zig, 2,048 files, fuzzy miss | - | 39.48 | - | 34.93 | - |
-| Zig, 16,384 files, path miss | `fd` | 4.39 | 9.37 | 2.04 | 12.68 |
-| Zig, 16,384 files, literal miss | `rg` | 278.80 | 687.73 | 76.13 | 113.58 |
-| Zig, 16,384 files, regex miss | `rg` | 280.49 | 687.66 | 79.92 | 114.64 |
-| Zig, 16,384 files, miss with a limit of 1 byte | `rg` | 10.87 | 25.67 | 18.85 | 15.54 |
-| Zig, 16,384 files, miss with a limit of 8,192 bytes | `rg` | 10.78 | 26.28 | 19.78 | 14.65 |
-| Zig, 16,384 files, fuzzy miss | - | 280.40 | - | 73.39 | - |
-| OpenSSL, path miss | `fd` | 8.17 | 14.34 | 5.81 | 10.33 |
-| OpenSSL, literal miss | `rg` | 87.94 | 206.57 | 27.24 | 38.25 |
-| OpenSSL, regex miss | `rg` | 86.57 | 208.70 | 27.82 | 38.75 |
-| OpenSSL, miss with a limit of 1 byte | `rg` | 8.27 | 26.79 | 8.52 | 10.64 |
-| OpenSSL, miss with a limit of 8,192 bytes | `rg` | 68.34 | 172.37 | 19.96 | 28.85 |
-| OpenSSL, fuzzy miss | - | 86.23 | - | 26.41 | - |
-| Kernel, path miss | `fd` | 150.77 | 370.51 | 45.11 | 86.15 |
-| Kernel, literal miss | `rg` | 1910.89 | 3994.08 | 383.26 | 607.18 |
-| Kernel, regex miss | `rg` | 1955.12 | 4073.90 | 396.24 | 616.43 |
-| Kernel, miss with a limit of 1 byte | `rg` | 170.54 | 629.69 | 92.51 | 138.07 |
-| Kernel, miss with a limit of 8,192 bytes | `rg` | 1349.26 | 3130.14 | 275.69 | 391.97 |
-| Kernel, fuzzy miss | - | 1969.86 | - | 392.71 | - |
+| Log, one file, one thread | `rg` | 8.55 | 26.27 | 11.78 | 38.74 |
+| Log, one file, defaults | `rg` | 14.68 | 26.00 | 25.33 | 40.64 |
+| Log, 72 files, defaults | `rg` | 15.81 | 50.68 | 30.78 | 79.66 |
+| Kernel, literal `PM_RESUME` | `rg` | 1951.43 | 3946.86 | 391.93 | 621.94 |
+| Kernel, `[A-Z]+_RESUME` | `rg` | 2013.52 | 4172.28 | 412.30 | 613.33 |
+| Kernel, `\bPM_RESUME\b` | `rg` | 2052.23 | 4198.86 | 397.56 | 617.23 |
+| Kernel, four alternatives | `rg` | 2146.30 | 4188.14 | 458.42 | 729.71 |
+| Kernel, five groups of five word characters | `rg` | 4199.80 | 4750.68 | 1146.29 | 2263.89 |
+| OpenSSL, `FIXME\|TODO` | `rg` | 99.80 | 212.02 | 29.20 | 43.57 |
+| OpenSSL, `char\|int\|long\|size_t\|void` | `rg` | 109.04 | 234.90 | 57.95 | 97.72 |
+| OpenSSL, `ssl-?3(\.[0-9]+)?` | `rg` | 98.48 | 215.63 | 28.12 | 39.54 |
+| Subtitles, literal `Sherlock Holmes` | `rg` | 20.95 | 11.94 | 34.09 | 14.63 |
+| Subtitles, `Sherlock Holmes` ignoring case | `rg` | 23.67 | 19.65 | 38.86 | 21.89 |
+| Subtitles, five names | `rg` | 25.05 | 19.63 | 40.45 | 22.37 |
+| Subtitles, `\w+\s+Holmes\s+\w+` | `rg` | 20.22 | 12.24 | 34.87 | 15.67 |
+| Subtitles, seven groups of five word characters | `rg` | 79.54 | 157.60 | 275.09 | 182.41 |
+| JSON, `abc[a-z0-9]+` | `rg` | 20.94 | 15.03 | 52.19 | 22.68 |
+| enwik8, literal `rol` | `rg` | 21.43 | 13.45 | 33.26 | 17.45 |
+| enwik8, `cycles\|semigroups` | `rg` | 21.71 | 15.23 | 35.13 | 17.92 |
+| enwik8, `[A-Z][a-z]{11}ny` | `rg` | 42.27 | 11.03 | 64.14 | 15.04 |
+| enwik8, year/month or month/year | `rg` | 76.49 | 21.72 | 121.29 | 31.51 |
+| enwik8 by name, literal `cycles` | `rg` | 25.24 | 11.62 | 43.23 | 12.96 |
+| 10,169-byte Zig file by name, literal `int` | `rg` | 0.959 | 1.74 | 0.466 | 1.63 |
+| Literal path, `main` | `rg` | 16.77 | 12.92 | 30.58 | 18.59 |
+| Literal path, `main` ignoring case | `rg` | 20.83 | 27.14 | 50.66 | 44.13 |
+| Literal path, `module-987654` | `rg` | 14.14 | 8.33 | 24.15 | 12.10 |
+| Photos, all files | `fd` | 46.28 | 102.52 | 11.06 | 33.52 |
+| Photos, `\.jpg$` | `fd` | 46.73 | 101.84 | 11.07 | 36.89 |
+| Photos, `[0-9]\.jpg$` | `fd` | 47.26 | 102.21 | 11.38 | 35.49 |
+| Kernel, all files | `fd` | 170.05 | 360.66 | 57.32 | 99.18 |
+| Kernel, `\.h$` | `fd` | 165.12 | 353.25 | 58.12 | 103.78 |
+| 20,000 paths, `main` | `fzf` | 1.76 | 9.45 | 3.48 | 21.30 |
+| 1,000,000 paths, `main` | `fzf` | 53.53 | 412.73 | 109.27 | 763.10 |
+| 1,000,000 paths, `cmpnt9zig` | `fzf` | 34.41 | 129.37 | 59.75 | 382.33 |
+| 1,000,000 paths, `srcmain` | `fzf` | 87.97 | 637.34 | 183.32 | 1358.33 |
+| 1,000,000 paths, `main zig` | `fzf` | 36.73 | 297.28 | 68.28 | 752.55 |
+| 1,000,000 paths, `987654` | `fzf` | 27.63 | 68.15 | 46.47 | 171.25 |
+| Zig, 256 files, path miss | `fd` | 1.00 | 2.82 | 0.432 | 4.65 |
+| Zig, 256 files, literal miss | `rg` | 26.22 | 34.07 | 35.63 | 47.79 |
+| Zig, 256 files, regex miss | `rg` | 26.20 | 32.89 | 36.51 | 48.67 |
+| Zig, 256 files, miss with a limit of 1 byte | `rg` | 1.08 | 2.71 | 3.05 | 3.16 |
+| Zig, 256 files, miss with a limit of 8,192 bytes | `rg` | 1.02 | 2.71 | 3.04 | 3.09 |
+| Zig, 256 files, fuzzy miss | - | 26.09 | - | 36.51 | - |
+| Zig, 2,048 files, path miss | `fd` | 1.55 | 3.56 | 0.672 | 5.63 |
+| Zig, 2,048 files, literal miss | `rg` | 44.40 | 102.83 | 35.08 | 56.71 |
+| Zig, 2,048 files, regex miss | `rg` | 44.43 | 99.63 | 36.92 | 55.35 |
+| Zig, 2,048 files, miss with a limit of 1 byte | `rg` | 1.87 | 5.66 | 5.00 | 4.75 |
+| Zig, 2,048 files, miss with a limit of 8,192 bytes | `rg` | 1.86 | 5.43 | 4.46 | 5.03 |
+| Zig, 2,048 files, fuzzy miss | - | 43.33 | - | 34.06 | - |
+| Zig, 16,384 files, path miss | `fd` | 4.41 | 9.31 | 2.11 | 12.15 |
+| Zig, 16,384 files, literal miss | `rg` | 370.93 | 702.09 | 75.19 | 111.77 |
+| Zig, 16,384 files, regex miss | `rg` | 368.31 | 694.48 | 77.27 | 112.41 |
+| Zig, 16,384 files, miss with a limit of 1 byte | `rg` | 12.70 | 30.61 | 18.72 | 15.19 |
+| Zig, 16,384 files, miss with a limit of 8,192 bytes | `rg` | 12.66 | 30.75 | 18.44 | 15.28 |
+| Zig, 16,384 files, fuzzy miss | - | 356.95 | - | 71.28 | - |
+| OpenSSL, path miss | `fd` | 8.18 | 12.12 | 5.39 | 11.37 |
+| OpenSSL, literal miss | `rg` | 96.10 | 213.07 | 26.51 | 38.52 |
+| OpenSSL, regex miss | `rg` | 95.81 | 209.20 | 27.75 | 37.50 |
+| OpenSSL, miss with a limit of 1 byte | `rg` | 10.75 | 31.81 | 8.75 | 10.22 |
+| OpenSSL, miss with a limit of 8,192 bytes | `rg` | 74.57 | 188.73 | 19.34 | 27.85 |
+| OpenSSL, fuzzy miss | - | 96.25 | - | 25.98 | - |
+| Kernel, path miss | `fd` | 155.27 | 359.30 | 45.35 | 84.81 |
+| Kernel, literal miss | `rg` | 2381.26 | 4206.42 | 386.08 | 610.94 |
+| Kernel, regex miss | `rg` | 2227.95 | 4198.24 | 398.58 | 616.58 |
+| Kernel, miss with a limit of 1 byte | `rg` | 193.57 | 648.60 | 92.90 | 137.95 |
+| Kernel, miss with a limit of 8,192 bytes | `rg` | 1512.55 | 3135.47 | 272.19 | 390.71 |
+| Kernel, fuzzy miss | - | 2185.75 | - | 391.38 | - |
 
 </details>
 
