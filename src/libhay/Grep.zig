@@ -153,9 +153,22 @@ fn deferRead(g: *Grep, path: []const u8, stamp: Stamp) !bool {
     return true;
 }
 
+const CacheSource = union(enum) {
+    indexed: ?*Store.FileIndex,
+    slab: struct { index: *Store.FileIndex, parts: ?[]const []const u32 },
+};
+
 fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *Store.FileIndex) !bool {
     const limit = (g.options.memory -| data.len) / bytes_per_line;
     const count = try index.split(g.store.gpa, data, limit);
+    return g.consumeSource(path, stamp, data, count, .{ .indexed = index });
+}
+
+fn consumeSlab(g: *Grep, path: []const u8, stamp: Stamp, index: *Store.FileIndex, len: usize, count: u64, parts: ?[]const []const u32) !bool {
+    return g.consumeSource(path, stamp, index.slab.?[0..len], count, .{ .slab = .{ .index = index, .parts = parts } });
+}
+
+fn consumeSource(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, source: CacheSource) !bool {
     var announce = false;
     defer if (announce) g.progress.?.notify(g.progress.?.ctx);
     g.mutex.lockUncancelable(g.io);
@@ -165,7 +178,7 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *S
         try g.deferFile(path, stamp, cost);
         return false;
     }
-    try g.add(path, stamp, data, count, index);
+    try g.addSource(path, stamp, data, count, source);
     if (g.progress != null) {
         const now = Io.Timestamp.now(g.io, .awake).nanoseconds;
         if (now >= g.next_update) {
@@ -177,13 +190,23 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *S
 }
 
 fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, index: ?*Store.FileIndex) !void {
+    return g.addSource(path, stamp, data, count, .{ .indexed = index });
+}
+
+fn addSource(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, source: CacheSource) !void {
     const gpa = g.store.gpa;
     const name = try gpa.dupe(u8, path);
     errdefer gpa.free(name);
     try g.files.ensureUnusedCapacity(gpa, 1);
     try g.by_path.ensureUnusedCapacity(gpa, 1);
     const first = g.store.lineCount();
-    const stored = try g.store.appendIndexed(data, index);
+    const stored = switch (source) {
+        .indexed => |index| try g.store.appendIndexed(data, index),
+        .slab => |slab| if (slab.parts) |parts|
+            try g.store.appendSlabParts(slab.index, data.len, parts)
+        else
+            try g.store.appendSlab(g.io, slab.index, data.len),
+    };
     g.by_path.putAssumeCapacity(name, g.files.items.len);
     g.files.appendAssumeCapacity(.{ .path = name, .stamp = stamp, .data = stored, .first = first, .count = count });
     g.used.store(g.used.raw + cacheCost(data, count), .monotonic);
@@ -473,18 +496,29 @@ fn Readers(comptime Sink: type) type {
                 var buffer = std.ArrayList(u8).initBuffer(input.ptr[head..worker.buffer.capacity]);
                 buffer.items.len = lookback + end - head;
                 const cr = info.?.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
-                piece.saved = try p.collect(&worker.state, text.normalize(&buffer, cr));
+                piece.saved = try p.collect(&worker.state, &buffer, cr);
             }
 
-            fn collect(p: *Pieces, state: *State, data: []const u8) !?[]Hit {
+            fn collect(p: *Pieces, state: *State, buffer: *std.ArrayList(u8), cr: bool) !?[]Hit {
                 const sink = p.pool.sink;
-                var lines = state.candidates(sink.query, data);
+                const raw_len = buffer.items.len;
+                var lines = state.candidates(sink.query, text.normalize(buffer, false));
+                const trim_cr_until = if (cr and lines.matcher == null) raw_len else 0;
+                if (cr and lines.matcher != null) {
+                    buffer.items.len = raw_len;
+                    lines = state.candidates(sink.query, text.normalize(buffer, true));
+                }
                 var hits: [16]Hit = undefined;
                 var n: usize = 0;
                 var left = p.allowance;
-                while (lines.nextNumbered()) |line| {
+                while (lines.nextNumbered()) |raw| {
+                    const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
                     if (n == hits.len or @sizeOf(Hit) + line.len > left) return null;
-                    const span = lines.exactSpan() orelse state.find(sink.query, line, sink.full_span) orelse continue;
+                    const exact = lines.exactSpan();
+                    const span = if (exact != null and exact.?.end <= line.len)
+                        exact.?
+                    else
+                        state.find(sink.query, line, sink.full_span) orelse continue;
                     hits[n] = .{ .number = lines.number, .span = span, .line = line };
                     n += 1;
                     left -= @sizeOf(Hit) + line.len;
@@ -523,6 +557,303 @@ fn Readers(comptime Sink: type) type {
                 }
                 _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
                 try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines);
+            }
+        };
+
+        const ParallelLoad = struct {
+            const chunk_size = 1 << 20;
+            const Seam = struct {
+                first: usize = 0,
+                last: usize = 0,
+                lines: u64 = 0,
+                ends: []u32 = &.{},
+            };
+
+            const Result = struct {
+                cr: bool,
+                lines: u64,
+                parts: ?[][]u32,
+
+                fn deinit(r: *Result, gpa: Allocator) void {
+                    if (r.parts) |parts| {
+                        for (parts) |p| gpa.free(p);
+                        gpa.free(parts);
+                    }
+                }
+            };
+
+            pool: *Pool,
+            buf: []u8,
+            seams: []Seam,
+            collect_ends: bool,
+            queue: Io.Queue(usize),
+            invalid: std.atomic.Value(bool) = .init(false),
+            has_cr: std.atomic.Value(bool) = .init(false),
+
+            fn work(job: *ParallelLoad) void {
+                while (job.queue.getOneUncancelable(job.pool.io)) |i| {
+                    if (job.invalid.load(.monotonic) or job.pool.stopped()) continue;
+                    const start = i * chunk_size;
+                    const end = @min(job.buf.len, start + chunk_size);
+                    const piece = job.buf[start..end];
+                    const first = if (i == 0) 0 else Pieces.continuations(piece);
+                    if (first > 3) {
+                        job.invalid.store(true, .monotonic);
+                        continue;
+                    }
+                    var last = piece.len;
+                    if (end < job.buf.len and last > first and piece[last - 1] >= 0x80) {
+                        var back: usize = 0;
+                        while (last > first and back < 3 and piece[last - 1] & 0xc0 == 0x80) {
+                            last -= 1;
+                            back += 1;
+                        }
+                        if (last > first and piece[last - 1] >= 0xc0) last -= 1;
+                    }
+                    const info = text.inspect(piece[first..last], true) orelse {
+                        job.invalid.store(true, .monotonic);
+                        continue;
+                    };
+                    if (info.cr) job.has_cr.store(true, .monotonic);
+                    var ends: []u32 = &.{};
+                    const extra: usize = @intFromBool(end == job.buf.len and piece[piece.len - 1] != '\n');
+                    const end_count = info.lines + extra;
+                    if (job.collect_ends and !job.has_cr.load(.monotonic) and end_count != 0) {
+                        ends = job.pool.gpa.alloc(u32, end_count) catch |err| {
+                            job.invalid.store(true, .monotonic);
+                            job.pool.fail(err);
+                            continue;
+                        };
+                        var newlines: Store.Newlines = .{ .bytes = piece, .at = 0 };
+                        var k: usize = 0;
+                        while (newlines.next()) |nl| {
+                            ends[k] = @intCast(start + nl + 1);
+                            k += 1;
+                        }
+                        if (extra != 0) ends[k] = @intCast(end + 1);
+                    }
+                    job.seams[i] = .{ .first = start + first, .last = start + last, .lines = info.lines, .ends = ends };
+                } else |_| {}
+            }
+
+            fn run(pool: *Pool, file: Io.File, buf: []u8, workers: usize, collect_ends: bool) !?Result {
+                const count = (buf.len + chunk_size - 1) / chunk_size;
+                const seams = try pool.gpa.alloc(Seam, count);
+                defer pool.gpa.free(seams);
+                @memset(seams, .{});
+                var kept = false;
+                defer if (!kept) {
+                    for (seams) |seam| pool.gpa.free(seam.ends);
+                };
+                const qbuf = try pool.gpa.alloc(usize, count);
+                defer pool.gpa.free(qbuf);
+                var job: ParallelLoad = .{
+                    .pool = pool,
+                    .buf = buf,
+                    .seams = seams,
+                    .collect_ends = collect_ends,
+                    .queue = .init(qbuf),
+                };
+                var group: Io.Group = .init;
+                for (1..workers) |_| group.concurrent(pool.io, work, .{&job}) catch break;
+                for (0..count) |i| {
+                    if (job.invalid.load(.monotonic) or pool.stopped()) break;
+                    const start = i * chunk_size;
+                    const end = @min(buf.len, start + chunk_size);
+                    const piece = buf[start..end];
+                    const n = file.readPositionalAll(pool.io, piece, start) catch |err| {
+                        job.invalid.store(true, .monotonic);
+                        pool.fail(err);
+                        break;
+                    };
+                    if (n != piece.len) {
+                        job.invalid.store(true, .monotonic);
+                        pool.fail(error.UnexpectedEndOfFile);
+                        break;
+                    }
+                    job.queue.putOneUncancelable(pool.io, i) catch break;
+                }
+                job.queue.close(pool.io);
+                job.work();
+                try group.await(pool.io);
+                if (pool.failure) |err| return err;
+                if (job.invalid.load(.monotonic) or pool.stopped()) return null;
+                var lines: u64 = seams[0].lines;
+                for (1..count) |i| {
+                    const seam = buf[seams[i - 1].last..seams[i].first];
+                    if (seam.len != 0) {
+                        if (std.mem.findScalar(u8, seam, 0) != null or !std.unicode.utf8ValidateSlice(seam)) return null;
+                    }
+                    lines += seams[i].lines;
+                }
+                const cr = job.has_cr.load(.monotonic);
+                var parts: ?[][]u32 = null;
+                if (collect_ends and !cr) {
+                    const slice = try pool.gpa.alloc([]u32, count);
+                    for (slice, seams) |*dst, seam| dst.* = seam.ends;
+                    parts = slice;
+                    kept = true;
+                }
+                return .{ .cr = cr, .lines = lines, .parts = parts };
+            }
+        };
+
+        const ParallelPage = struct {
+            const size = threads.piece_size;
+            const Hit = struct {
+                rel_line: u64,
+                text: []const u8,
+                span: ?match.Regex.Match,
+            };
+            const Piece = struct {
+                end: usize = 0,
+                lines: u64 = 0,
+                reread: bool = false,
+                hits: []Hit = &.{},
+            };
+
+            pool: *Pool,
+            file: Io.File,
+            path: []const u8,
+            len: usize,
+            items: []Piece,
+            next: std.atomic.Value(usize) = .init(0),
+            invalid: std.atomic.Value(bool) = .init(false),
+            stop_search: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+            fn work(p: *ParallelPage, existing: ?*Worker) void {
+                const worker = existing orelse Worker.create(p.pool) catch |err| {
+                    p.invalid.store(true, .monotonic);
+                    return p.pool.fail(err);
+                };
+                defer if (existing == null) worker.destroy(p.pool.gpa);
+                const sink = p.pool.sink;
+                const state = &worker.state;
+                if (!state.ready) {
+                    _ = sink.query.regexMatcher(&state.regex);
+                    state.ready = true;
+                }
+                const regex = if (sink.query.regex != null) &state.regex else null;
+                while (!p.invalid.load(.monotonic) and !p.pool.stopped()) {
+                    const i = p.next.fetchAdd(1, .monotonic);
+                    if (i >= p.items.len) return;
+                    p.scanPiece(worker, regex, i) catch |err| {
+                        p.invalid.store(true, .monotonic);
+                        return p.pool.fail(err);
+                    };
+                }
+            }
+
+            fn scanPiece(p: *ParallelPage, worker: *Worker, regex: ?*match.Regex.Matcher, i: usize) !void {
+                const start = i * size;
+                const len = @min(size, p.len - start);
+                const lookback = @min(start, 512);
+                const input = try worker.readRange(p.pool, p.file, start - lookback, @min(start + len + 3, p.len));
+                const bytes = input[lookback..];
+                const first = if (i == 0) 0 else Pieces.continuations(bytes);
+                const last = len + Pieces.continuations(bytes[len..]);
+                const info = if (first > 3) null else text.inspect(bytes[first..last], true);
+                if (info == null) {
+                    p.invalid.store(true, .monotonic);
+                    return;
+                }
+                const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
+                if (end == 0) return;
+                const piece = &p.items[i];
+                piece.end = start + end;
+                piece.lines = info.?.lines;
+                if (i > p.stop_search.load(.monotonic)) return;
+                const head = literal.afterLastNewline(input[0..lookback]);
+                if (start != 0 and head == 0) {
+                    piece.reread = true;
+                    return;
+                }
+                var buffer = std.ArrayList(u8).initBuffer(input.ptr[head..worker.buffer.capacity]);
+                buffer.items.len = lookback + end - head;
+                const raw_len = buffer.items.len;
+                const cr = info.?.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
+                const sink = p.pool.sink;
+                const state = &worker.state;
+                var lines: match.Regex.Filter.Lines = if (sink.query.literal_text) |lit|
+                    .{ .data = text.normalize(&buffer, false), .fixed = state.selector.fixed.lines(buffer.items, lit, sink.query.ignore_case) }
+                else
+                    match.Query.candidateLines(regex, &state.selector, text.normalize(&buffer, false));
+                const trim_cr_until = if (cr and lines.matcher == null) raw_len else 0;
+                if (cr and lines.matcher != null) {
+                    buffer.items.len = raw_len;
+                    lines = match.Query.candidateLines(regex, &state.selector, text.normalize(&buffer, true));
+                }
+                var found: std.ArrayList(Hit) = .empty;
+                errdefer {
+                    for (found.items) |h| p.pool.gpa.free(h.text);
+                    found.deinit(p.pool.gpa);
+                }
+                while (lines.nextNumbered()) |raw| {
+                    if (p.invalid.load(.monotonic) or p.pool.stopped()) return;
+                    const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
+                    if (!lines.confirmed() and !regex.?.matches(line)) continue;
+                    const exact = lines.exactSpan();
+                    const span = if (exact != null and exact.?.end <= line.len) exact else null;
+                    try found.append(p.pool.gpa, .{
+                        .rel_line = lines.number,
+                        .text = try p.pool.gpa.dupe(u8, line),
+                        .span = span,
+                    });
+                    if (found.items.len >= sink.limit) {
+                        _ = p.stop_search.fetchMin(i, .monotonic);
+                        break;
+                    }
+                }
+                piece.hits = try found.toOwnedSlice(p.pool.gpa);
+            }
+
+            fn run(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, len: usize, workers: usize) !void {
+                const items = try pool.gpa.alloc(Piece, (len + size - 1) / size);
+                defer pool.gpa.free(items);
+                @memset(items, .{});
+                var p: ParallelPage = .{ .pool = pool, .file = file, .path = path, .len = len, .items = items };
+                defer for (p.items) |piece| {
+                    for (piece.hits) |h| pool.gpa.free(h.text);
+                    pool.gpa.free(piece.hits);
+                };
+                var group: Io.Group = .init;
+                for (1..workers) |_| group.concurrent(pool.io, work, .{ &p, null }) catch break;
+                p.work(worker);
+                try group.await(pool.io);
+                if (pool.failure) |err| return err;
+                if (p.invalid.load(.monotonic) or pool.stopped()) return;
+
+                const sink = pool.sink;
+                var line_offset: u64 = 0;
+                var prev_end: usize = 0;
+                for (p.items) |piece| {
+                    if (piece.end == 0) continue;
+                    if (sink.full() or sink.canceled.load(.monotonic)) break;
+                    if (piece.reread) {
+                        _ = try worker.readRange(pool, file, prev_end, piece.end);
+                        const cr = std.mem.findScalar(u8, worker.buffer.items, '\r') != null;
+                        const data = text.normalize(&worker.buffer, cr);
+                        try sink.scoreFileAt(&worker.state, path, data, line_offset);
+                    } else {
+                        for (piece.hits) |h| {
+                            if (sink.full() or sink.canceled.load(.monotonic)) break;
+                            var hit: @TypeOf(sink.items[0]) = .{
+                                .loc = .{ .path = path, .line = line_offset + h.rel_line },
+                                .text = h.text,
+                                .score = 0,
+                                .span = h.span,
+                            };
+                            const pos = sink.position(hit) orelse continue;
+                            const owned = try std.mem.concat(sink.gpa, u8, &.{ path, h.text });
+                            hit.owned = owned;
+                            hit.loc.path = owned[0..path.len];
+                            hit.text = owned[path.len..];
+                            sink.insert(pos, hit);
+                        }
+                    }
+                    line_offset += piece.lines;
+                    prev_end = piece.end;
+                }
             }
         };
 
@@ -647,12 +978,35 @@ fn Readers(comptime Sink: type) type {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
+            const single_large = !filtering and pool.source == .tree and pool.source.tree.dir == null and stat.size >= 4 << 20;
+            const par_workers = if (single_large) threads.count(pool.source.tree.options.thread_limit, max_readers) else 1;
+            if (scoring and score and !cacheable and par_workers > 1 and !pool.sink.query.isRanked()) {
+                return ParallelPage.run(pool, worker, file, path, stat.size, par_workers);
+            }
             const direct = cacheable and stat.size >= 1 << 20;
             var owned: std.ArrayList(u8) = if (direct) try worker.index.allocate(stat.size) else undefined;
             defer if (direct) worker.index.release();
             const buffer = if (direct) &owned else &worker.buffer;
             try buffer.ensureTotalCapacity(pool.gpa, stat.size + 1);
             buffer.items.len = stat.size;
+            if (par_workers > 1) {
+                var loaded = (ParallelLoad.run(pool, file, buffer.items, par_workers, direct) catch |err| return pool.readFailed(err)) orelse return;
+                defer loaded.deinit(pool.gpa);
+                const fuzzy = if (Sink == *Grep)
+                    pool.sink.print_query
+                else if (scoring and !cacheable and pool.sink.query.isRanked())
+                    pool.sink.query
+                else
+                    null;
+                if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
+                const had_nl = buffer.getLast() == '\n';
+                const data = text.normalize(buffer, loaded.cr);
+                const line_count = loaded.lines + @intFromBool(!had_nl);
+                const parts: ?[]const []const u32 = if (loaded.parts) |p| @ptrCast(p) else null;
+                if (direct and try pool.cache.?.consumeSlab(path, .from(stat), &worker.index, data.len, line_count, parts)) return;
+                if (scoring and score) try pool.sink.scoreFile(state, path, data);
+                return;
+            }
             const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
@@ -796,4 +1150,68 @@ pub fn Filter(comptime Output: type) type {
             state.output.clearRetainingCapacity();
         }
     };
+}
+
+test "parallel single-file load and uncached score preserve UTF-8 seams, CRLF and line numbers" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const Page = @import("Page.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const size = (4 << 20) + 12345;
+    const buf = try gpa.alloc(u8, size);
+    defer gpa.free(buf);
+    @memset(buf, 'a');
+    var p: usize = 63;
+    while (p < buf.len) : (p += 64) buf[p] = '\n';
+    const seam = 1 << 20;
+    @memcpy(buf[seam - 1 ..][0..4], "🌍");
+    const target_line = 12345;
+    @memcpy(buf[target_line * 64 ..][0..8], "NEEDLE_X");
+    const line_no = std.mem.countScalar(u8, buf, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = buf });
+    const full_path = try tmp.dir.realPathFileAlloc(io, "big.txt", gpa);
+    defer gpa.free(full_path);
+
+    var store: Store = try .init(gpa);
+    defer store.deinit();
+    var grep: Grep = .{ .store = &store, .io = io, .options = .{ .max_file_size = size + 16, .memory = 16 << 20 } };
+    defer grep.deinit();
+    try grep.load(.{ .tree = try Discovery.open(io, full_path, .{}) });
+    try testing.expectEqual(line_no + 1, store.lineCount());
+    try testing.expect(std.mem.startsWith(u8, store.line(store.nth(target_line).?), "NEEDLE_X"));
+
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const query: match.Query = .{ .literal_text = "NEEDLE_X", .content = true };
+    var page: Page = .{ .gpa = gpa, .io = io, .query = &query, .limit = 8, .canceled = &canceled };
+    defer page.deinit();
+    try scan(gpa, io, .{ .tree = try Discovery.open(io, full_path, .{}) }, .{ .max_file_size = size + 16, .memory = 0 }, &page, &canceled);
+    try testing.expectEqual(1, page.len);
+    try testing.expectEqual(target_line + 1, page.items[0].loc.line);
+
+    buf[62] = '\r';
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = buf });
+    const crlf_path = try tmp.dir.realPathFileAlloc(io, "crlf.txt", gpa);
+    defer gpa.free(crlf_path);
+    var crlf_store: Store = try .init(gpa);
+    defer crlf_store.deinit();
+    var crlf_grep: Grep = .{ .store = &crlf_store, .io = io, .options = .{ .max_file_size = size + 16, .memory = 16 << 20 } };
+    defer crlf_grep.deinit();
+    try crlf_grep.load(.{ .tree = try Discovery.open(io, crlf_path, .{}) });
+    try testing.expectEqual(line_no + 1, crlf_store.lineCount());
+    try testing.expectEqual(62, crlf_store.line(crlf_store.nth(0).?).len);
+
+    buf[seam - 1] = 0xf0;
+    buf[seam] = 'x';
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.txt", .data = buf });
+    const bad_path = try tmp.dir.realPathFileAlloc(io, "bad.txt", gpa);
+    defer gpa.free(bad_path);
+    var bad_store: Store = try .init(gpa);
+    defer bad_store.deinit();
+    var bad_grep: Grep = .{ .store = &bad_store, .io = io, .options = .{ .max_file_size = size + 16, .memory = 16 << 20 } };
+    defer bad_grep.deinit();
+    try bad_grep.load(.{ .tree = try Discovery.open(io, bad_path, .{}) });
+    try testing.expectEqual(0, bad_store.lineCount());
 }

@@ -66,6 +66,10 @@ pub fn insert(p: *Page, pos: usize, hit: Item) void {
 }
 
 pub fn scoreFile(p: *Page, state: *State, path: []const u8, data: []const u8) !void {
+    return p.scoreFileAt(state, path, data, 0);
+}
+
+pub fn scoreFileAt(p: *Page, state: *State, path: []const u8, data: []const u8, line_offset: u64) !void {
     if (!state.ready) {
         _ = p.query.regexMatcher(&state.regex);
         state.ready = true;
@@ -82,7 +86,7 @@ pub fn scoreFile(p: *Page, state: *State, path: []const u8, data: []const u8) !v
             break :unranked @as(u32, 0);
         };
         var hit: Item = .{
-            .loc = .{ .path = path, .line = lines.number },
+            .loc = .{ .path = path, .line = line_offset + lines.number },
             .text = line,
             .score = score,
             .span = lines.exactSpan(),

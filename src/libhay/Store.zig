@@ -327,12 +327,12 @@ pub fn seek(file: Io.File, offset: u64, from: enum { start, current }) ?u64 {
     }
 }
 
-const Newlines = struct {
+pub const Newlines = struct {
     bytes: []const u8,
     at: usize,
     mask: u64 = 0,
 
-    inline fn next(it: *Newlines) ?usize {
+    pub inline fn next(it: *Newlines) ?usize {
         while (it.mask == 0) {
             if (it.at + block_len > it.bytes.len) {
                 const end = std.mem.findScalarPos(u8, it.bytes, it.at, '\n') orelse return null;
@@ -405,7 +405,12 @@ const Split = struct {
 /// Splits the first `len` bytes of a mapped slab into lines. A last line
 /// without a newline is left unfinished, as it is after `commit`.
 fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
-    const piece_count = (len + s.piece_len - 1) / s.piece_len;
+    const tasks = threads.count(s.thread_limit, std.math.maxInt(usize));
+    const piece_len = if (s.piece_len == default_piece_len and tasks > 1)
+        @min(s.piece_len, @max(256 << 10, (len + tasks - 1) / tasks))
+    else
+        s.piece_len;
+    const piece_count = (len + piece_len - 1) / piece_len;
     const pieces = try s.gpa.alloc(std.ArrayList(*Chunk), piece_count);
     defer s.gpa.free(pieces);
     @memset(pieces, .empty);
@@ -415,17 +420,18 @@ fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
         piece.deinit(s.gpa);
     };
 
-    var split: Split = .{ .gpa = s.gpa, .bytes = slab[0..len], .piece_len = s.piece_len, .pieces = pieces };
+    var split: Split = .{ .gpa = s.gpa, .bytes = slab[0..len], .piece_len = piece_len, .pieces = pieces };
     var group: Io.Group = .init;
-    const tasks = threads.count(s.thread_limit, piece_count);
+    const workers = threads.count(s.thread_limit, piece_count);
     // Without a free thread, the tasks that run take every piece.
-    for (1..tasks) |_| group.concurrent(io, Split.work, .{&split}) catch break;
+    for (1..workers) |_| group.concurrent(io, Split.work, .{&split}) catch break;
     split.work();
     try group.await(io);
     if (split.failed.load(.monotonic)) return error.OutOfMemory;
 
     var index: usize = s.chunk_count.raw;
-    var lines: u64 = 0;
+    const base_lines = s.line_count.raw;
+    var lines: u64 = base_lines;
     for (pieces) |piece| index += piece.items.len;
     if (index > max_chunks) return error.TooManyLines;
     index = s.chunk_count.raw;
@@ -440,13 +446,48 @@ fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
     }
     kept = true;
     s.chunk_count.store(@intCast(index), .release);
-    _ = s.line_count.fetchAdd(lines, .release);
+    _ = s.line_count.fetchAdd(lines - base_lines, .release);
     s.used = len;
     s.line_start = if (index == 0) 0 else last: {
         const c = s.chunks[index - 1];
         break :last c.offsets[c.offsets_set];
     };
     s.open = null;
+}
+
+pub fn appendSlab(s: *Store, io: Io, index: *FileIndex, len: usize) ![]const u8 {
+    const slab = index.slab.?;
+    assert(len != 0 and slab[len - 1] == '\n');
+    try s.slabs.ensureUnusedCapacity(s.gpa, 1);
+    try s.splitMapped(io, slab, len);
+    s.slabs.appendAssumeCapacity(slab);
+    index.slab = null;
+    return slab[0..len];
+}
+
+pub fn appendSlabParts(s: *Store, index: *FileIndex, len: usize, parts: []const []const u32) ![]const u8 {
+    const slab = index.slab.?;
+    assert(len != 0 and slab[len - 1] == '\n');
+    try s.slabs.append(s.gpa, slab);
+    index.slab = null;
+    s.open = null;
+    s.used = 0;
+    s.line_start = 0;
+    for (parts) |part| {
+        var ends = part;
+        while (ends.len != 0) {
+            const c = s.open orelse try s.addChunk(slab);
+            const n = @min(ends.len, Chunk.max_lines - c.offsets_set);
+            @memcpy(c.offsets[c.offsets_set + 1 ..][0..n], ends[0..n]);
+            c.offsets_set += @intCast(n);
+            s.line_start = ends[n - 1];
+            s.publish();
+            if (c.offsets_set == Chunk.max_lines) s.open = null;
+            ends = ends[n..];
+        }
+    }
+    s.used = len;
+    return slab[0..len];
 }
 
 /// Appends bytes that are already in memory.
