@@ -303,6 +303,25 @@ class Cli(unittest.TestCase):
                 output = subprocess.check_output([hay, "--in", prefix + "/", *args, "needle"], cwd=root, timeout=10)
                 self.assertCountEqual(output.decode().splitlines(), [f"{prefix}/{row}" for row in expected])
 
+    def test_file_matches_validate_the_whole_file_and_only_strip_crlf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "text").write_bytes(b"skip\r\nneedle\r\nneedle\r\r\nother\nneedle\r")
+            for name, bad in [("binary", b"\0"), ("truncated", b"\xc3")]:
+                (root / name).write_bytes(b"needle\r\n" + b"other\n" * 10000 + bad)
+            rows = [b"text:2:1:needle", b"text:3:1:needle\r", b"text:5:1:needle\r"]
+            for args, expected in [
+                (["needle"], rows),
+                (["needle\r"], rows[1:]),
+                (["-e", "^needle$"], rows[:1]),
+                (["-e", r"needle\r$"], rows[1:]),
+                (["-e", "needle|unused"], rows),
+                (["-e", "^[a-z]{6}$"], rows[:1]),
+            ]:
+                with self.subTest(args=args):
+                    output = subprocess.check_output([hay, "--in", ".", *args], cwd=root, timeout=5)
+                    self.assertEqual(output, b"\n".join(expected) + b"\n")
+
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

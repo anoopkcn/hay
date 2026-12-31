@@ -508,8 +508,7 @@ fn Readers(comptime Sink: type) type {
                     return sink.flush(&worker.state);
                 }
                 _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
-                const cr = std.mem.findScalar(u8, worker.buffer.items, '\r') != null;
-                try p.pool.sink.consume(&worker.state, p.path, text.normalize(&worker.buffer, cr), piece.lines);
+                try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines);
             }
         };
 
@@ -642,9 +641,9 @@ fn Readers(comptime Sink: type) type {
             buffer.items.len = stat.size;
             const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
+            if (Sink == *Filter) return pool.sink.consume(state, path, buffer, .file, 0);
             const info = text.inspect(buffer.items, false) orelse return;
             const data = text.normalize(buffer, info.cr);
-            if (Sink == *Filter) return pool.sink.consume(state, path, data, 0);
             if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;
             if (scoring and score) try pool.sink.scoreFile(state, path, data);
         }
@@ -700,12 +699,40 @@ pub const Filter = struct {
         }
     };
 
-    fn consume(s: *Filter, state: *State, path: []const u8, data: []const u8, preceding_lines: usize) !void {
-        var lines = state.candidates(s.query, data);
+    fn consume(
+        s: *Filter,
+        state: *State,
+        path: []const u8,
+        buffer: *std.ArrayList(u8),
+        comptime input: enum { file, validated_piece },
+        preceding_lines: usize,
+    ) !void {
+        const bytes = buffer.items;
+        var lines = state.candidates(s.query, text.normalize(buffer, false));
         lines.number = preceding_lines;
+        var next: ?[]const u8 = null;
+        if (input == .file and (lines.fixed != null or lines.probe != null)) {
+            next = lines.nextNumbered() orelse return;
+        }
+        const cr = switch (input) {
+            .file => (text.inspect(bytes, false) orelse return).cr,
+            .validated_piece => std.mem.findScalar(u8, bytes, '\r') != null,
+        };
+        const trim_cr_until = if (cr and lines.matcher == null) bytes.len else 0;
+        if (cr and lines.matcher != null) {
+            buffer.items.len = bytes.len;
+            lines = state.candidates(s.query, text.normalize(buffer, true));
+            lines.number = preceding_lines;
+        }
+        if (next == null) next = lines.nextNumbered();
         defer s.unlock(state);
-        while (lines.nextNumbered()) |line| {
-            const span = lines.exactSpan() orelse state.find(s.query, line, s.color) orelse continue;
+        while (next) |raw| : (next = lines.nextNumbered()) {
+            const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
+            const exact = lines.exactSpan();
+            const span = if (exact != null and exact.?.end <= line.len)
+                exact.?
+            else
+                state.find(s.query, line, s.color) orelse continue;
             try s.write(state, path, lines.number, line, span);
         }
         try s.flush(state);
