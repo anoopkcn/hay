@@ -254,15 +254,21 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anyty
         .source = source,
         .canceled = canceled,
     };
-    const count = threads.count(max_readers);
+    var count = threads.count(max_readers);
     const limited = threads.limit != null;
+    const walking = source == .tree and source.tree.dir != null;
+    if (@import("builtin").os.tag == .macos and @TypeOf(sink) == *Filter and
+        walking and !limited and count > 6 and sink.query.hasLiteralFilter())
+    {
+        pool.spare = .init(count - 6);
+        count = 6;
+    }
     const workers = switch (source) {
         .tree => |tree| if (tree.dir == null) 1 else count,
         .snapshot => |chunks| if (chunks.len == 0) 0 else @min(count, chunks[0].count.load(.acquire)),
         .paths => |paths| @min(count, paths.len),
     };
     if (workers == 0) return;
-    const walking = source == .tree and source.tree.dir != null;
     if (source == .tree and workers == 1) {
         const worker = try Pool.Worker.create(&pool);
         defer worker.destroy(gpa);
@@ -301,6 +307,7 @@ fn Readers(comptime Sink: type) type {
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
         waiting: std.atomic.Value(usize) = .init(0),
+        spare: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
         group: Io.Group = .init,
         canceled: ?*const std.atomic.Value(bool),
@@ -312,11 +319,13 @@ fn Readers(comptime Sink: type) type {
             buffer: std.ArrayList(u8) = .empty,
             state: State,
             index: Store.FileIndex,
+            large_files: usize,
 
             fn create(pool: *Pool) !*Worker {
                 const worker = try pool.gpa.create(Worker);
                 worker.buffer = .empty;
                 worker.index = .{};
+                worker.large_files = 0;
                 if (Sink == *Filter) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
@@ -561,9 +570,12 @@ fn Readers(comptime Sink: type) type {
             var names = std.mem.tokenizeScalar(u8, paths, '\n');
             while (names.next()) |first| {
                 const start = names.index - first.len;
-                if (pool.waiting.load(.monotonic) >= 2) {
-                    for (0..3) |_| _ = names.next() orelse break;
-                }
+                const batch: usize = switch (pool.waiting.load(.monotonic)) {
+                    0, 1 => 1,
+                    2...15 => 4,
+                    else => 8,
+                };
+                for (1..batch) |_| _ = names.next() orelse break;
                 const copy = try pool.gpa.dupe(u8, paths[start..names.index]);
                 errdefer pool.gpa.free(copy);
                 const pending = pool.waiting.fetchAdd(1, .monotonic);
@@ -635,7 +647,16 @@ fn Readers(comptime Sink: type) type {
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (Sink != *Filter and !score and !cacheable) return;
-            if (pool.source == .tree and stat.size >= 128 << 10 and pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
+            if (pool.source == .tree and stat.size >= 128 << 10) {
+                if (@import("builtin").os.tag == .macos and Sink == *Filter) {
+                    worker.large_files += 1;
+                    if (worker.large_files == 4) {
+                        const extra = pool.spare.swap(0, .monotonic);
+                        _ = pool.unstarted.fetchAdd(extra, .monotonic);
+                    }
+                }
+                if (pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
+            } else worker.large_files = 0;
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);

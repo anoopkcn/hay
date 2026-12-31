@@ -22,7 +22,7 @@ pub fn planFile(io: std.Io, file: std.Io.File, size: usize, query: *const match.
     if (input == .stdin and total < 2) return .{};
     var plan: FilePlan = .{ .workers = @min(total - reserve, size / large_piece_size) };
     const batches = size / buffer_per_worker;
-    const filterable = if (query.regex) |re| re.filter.count != 0 else !query.isEmpty();
+    const filterable = query.hasLiteralFilter();
     const can_reduce = batches < plan.workers and filterable;
     if (input == .path and !filterable) return plan;
 
@@ -79,6 +79,11 @@ test "only reduce the worker count if the sample can be skipped" {
     const common: match.Query = .{ .literal_text = "ERR", .ignore_case = true };
     var re: match.Regex = undefined;
     const regex: match.Options = .{ .kind = .regex };
+    try std.testing.expect(rare.hasLiteralFilter());
+    try std.testing.expect(!(match.Query{ .literal_text = "" }).hasLiteralFilter());
+    try std.testing.expect(!match.Query.parse("fuzzy").hasLiteralFilter());
+    try std.testing.expect((try regex.parse("err.*", &re)).hasLiteralFilter());
+    try std.testing.expect(!(try regex.parse("[a-z]+", &re)).hasLiteralFilter());
     try std.testing.expect(skipsSample(&try regex.parse("ms=(899|898|897)", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("err.*", &re), std.mem.asBytes(&data)));
     try std.testing.expect(!skipsSample(&try regex.parse("[a-z]+", &re), std.mem.asBytes(&data)));

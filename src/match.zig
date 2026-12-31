@@ -289,6 +289,10 @@ pub const Query = struct {
         return q.len != 0;
     }
 
+    pub fn hasLiteralFilter(q: *const Query) bool {
+        return if (q.regex) |re| re.filter.count != 0 else q.literal_text != null and !q.isEmpty();
+    }
+
     pub fn candidateLines(matcher: ?*Regex.Matcher, selector: *Regex.Filter.Selector, data: []const u8) Regex.Filter.Lines {
         return if (matcher) |m| Regex.candidateLines(m, selector, data) else .{ .data = data };
     }
