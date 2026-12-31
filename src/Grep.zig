@@ -524,7 +524,7 @@ fn Readers(comptime Sink: type) type {
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
-                const count = threads.fileWorkers(stat.size, .path);
+                const count = threads.planFile(io, file, stat.size, pool.sink.query, .path).workers;
                 if (count != 0) return Pieces.search(pool, worker, file, path, stat.size, count);
             }
             const bytes = worker.readRange(pool, file, 0, stat.size) catch |err| switch (err) {

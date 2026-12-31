@@ -189,7 +189,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-r`, `--height <size>` | Set the picker height in rows or as a percentage of the window.<br>The default is `40%`. Use `100%` for the whole window. |
 | `-S`, `--max-file-size <n>` | Skip files larger than `n` bytes.<br>Directory searches, fuzzy searches, the picker and sessions default to 1 MiB.<br>Printing literal or regex matches from a single file has no default size limit. |
-| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>The picker and sessions use a few more threads,<br>because they read input while they search. |
+| `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>For a single file of at least 8 MiB but less than 12 MiB, Hay may use fewer workers if it finds no potential matches in the first 1 KiB.<br>The picker and sessions use a few extra threads to read input while they search. |
 | `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
 | `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
 | `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |

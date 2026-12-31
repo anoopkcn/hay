@@ -1,14 +1,46 @@
 const std = @import("std");
+const match = @import("match.zig");
+const literal = @import("literal.zig");
 
 pub var limit: ?usize = null;
 pub const piece_size = 256 << 10;
+pub const large_piece_size = 2 * piece_size;
+const max_workers = 12;
+pub const buffer_per_worker = 4 * piece_size;
+pub const max_slots = max_workers * (buffer_per_worker / piece_size);
 
-pub fn fileWorkers(size: usize, comptime input: enum { stdin, path }) usize {
-    if (size < 8 << 20) return 0;
-    if (input == .path) return count(12);
-    const total = count(if (limit == null) 12 else 13);
-    if (total < 2) return 0;
-    return if (limit == null) total else total - 1;
+pub const FilePlan = struct {
+    workers: usize = 0,
+    piece_bytes: usize = piece_size,
+};
+
+pub fn planFile(io: std.Io, file: std.Io.File, size: usize, query: *const match.Query, comptime input: enum { stdin, path }) FilePlan {
+    if (size < 8 << 20) return .{};
+    const reserve: usize = @intFromBool(input == .stdin and limit != null);
+    const total = count(max_workers + reserve);
+    if (input == .stdin and total < 2) return .{};
+    var plan: FilePlan = .{ .workers = total - reserve };
+    const batches = size / buffer_per_worker;
+    const filterable = if (query.regex) |re| re.filter.count != 0 else !query.isEmpty();
+    const can_reduce = batches < plan.workers and filterable;
+    if (input == .path and !can_reduce) return plan;
+
+    var sample: [if (input == .stdin) 32 << 10 else 1024]u8 = undefined;
+    const n = file.readPositionalAll(io, &sample, 0) catch return plan;
+    if (n != sample.len) return plan;
+    if (can_reduce and skipsSample(query, sample[0..1024])) plan.workers = batches;
+    if (input == .stdin and std.mem.countScalar(u8, &sample, '\n') < 2) plan.piece_bytes = large_piece_size;
+    return plan;
+}
+
+fn skipsSample(query: *const match.Query, sample: []const u8) bool {
+    if (query.regex) |re| {
+        for (re.filter.probes[0..re.filter.count]) |*probe| {
+            if (probe.find(sample, re.fold) == null) return true;
+        }
+        return false;
+    }
+    return literal.first(sample, query.literal_text orelse return false, query.ignore_case) == null;
 }
 
 pub fn count(max: usize) usize {
@@ -23,4 +55,48 @@ test "a thread limit lowers the count and never raises it" {
     try std.testing.expectEqual(1, count(4));
     limit = 1000;
     try std.testing.expectEqual(default, count(4));
+}
+
+test "only reduce the worker count if the sample can be skipped" {
+    defer limit = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "log", .{ .read = true });
+    defer file.close(io);
+    const data: [256][4]u8 = @splat("err\n".*);
+    try file.writeStreamingAll(io, std.mem.asBytes(&data));
+    const rare: match.Query = .{ .literal_text = "absent" };
+    const common: match.Query = .{ .literal_text = "ERR", .ignore_case = true };
+    var re: match.Regex = undefined;
+    const regex: match.Options = .{ .kind = .regex };
+    try std.testing.expect(skipsSample(&try regex.parse("ms=(899|898|897)", &re), std.mem.asBytes(&data)));
+    try std.testing.expect(!skipsSample(&try regex.parse("err.*", &re), std.mem.asBytes(&data)));
+    try std.testing.expect(!skipsSample(&try regex.parse("[a-z]+", &re), std.mem.asBytes(&data)));
+    try std.testing.expectEqual(0, planFile(io, file, (8 << 20) - 1, &rare, .path).workers);
+    try std.testing.expectEqual(count(8), planFile(io, file, 8 << 20, &rare, .path).workers);
+    try std.testing.expectEqual(count(12), planFile(io, file, 8 << 20, &common, .path).workers);
+    try std.testing.expectEqual(count(12), planFile(io, file, 50 << 20, &rare, .path).workers);
+    limit = 1;
+    try std.testing.expectEqual(1, planFile(io, file, 8 << 20, &rare, .path).workers);
+    try std.testing.expectEqual(0, planFile(io, file, 8 << 20, &rare, .stdin).workers);
+    limit = 3;
+    try std.testing.expectEqual(count(3) - 1, planFile(io, file, 50 << 20, &rare, .stdin).workers);
+}
+
+test "only redirected files with long lines use larger pieces" {
+    if (count(2) == 1) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "log", .{ .read = true });
+    defer file.close(io);
+    const query: match.Query = .{ .literal_text = "x" };
+    var sample: [32 << 10]u8 = @splat('x');
+    sample[4] = '\n';
+    try file.writeStreamingAll(io, &sample);
+    try std.testing.expectEqual(large_piece_size, planFile(io, file, 8 << 20, &query, .stdin).piece_bytes);
+    try std.testing.expectEqual(piece_size, planFile(io, file, 8 << 20, &query, .path).piece_bytes);
+    try file.writePositionalAll(io, "\n", sample.len - 1);
+    try std.testing.expectEqual(piece_size, planFile(io, file, 8 << 20, &query, .stdin).piece_bytes);
 }

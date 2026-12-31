@@ -476,38 +476,36 @@ const LineFilter = struct {
     printed: bool = false,
 
     const Pieces = struct {
-        const size = threads.piece_size;
-
         filter: *const LineFilter,
         io: Io,
         file: Io.File,
         len: usize,
+        size: usize,
         slots: []Slot,
         vacant: Io.Semaphore,
         next: std.atomic.Value(usize) = .init(0),
 
         const Slot = struct {
-            filled: Io.Event = .unset,
+            filled: Io.Event align(std.atomic.cache_line) = .unset,
             read: usize,
             head: usize,
             tail: ?usize,
             output: Io.Writer,
-            buffer: [size]u8,
         };
 
         fn work(p: *Pieces) void {
             var matcher: match.Regex.Matcher = undefined;
             var lines = p.filter.*;
             lines.regex = lines.query.regexMatcher(&matcher);
-            var buffer: [size]u8 = undefined;
+            var buffer: [threads.large_piece_size]u8 = undefined;
             while (true) {
                 p.vacant.waitUncancelable(p.io);
                 const piece = p.next.fetchAdd(1, .monotonic);
-                const start = piece * size;
+                const start = piece * p.size;
                 if (start >= p.len) return;
                 const slot = &p.slots[piece % p.slots.len];
-                slot.read = p.file.readPositionalAll(p.io, buffer[0..@min(size, p.len - start)], start) catch 0;
-                slot.output = .fixed(&slot.buffer);
+                slot.read = p.file.readPositionalAll(p.io, buffer[0..@min(p.size, p.len - start)], start) catch 0;
+                slot.output.end = 0;
                 lines.out = &slot.output;
                 lines.fill(slot, buffer[0..slot.read]) catch unreachable;
                 slot.filled.set(p.io);
@@ -515,7 +513,7 @@ const LineFilter = struct {
         }
 
         fn stop(p: *Pieces, group: *Io.Group, workers: usize) void {
-            p.next.store(p.len / size + 1, .monotonic);
+            p.next.store(p.len / p.size + 1, .monotonic);
             for (0..workers) |_| p.vacant.post(p.io);
             group.await(p.io) catch {};
         }
@@ -539,23 +537,29 @@ const LineFilter = struct {
     fn filterFile(self: *LineFilter, gpa: Allocator, io: Io) !void {
         const file = Io.File.stdin();
         const len = Store.mappableSize(io, file) orelse return;
-        const count = threads.fileWorkers(len, .stdin);
-        if (count == 0) return;
-        const slots = std.heap.page_allocator.alloc(Pieces.Slot, 4 * count) catch return;
-        defer std.heap.page_allocator.free(slots);
-        for (slots) |*slot| slot.filled = .unset;
+        const plan = threads.planFile(io, file, len, self.query, .stdin);
+        if (plan.workers == 0) return;
+        const buffers = std.heap.page_allocator.alloc(u8, threads.buffer_per_worker * plan.workers) catch return;
+        defer std.heap.page_allocator.free(buffers);
+        var storage: [threads.max_slots]Pieces.Slot = undefined;
+        const slots = storage[0 .. buffers.len / plan.piece_bytes];
+        for (slots, 0..) |*slot, i| {
+            slot.filled = .unset;
+            slot.output = .fixed(buffers[i * plan.piece_bytes ..][0..plan.piece_bytes]);
+        }
         const initial = self.*;
         var pieces: Pieces = .{
             .filter = &initial,
             .io = io,
             .file = file,
             .len = len,
+            .size = plan.piece_bytes,
             .slots = slots,
             .vacant = .{ .permits = slots.len },
         };
         var group: Io.Group = .init;
         var workers: usize = 0;
-        while (workers < count) : (workers += 1) group.concurrent(io, Pieces.work, .{&pieces}) catch break;
+        while (workers < plan.workers) : (workers += 1) group.concurrent(io, Pieces.work, .{&pieces}) catch break;
         if (workers == 0) return;
         defer pieces.stop(&group, workers);
 
@@ -563,12 +567,12 @@ const LineFilter = struct {
         defer line.deinit(gpa);
         var offset: usize = 0;
         while (offset < len) {
-            const slot = &slots[offset / Pieces.size % slots.len];
+            const slot = &slots[offset / plan.piece_bytes % slots.len];
             if (!slot.filled.isSet()) {
                 try self.out.flush();
                 slot.filled.waitUncancelable(io);
             }
-            if (slot.read < @min(Pieces.size, len - offset)) break;
+            if (slot.read < @min(plan.piece_bytes, len - offset)) break;
             offset += slot.read;
             const output = slot.output.buffered();
             try line.appendSlice(gpa, output[0..slot.head]);
