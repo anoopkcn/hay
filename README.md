@@ -206,6 +206,8 @@ A session reads its queries from stdin, so omit the query and `--picker`. Plain 
 
 In a JSON grep session, Hay caches file contents up to the `--grep-memory` budget. It rereads files outside that budget from disk when searching them, even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
 
+Each grep result includes up to 4096 bytes of the line in `text`. The `matches` array lists only the highlighted bytes in that preview. Both `matches` and the preview's `offset` count bytes from zero at the start of the full line. Hay omits `offset` when it is zero. The first byte of the line is column 1.
+
 ### File sessions with a fixed list
 
 Start `hay --in ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.

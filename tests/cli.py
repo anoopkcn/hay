@@ -531,6 +531,16 @@ class Cli(unittest.TestCase):
             self.assertLessEqual(len(preview), 4096)
             self.assertEqual(hit["offset"] + preview.index(b"target"), 7500)
 
+    def test_fuzzy_preview_clips_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "long").write_text("x" * 600 + "a" + "x" * 3838 + "bc")
+            for budget in ("0", "1"):
+                with self.session("-szj", "-m", budget, cwd=tmp) as child:
+                    hit = self.session_pages(child, 1, "abc", mode="grep")[-1]["results"][0]
+                    self.assertEqual(hit["column"], 601)
+                    self.assertEqual(hit["offset"] + len(hit["text"]), 4440)
+                    self.assertEqual(hit["matches"], [600, 4439])
+
     @contextmanager
     def session(self, *args, cwd):
         with subprocess.Popen([hay, *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:

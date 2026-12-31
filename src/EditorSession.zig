@@ -539,13 +539,15 @@ const Page = struct {
             while (start != 0 and item.text[start] & 0xc0 == 0x80) start -= 1;
             var end = @min(start + buffer.len, item.text.len);
             while (end < item.text.len and item.text[end] & 0xc0 == 0x80) end -= 1;
+            var matches = highlights.offsets(buffer[0 .. end - first]);
+            while (matches.len != 0 and matches[matches.len - 1] >= end) matches = matches[0 .. matches.len - 1];
             try std.json.Stringify.value(.{
                 .path = item.loc.path,
                 .line = item.loc.line,
                 .column = first + 1,
                 .text = item.text[start..end],
                 .offset = if (start == 0) @as(?usize, null) else start,
-                .matches = highlights.offsets(buffer[0 .. end - first]),
+                .matches = matches,
             }, .{ .emit_null_optional_fields = false }, out);
         }
         try out.writeByte(']');
