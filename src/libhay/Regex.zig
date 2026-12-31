@@ -1824,3 +1824,31 @@ test "class probes respect branches, optional groups, variable lengths and dense
     try std.testing.expect(chosen.class_run != null);
     try std.testing.expectEqual(2, chosen.find("..ABC", false));
 }
+
+test "learned bytes in a required literal still need full regex verification" {
+    var re: Regex = .{};
+    try re.compile("abcde[0-9]", true);
+    const near: [2048][7]u8 = @splat("aXcde1\n".*);
+    const data = std.mem.asBytes(&near) ++ "abcdeX\nAbCdE5\n";
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
+    var selector: Filter.Selector = .{};
+    var lines = candidateLines(&matcher, &selector, data);
+    try std.testing.expect(selector.adaptive);
+    const first = lines.next().?;
+    try std.testing.expect(selector.fixed.count != 0);
+    try std.testing.expect(!lines.confirmed());
+    try std.testing.expectEqualStrings("abcdeX", first);
+    try std.testing.expectEqual(null, re.find(first));
+    const second = lines.next().?;
+    try std.testing.expectEqualStrings("AbCdE5", second);
+    try std.testing.expect(re.find(second) != null);
+    try std.testing.expect(lines.next() == null);
+
+    const next: [1024][8]u8 = @splat(".....X.\n".*);
+    const buffer = std.mem.asBytes(&next) ++ "aBcDe2\n";
+    const probe = selector.choose(&re.filter, buffer, re.fold).?;
+    try std.testing.expectEqual(0, selector.fixed.count);
+    try std.testing.expectEqual(buffer.len - 7, selector.find(probe, buffer, re.fold));
+    try std.testing.expectEqual(buffer.len - 7, probe.find(buffer, re.fold));
+}

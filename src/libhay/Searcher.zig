@@ -627,7 +627,7 @@ fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usiz
             const at = if (literals) |set|
                 (set.find(rest) orelse break).start
             else if (probe) |p|
-                p.find(rest, re.?.fold) orelse break
+                scan.selector.find(p, rest, re.?.fold) orelse break
             else
                 lines.locate(rest) orelse break;
             i = lineAt(chunk, i, to, start + at);

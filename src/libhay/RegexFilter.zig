@@ -185,6 +185,12 @@ pub const Selector = struct {
     remaining: usize = 0,
     reject_interval: usize = rejected_interval,
     fixed: literal.Plan = .{},
+    adaptive: bool = false,
+
+    pub fn find(s: *Selector, probe: *const Probe, data: []const u8, fold: bool) ?usize {
+        if (s.adaptive and probe == &s.selected) return s.fixed.scan(data, probe.texts[0][0..probe.len], fold);
+        return probe.find(data, fold);
+    }
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
         if (f.count == 0 and f.class_run == null) return null;
@@ -192,7 +198,7 @@ pub const Selector = struct {
             const sample = data[0..@min(data.len, sample_interval)];
             if (rarest(f, sample, fold)) |chosen| {
                 s.selected = chosen;
-                s.selected.selectBytes(sample, fold);
+                if (chosen.count != 1) s.selected.selectBytes(sample, fold);
                 s.enabled = true;
                 s.rejected = false;
                 s.remaining = sample_interval;
@@ -205,7 +211,10 @@ pub const Selector = struct {
             }
         }
         s.remaining -|= data.len;
-        return if (s.enabled) &s.selected else null;
+        if (!s.enabled) return null;
+        const p = &s.selected;
+        s.adaptive = p.count == 1 and s.fixed.begin(data, p.texts[0][0..p.len]) != null;
+        return p;
     }
 
     fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?Probe {
@@ -286,7 +295,7 @@ pub const Lines = struct {
         } else if (it.alternatives) |a|
             a.findFirst(rest) orelse return null
         else if (it.probe) |p|
-            p.find(rest, it.fold) orelse return null
+            (if (it.selector) |s| s.find(p, rest, it.fold) else p.find(rest, it.fold)) orelse return null
         else
             0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);

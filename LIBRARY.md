@@ -83,7 +83,9 @@ Use one `hay.literal.Plan` per active scan and initialize it with `.{}`. For a s
 
 For strings of 3 to 16 bytes in a buffer of at least 4 KiB, the plan starts by testing the first and last bytes. Frequent false positives can change which bytes it tests. To reuse these choices across successive slices, call `plan.begin` once per buffer. It resets the plan and returns a pointer to it when the input qualifies. If it returns `null`, use `hay.literal.first`. Otherwise, call `plan.scan` on each remaining slice using the same string and ASCII case setting. It returns the first match's zero-based byte offset within that slice or `null` if there is no match.
 
-For low-level regex scans, use one `hay.match.Regex.Filter.Selector` per pattern and worker. Its `choose` method samples the input and returns a borrowed probe or `null` when a full scan is preferable. A probe can search for required text or a run of characters such as four digits followed by a dash. Use `probe.find` to locate candidate lines and check each line with the full regex. The next call to `choose` can replace the probe.
+For regex scans, use one `hay.match.Regex.Filter.Selector` per pattern and worker. Call `selector.choose` for each buffer. It returns a borrowed probe or `null` when a full scan is preferable. The next call to `choose` can replace the probe.
+
+Use `selector.find(probe, remaining, fold)` with the regex's ASCII case setting. It returns the first candidate's byte offset within the remaining slice or `null` if there are no more candidates. Check each candidate line with the full regex. When the probe targets a single required string, the selector can adapt its byte checks across successive calls within the buffer. You can still call `probe.find(remaining, fold)` to search without updating the selector.
 
 ## C interface
 
