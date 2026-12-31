@@ -405,9 +405,10 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     var corpus: Grep = .{ .store = &store, .io = io, .options = config };
     const grep = if (options.matching.content) &corpus else null;
     if (options.command == .picker) {
-        if (text.len > Prompt.max_len) fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len});
         const finder = Interface.run(gpa, io, &store, files, grep, text, &query, options.height, options.matching, allow_color);
         const outcome = finder catch |err| switch (err) {
+            error.PromptTooLong => fail("The prompt can contain at most {d} bytes.", .{Prompt.max_len}),
+            error.InvalidUtf8 => fail("the picker query must be valid UTF-8", .{}),
             error.NoTerminal => fail("the picker needs a terminal. Omit -p to print matches.", .{}),
             else => |e| return e,
         };

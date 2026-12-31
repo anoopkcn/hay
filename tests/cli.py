@@ -338,6 +338,16 @@ class Cli(unittest.TestCase):
         self.wait_for(b"2/6")
         self.accept(b"", b"long a bc\n")
 
+    def test_picker_preserves_initial_tab(self):
+        for mode in ("-p", "-ep", "-zp"):
+            with self.subTest(mode=mode):
+                self.start(mode, "a\tb", env=color_env(NO_COLOR="1"))
+                self.feed(b"ab\na\tb\n")
+                screen = self.wait_for(b"1/2")
+                self.assertIn(b"a^Ib", screen)
+                self.accept(b"", b"a\tb\n")
+            self.doCleanups()
+
     def test_literal_grep_picker(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("ab cd\n a-b cd\n  ab CD\n")
@@ -1385,6 +1395,9 @@ class Cli(unittest.TestCase):
                     child.kill()
 
     def test_limits(self):
+        result = subprocess.run([hay, "-p", b"a\xffb"], input=b"ab\n", capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"UTF-8", result.stderr)
         for flag in ("-zp", "-z"):
             for query in ("a b c d e f g h i", "x" * 65, "x" * 63 + "é"):
                 result = subprocess.run([hay, flag, query], input=b"abcdefgh\n", capture_output=True, timeout=5)

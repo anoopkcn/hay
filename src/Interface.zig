@@ -186,6 +186,7 @@ pub fn run(
     matching: match.Options,
     color: bool,
 ) !Outcome {
+    const prompt = try Prompt.init(text);
     const terminal: Terminal = try .open(io, height);
     defer Terminal.restore();
     const size = terminal.size();
@@ -206,7 +207,7 @@ pub fn run(
         .rows = height.resolve(size.rows),
         .out = undefined,
         .events = undefined,
-        .prompt = .init(text),
+        .prompt = prompt,
         .paths_only = files != null and grep == null,
         .matcher = try gpa.create(match.Matcher),
     };
@@ -219,7 +220,7 @@ pub fn run(
     _ = try io.concurrent(runSearches, .{ui});
     defer ui.closing.store(true, .release);
 
-    if (ui.prompt.len == text.len) ui.setQuery(initial.*) else ui.queryChanged();
+    ui.setQuery(initial.*);
     try ui.draw();
     var batch: [16]Event = undefined;
     while (true) {
@@ -1174,7 +1175,7 @@ const TestInterface = struct {
             .terminal = undefined,
             .out = undefined,
             .events = undefined,
-            .prompt = .init(text),
+            .prompt = try .init(text),
             .matcher = undefined,
         };
         t.ui.queryChanged();

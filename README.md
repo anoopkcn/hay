@@ -141,6 +141,8 @@ hay main < messages.txt
 
 ### Picker keys
 
+The initial picker query must be valid UTF-8. Control characters in the query keep their original meaning. For example, the picker displays a literal tab as `^I` and searches for the tab.
+
 The right side of the prompt shows the number of marked items, the match count and the flags that set the search mode, such as `-zi`. A literal search of file contents or stdin has no flags to show. A count of `2/23` means that two of the 23 files or lines match the query. A `+` marks each item you select with Tab. The marked count includes items hidden by the current query. In a narrow window the prompt drops the flags first, then the match count.
 
 An ellipsis shows where a line is cut. Content matches are listed without their indentation, and Enter prints them unchanged.

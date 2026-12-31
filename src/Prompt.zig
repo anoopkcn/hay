@@ -11,24 +11,11 @@ cursor: usize = 0,
 
 pub const max_len = 1024;
 
-/// Starts with `initial` as the text and the cursor at its end. Control
-/// characters and bytes that are not UTF-8 are dropped, and so is what does
-/// not fit.
-pub fn init(initial: []const u8) Prompt {
-    var p: Prompt = .{};
-    var i: usize = 0;
-    while (i < initial.len) {
-        const len = std.unicode.utf8ByteSequenceLength(initial[i]) catch 1;
-        const character = initial[i..@min(i + len, initial.len)];
-        if (!std.unicode.utf8ValidateSlice(character)) {
-            // The byte starts no character, so it is dropped on its own.
-            i += 1;
-            continue;
-        }
-        i += character.len;
-        if (std.ascii.isControl(character[0])) continue;
-        if (!p.insert(character)) break;
-    }
+pub fn init(initial: []const u8) error{ PromptTooLong, InvalidUtf8 }!Prompt {
+    if (initial.len > max_len) return error.PromptTooLong;
+    if (!std.unicode.utf8ValidateSlice(initial)) return error.InvalidUtf8;
+    var p: Prompt = .{ .len = initial.len, .cursor = initial.len };
+    @memcpy(p.buffer[0..initial.len], initial);
     return p;
 }
 
@@ -151,7 +138,7 @@ test "typing and deleting" {
 }
 
 test "the cursor moves by whole characters" {
-    var p: Prompt = .init("a\xc3\xa9\xe2\x82\xacb");
+    var p: Prompt = try .init("a\xc3\xa9\xe2\x82\xacb");
     try testing.expectEqual(7, p.cursor);
     p.left();
     p.left();
@@ -166,7 +153,7 @@ test "the cursor moves by whole characters" {
 }
 
 test "killing words and lines" {
-    var p: Prompt = .init("zig std  mem");
+    var p: Prompt = try .init("zig std  mem");
     try testing.expect(p.killWord());
     try testing.expectEqualStrings("zig std  ", p.text());
     try testing.expect(p.killWord());
@@ -177,12 +164,10 @@ test "killing words and lines" {
     try testing.expect(!p.killLine());
 }
 
-test "the initial text drops control characters and what does not fit" {
-    const p: Prompt = .init("a\x1b[2Jb\tc");
-    try testing.expectEqualStrings("a[2Jbc", p.text());
-    // Bytes that are not UTF-8: a stray one, and a character cut short.
-    const bad: Prompt = .init("a\xffb\xe2\x82\xacc\xe2\x82");
-    try testing.expectEqualStrings("ab\xe2\x82\xacc", bad.text());
-    const long: [max_len + 10]u8 = @splat('x');
-    try testing.expectEqual(max_len, Prompt.init(&long).len);
+test "initial control characters remain part of the query" {
+    var p: Prompt = try .init("a\x1b[2Jb\tc");
+    try testing.expectEqualStrings("a\x1b[2Jb\tc", p.beforeCursor());
+    p.left();
+    try testing.expect(p.backspace());
+    try testing.expectEqualStrings("a\x1b[2Jbc", p.text());
 }
