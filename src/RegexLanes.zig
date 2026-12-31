@@ -210,33 +210,72 @@ fn split(l: *Lanes, data: []const u8, pos: usize) usize {
     return cursor;
 }
 
+fn spanLen(l: *const Lanes, k: usize) usize {
+    return l.starts[k + 1] - l.starts[k];
+}
+
 fn run(l: *Lanes, data: []const u8) void {
     var shortest: usize = std.math.maxInt(u16);
-    for (l.starts[0..count], l.starts[1..]) |start, end| shortest = @min(shortest, end - start);
-    const table = &l.table;
-    var state: [count]usize = @splat(0);
+    for (0..count) |k| shortest = @min(shortest, l.spanLen(k));
     l.found = @splat(0);
-    var from: [count][*]const u8 = undefined;
-    for (&from, l.starts[0..count]) |*f, start| f.* = data.ptr + start;
-    for (0..shortest) |i| {
+    var state: [count]usize = @splat(0);
+    const all: [count]usize = std.simd.iota(usize, count);
+    l.runGroup(data, &state, all, 0, shortest);
+    l.finishTails(data, state, shortest);
+}
+
+inline fn runGroup(l: *Lanes, data: []const u8, state: *[count]usize, lanes: anytype, start: usize, end: usize) void {
+    var from: [lanes.len][*]const u8 = undefined;
+    var active: [lanes.len]usize = undefined;
+    inline for (lanes, 0..) |k, j| {
+        from[j] = data.ptr + l.starts[k];
+        active[j] = state[k];
+    }
+    for (start..end) |i| {
         var any: usize = 0;
-        inline for (0..count) |k| {
-            state[k] = table[state[k] + from[k][i]];
-            any |= state[k];
+        inline for (0..lanes.len) |j| {
+            active[j] = l.table[active[j] + from[j][i]];
+            any |= active[j];
         }
         if (any & hit != 0) {
             @branchHint(.unlikely);
-            for (state, 0..) |s, k| if (s == hit) l.record(k, i);
+            for (active, lanes) |s, k| if (s == hit) l.record(k, i);
+        }
+    }
+    inline for (lanes, active) |k, s| state[k] = s;
+}
+
+noinline fn finishTails(l: *Lanes, data: []const u8, initial: [count]usize, shortest: usize) void {
+    var state = initial;
+    var scanned: [count]usize = @splat(shortest);
+    if (l.starts[count] - l.starts[0] - shortest * count > min_span * count) {
+        var order: [count]usize = undefined;
+        var remaining: usize = 0;
+        for (0..count) |k| {
+            const len = l.spanLen(k);
+            if (state[k] == sink or len < shortest + min_span or len > std.math.maxInt(u16)) continue;
+            var at = remaining;
+            while (at > 0 and l.spanLen(order[at - 1]) < len) : (at -= 1) order[at] = order[at - 1];
+            order[at] = k;
+            remaining += 1;
+        }
+        inline for (.{ 6, 4, 2 }) |n| {
+            if (remaining >= n) {
+                const end = l.spanLen(order[n - 1]);
+                l.runGroup(data, &state, order[0..n].*, shortest, end);
+                for (order[0..n]) |k| scanned[k] = end;
+                break;
+            }
         }
     }
     for (&state, 0..) |*s, k| {
-        const len = l.starts[k + 1] - l.starts[k];
+        const len = l.spanLen(k);
         if (len > std.math.maxInt(u16) or s.* == sink) {
             l.sunk[k] = true;
             continue;
         }
-        for (shortest..len) |i| {
-            s.* = table[s.* + from[k][i]];
+        for (scanned[k]..len) |i| {
+            s.* = l.table[s.* + data[l.starts[k] + i]];
             if (s.* == hit) l.record(k, i);
         }
         l.sunk[k] = s.* == sink;
@@ -269,4 +308,29 @@ test "lanes fall back when a line ending cannot fit in a match offset" {
     try std.testing.expectEqual(data.len, lanes.split(data, 0));
     lanes.run(data);
     for (lanes.sunk) |sunk| try std.testing.expect(sunk);
+}
+
+test "shorter groups carry matches across the split and keep each lane's offsets" {
+    var lanes: Lanes = undefined;
+    @memset(&lanes.table, 0);
+    lanes.table['x'] = width;
+    lanes.table[width + '\n'] = hit;
+    var data: [max_span * count]u8 = undefined;
+    for (2..count) |remaining| {
+        @memset(&data, '.');
+        lanes.starts[0] = 0;
+        for (0..count) |k| {
+            const start = lanes.starts[k];
+            const len = if (k < remaining) max_span / 2 + k * 100 else min_span;
+            lanes.starts[k + 1] = start + len;
+            if (k < remaining) @memcpy(data[start + min_span - 1 ..][0..2], "x\n");
+            @memcpy(data[start + len - 2 ..][0..2], "x\n");
+        }
+        lanes.run(data[0..lanes.starts[count]]);
+        for (0..count) |k| {
+            try std.testing.expectEqual(@as(usize, if (k < remaining) 2 else 1), lanes.found[k]);
+            if (k < remaining) try std.testing.expectEqual(min_span, lanes.ends[k][0]);
+            try std.testing.expectEqual(lanes.spanLen(k) - 1, lanes.ends[k][lanes.found[k] - 1]);
+        }
+    }
 }
