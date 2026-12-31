@@ -196,6 +196,7 @@ pub const Choices = struct {
     checks: [max_checks - 1][2]Check = undefined,
     check_count: u8 = 0,
     anchor: u8 = 0,
+    class_run: ?@import("ClassRun.zig") = null,
 
     const Sample = struct {
         hits: [max_len]u64 = @splat(0),
@@ -355,6 +356,7 @@ pub const Choices = struct {
     }
 
     pub inline fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
+        if (c.class_run) |run| return run.find(bytes);
         if (c.check_count != 0) return c.findSelected(bytes, ignore_case);
         return c.findEnds(bytes, ignore_case);
     }

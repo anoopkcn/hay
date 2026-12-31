@@ -4,14 +4,16 @@ const literal = @import("literal.zig");
 const Lanes = @import("RegexLanes.zig");
 const Regex = @import("Regex.zig");
 
+const ClassRun = @import("ClassRun.zig");
 const max_probes = 4;
 pub const Probe = literal.Choices;
 
 probes: [2 * max_probes]Probe = undefined,
 count: usize = 0,
+class_run: ?ClassRun = null,
 
 pub fn init(required: *const Required, fold: bool) RegexFilter {
-    var f: RegexFilter = .{};
+    var f: RegexFilter = .{ .class_run = required.class_run };
     for (required.sets[0..required.count]) |*set| {
         const len = set.shortest();
         var beginnings: Probe = .{ .len = len };
@@ -89,6 +91,7 @@ pub const Texts = struct {
 };
 
 pub const Required = struct {
+    class_run: ?ClassRun = null,
     sets: [max_probes]Texts = undefined,
     count: usize = 0,
 
@@ -111,6 +114,7 @@ pub const Required = struct {
 };
 
 pub const Found = struct {
+    atom: ClassRun.Atom = .unknown,
     texts: ?Texts = null,
     required: Required = .{},
 
@@ -129,17 +133,24 @@ pub const Found = struct {
 };
 
 pub const Run = struct {
+    classes: ClassRun.Builder = .{},
     required: Required = .{},
     texts: Texts = .nothing,
     whole: bool = true,
 
     pub fn extend(r: *Run, part: *const Found, min: u16, max: ?u16) void {
+        r.classes.extend(part.atom, part.required.class_run, min, max);
         const texts = if (part.texts) |*t| t else {
             r.end();
             if (min != 0) for (part.required.sets[0..part.required.count]) |*set| r.required.add(set);
             return;
         };
-        if (min == 0) return r.end();
+        if (min == 0) {
+            if (max != 1) return r.end();
+            const optional = Texts.nothing.either(texts) orelse return r.end();
+            r.texts = r.texts.joined(&optional) orelse return r.end();
+            return;
+        }
         for (0..@min(min, Probe.max_len)) |_| r.texts = r.texts.joined(texts) orelse next: {
             r.end();
             break :next texts.*;
@@ -157,6 +168,7 @@ pub const Run = struct {
 
     pub fn finish(r: *Run) Found {
         r.required.add(&r.texts);
+        r.required.class_run = r.classes.best;
         return .{ .texts = if (r.whole) r.texts else null, .required = r.required };
     }
 };
@@ -175,11 +187,11 @@ pub const Selector = struct {
     fixed: literal.Plan = .{},
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
-        if (f.count == 0) return null;
+        if (f.count == 0 and f.class_run == null) return null;
         if (s.remaining == 0 or (!s.enabled and data.len >= s.reject_interval)) {
             const sample = data[0..@min(data.len, sample_interval)];
-            if (rarest(f, sample, fold)) |index| {
-                s.selected = f.probes[index];
+            if (rarest(f, sample, fold)) |chosen| {
+                s.selected = chosen;
                 s.selected.selectBytes(sample, fold);
                 s.enabled = true;
                 s.rejected = false;
@@ -196,16 +208,21 @@ pub const Selector = struct {
         return if (s.enabled) &s.selected else null;
     }
 
-    fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?usize {
+    fn rarest(f: *const RegexFilter, data: []const u8, fold: bool) ?Probe {
         const total = sampledLines(data, null, fold, std.math.maxInt(usize));
         var fewest = total - total / 4 + 1;
-        var selected: ?usize = null;
-        for (f.probes[0..f.count], 0..) |*probe, i| {
+        var selected: ?Probe = null;
+        for (f.probes[0..f.count]) |*probe| {
             const lines = sampledLines(data, probe, fold, fewest);
             if (lines >= fewest) continue;
-            selected = i;
+            if (lines == 0) return probe.*;
+            selected = probe.*;
             fewest = lines;
-            if (lines == 0) break;
+        }
+        if (f.class_run) |run| {
+            const option: Probe = .{ .len = 0, .class_run = run };
+            const limit = @min(fewest, 1 + total / 32);
+            if (sampledLines(data, &option, fold, limit) < limit) return option;
         }
         return selected;
     }

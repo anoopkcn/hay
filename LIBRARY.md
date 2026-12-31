@@ -75,6 +75,8 @@ File visitors return the number delivered. Index visitors return the total match
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
 
+For low-level regex scans, use one `hay.match.Regex.Filter.Selector` per pattern and worker. Its `choose` method samples the input and returns a borrowed probe or `null` when a full scan is preferable. A probe can search for required text or a run of characters such as four digits followed by a dash. Use `probe.find` to locate candidate lines and check each line with the full regex. The next call to `choose` can replace the probe.
+
 ## C interface
 
 Run `zig build lib --release` to install `zig-out/include/hay.h`, `zig-out/lib/libhay.a` and the shared library (`libhay.dylib` on macOS or `libhay.so` on Linux). Run `zig build test-lib --release` to exercise both link modes and the Zig and C examples. The CLI build stays independent of these artifacts.

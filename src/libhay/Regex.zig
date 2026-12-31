@@ -200,7 +200,13 @@ const Parser = struct {
             .char, .any, .any_except_cr, .class, .negated_class => false,
             else => true,
         };
-        return .{ .start = id, .exit = id, .nullable = nullable, .found = p.textsOf(p.re.nodes[id]) };
+        var found = p.textsOf(p.re.nodes[id]);
+        found.atom = switch (op) {
+            .class => .fromRange(p.re.ranges[arg]),
+            .char => if (arg < 128 and arg != '\n' and !std.ascii.isAlphabetic(@intCast(arg))) .{ .separator = @intCast(arg) } else .unknown,
+            else => .unknown,
+        };
+        return .{ .start = id, .exit = id, .nullable = nullable, .found = found };
     }
 
     fn expression(p: *Parser, depth: usize) Error!Fragment {
@@ -1314,6 +1320,10 @@ test "the prefilter joins text across groups, repeats and alternatives" {
         .{ "(foo.*|ba[rz].+|qux)x*", &.{ "foo", "bar", "baz", "qux" } },
         .{ "a+bcd", &.{"abcd"} },
         .{ "(ab){2,}c", &.{"abab"} },
+        .{ "ssl-?3(\\.[0-9]+)?", &.{ "ssl3", "sl-3" } },
+        .{ "a(?:bc|de)?f", &.{ "af", "ab", "ad" } },
+        .{ "x[0-7]?yz", &.{"yz"} },
+        .{ "a?b?", &.{} },
         .{ "a{20}bc", &.{"aaaaaaaaaaaaaaaa"} },
         .{ "level=(ERROR|WARN)", &.{ "level=ERRO", "level=WARN" } },
         .{ "(if|while|for|switch) \\(", &.{ "if (", "le (", "or (", "ch (" } },
@@ -1392,7 +1402,8 @@ test "filtered lines and boolean searches agree with the first match" {
         "(?i:aB)(?-i:XY)", "(?i)ab(?-i:X)[[:digit:]]{1,2}", "(?i)[[:^upper:]]+[[:word:]]", "(?x) a \\x62 [8-9]{2}",
         "\\x{e9}\\x58",    "(?U:a.*b)+X",
         "éX",
-        "X\u{fffd}b",
+        "X\u{fffd}b",      "\\w{4}",                        "\\w{5}\\s+\\w{5}\\s+\\w{5}",  "\\d{3}\\s",
+        " \\w{3,5} ",      "(?:\\w{3})?",                   "([a-z]{3})|X",                "\\w{3}.*\\d{4}",
     }) |pattern| {
         for ([_]bool{ false, true }) |fold| {
             var re: Regex = .{};
@@ -1769,4 +1780,47 @@ test "dense probe decisions expire and a new dense block can stop probing" {
     try std.testing.expectEqual(dense.len, count);
     try std.testing.expect(lines.probe == null);
     try std.testing.expectEqual(0, selector.remaining);
+}
+
+test "class probes count required runs on the same line at every vector offset" {
+    var re: Regex = .{};
+    try re.compile("\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}", false);
+    const words = re.filter.class_run.?;
+    try std.testing.expectEqual(3, words.count);
+    try std.testing.expectEqual(null, words.find(" first world \n hello world \n"));
+    const text = "first\tHello  A_1xB\x0bThird\x0cfinal";
+    var data: [256]u8 = undefined;
+    for (0..data.len - text.len + 1) |i| {
+        @memset(&data, '.');
+        @memcpy(data[i..][0..text.len], text);
+        try std.testing.expectEqual(i + 5, words.find(&data));
+        try std.testing.expectEqual(i + 5, words.find(data[0 .. i + text.len]));
+    }
+    try re.compile("\\d{4}-\\d{2}", false);
+    const digits = re.filter.class_run.?;
+    try std.testing.expectEqual(null, digits.find("1234\n-567\n"));
+    for (0..data.len - 6) |i| {
+        @memset(&data, '.');
+        @memcpy(data[i..][0..7], "2026-03");
+        try std.testing.expectEqual(i, digits.find(&data));
+        try std.testing.expectEqual(i, digits.find(data[0 .. i + 5]));
+    }
+}
+
+test "class probes respect branches, optional groups, variable lengths and dense samples" {
+    var re: Regex = .{};
+    for ([_][]const u8{ "(?:\\d{4})?x", "(?:\\w{3})*y", "x|\\w{5}", "[^a-z]{3}", "[a-zé]{3}", "\\D{3}" }) |pattern| {
+        try re.compile(pattern, false);
+        try std.testing.expectEqual(null, re.filter.class_run);
+    }
+    try re.compile(":\\d{3,5}-", false);
+    try std.testing.expectEqual(1, re.filter.class_run.?.find("x:12345-"));
+    try re.compile("(?:\\w{3})", false);
+    var selector: Filter.Selector = .{};
+    const common: [512][4]u8 = @splat("abc\n".*);
+    try std.testing.expectEqual(null, selector.choose(&re.filter, std.mem.asBytes(&common), false));
+    const rare: [65536]u8 = @splat('\n');
+    const chosen = selector.choose(&re.filter, &rare, false).?;
+    try std.testing.expect(chosen.class_run != null);
+    try std.testing.expectEqual(2, chosen.find("..ABC", false));
 }
