@@ -288,7 +288,7 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
     }
     const c = &s.contents.?;
     c.stale = false;
-    const source: Grep.Source = .{ .snapshot = s.files.store.chunkSlice() };
+    const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .snapshot = s.files.store.chunkSlice() };
     c.loader = try s.io.concurrent(loadContents, .{ s, c, source });
     return null;
 }
@@ -461,7 +461,8 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
             try page.write(matcher, &partial.writer);
             try s.reply(cmd.id, false, partial.writer.buffered());
         }
-        try Grep.scan(s.gpa, s.io, .{ .paths = grep.overflow.keys() }, grep.options.max_file_size, &page, &s.canceled);
+        const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .paths = grep.overflow.keys() };
+        try Grep.scan(s.gpa, s.io, source, grep.options.max_file_size, &page, &s.canceled);
     }
     if (s.canceled.load(.acquire)) return;
     try page.write(matcher, out);

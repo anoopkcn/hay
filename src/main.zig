@@ -268,6 +268,7 @@ const Options = struct {
             error.AccessDenied, error.PermissionDenied => "permission denied",
             error.SymLinkLoop => "too many symbolic links",
             error.NameTooLong => "path too long",
+            error.UnexpectedEndOfFile => "file was cut short while it was read",
             else => @errorName(err),
         };
         fail("cannot open '{s}': {s}", .{ path, reason });
@@ -330,7 +331,20 @@ fn run(process: runtime.Process) !void {
     var options: Options = .parse(@ptrCast(args));
     threads.limit = options.threads;
     try options.selectInput(io, args.len == 1);
+    const files = try options.openFiles(io);
+    search(process, options, files) catch |err| {
+        const source = files orelse return err;
+        if (source.dir != null) return err;
+        switch (err) {
+            error.AccessDenied, error.PermissionDenied, error.FileNotFound, error.InputOutput, error.UnexpectedEndOfFile => Options.openFailed(source.prefix, err),
+            else => return err,
+        }
+    };
+}
 
+fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
+    const io = process.io;
+    const gpa = process.gpa;
     var buffer: [64 * 1024]u8 = undefined;
     // Streaming, so that output goes where the file position is. A writer
     // that keeps its own position would start at 0 and overwrite what an
@@ -347,7 +361,6 @@ fn run(process: runtime.Process) !void {
         return;
     }
 
-    const files = try options.openFiles(io);
     var config: Grep.Options = .{};
     config.setLimits(options.max_file_size, options.grep_memory);
     if (options.command == .session) {

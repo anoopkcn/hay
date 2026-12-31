@@ -903,6 +903,25 @@ class Cli(unittest.TestCase):
                     self.assertEqual(result.stdout, b"")
                     self.assertIn(hint, result.stderr)
 
+    def test_unreadable_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            locked = Path(tmp, "locked")
+            locked.write_text("needle\n")
+            locked.chmod(0)
+            if os.access(locked, os.R_OK):
+                self.skipTest("current user can read files without read permissions")
+            for args in (["needle"], ["-e", "needle"], ["-z", "needle"], ["-s"]):
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, "--in", "locked", *args], cwd=tmp, capture_output=True,
+                                            input=b'{"id":1,"query":"needle"}\n', timeout=5)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(b"locked", result.stderr)
+                    self.assertIn(b"permission denied", result.stderr)
+            Path(tmp, "readable").write_text("needle\n")
+            out = subprocess.check_output([hay, "--in", ".", "needle"], cwd=tmp, timeout=5)
+            self.assertEqual(out, b"readable:1:1:needle\n")
+
     def test_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -367,12 +367,16 @@ fn Readers(comptime Sink: type) type {
             pool.jobs.close(pool.io);
         }
 
+        fn readFailed(pool: *Pool, err: anyerror) !void {
+            if (pool.source == .tree and pool.source.tree.dir == null) return err;
+        }
+
         fn read(pool: *Pool, path: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const buffer = &worker.buffer;
             const state = &worker.state;
             if (Sink == *Grep and pool.sink.refreshing) {
-                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return;
+                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
                 if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
                 if (pool.sink.keep(path, .from(stat))) return;
             }
@@ -382,16 +386,17 @@ fn Readers(comptime Sink: type) type {
                 .NOCTTY = true,
                 .NOFOLLOW = true,
                 .NONBLOCK = true,
-            }, 0) catch return;
+            }, 0) catch |err| return pool.readFailed(err);
             const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
             defer file.close(io);
-            const stat = file.stat(io) catch return;
+            const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
             const stamp = Stamp.from(stat);
             try buffer.resize(pool.gpa, stat.size + 1);
             const bytes = buffer.items;
-            const n = file.readPositionalAll(io, bytes[0..stat.size], 0) catch return;
-            if (n != stat.size or std.mem.findScalar(u8, bytes[0..n], 0) != null or !std.unicode.utf8ValidateSlice(bytes[0..n])) return;
+            const n = file.readPositionalAll(io, bytes[0..stat.size], 0) catch |err| return pool.readFailed(err);
+            if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
+            if (std.mem.findScalar(u8, bytes[0..n], 0) != null or !std.unicode.utf8ValidateSlice(bytes[0..n])) return;
             var len = n;
             if (bytes[n - 1] != '\n') {
                 bytes[n] = '\n';
