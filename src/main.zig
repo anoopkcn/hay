@@ -748,10 +748,27 @@ const LineFilter = struct {
         }
     }
 
+    pub fn filterPaths(self: *const LineFilter, gpa: Allocator, paths: []const u8, matches: *std.ArrayList(u8)) !bool {
+        if (paths.len < 2048 or self.query.isEmpty() or (!self.color and self.query.regex == null)) return false;
+        matches.clearRetainingCapacity();
+        var output: Io.Writer.Allocating = .fromArrayList(gpa, matches);
+        defer matches.* = output.toArrayList();
+        var local: LineFilter = .{ .out = &output.writer, .query = self.query, .color = self.color };
+        var locator: match.Regex.Locator = undefined;
+        local.initRegex(&locator);
+        local.append(paths) catch return error.OutOfMemory;
+        return true;
+    }
+
+    pub fn writeBatch(self: *LineFilter, matches: []const u8) !void {
+        try self.out.writeAll(matches);
+        self.printed = true;
+        try self.out.flush();
+    }
+
     pub fn append(self: *LineFilter, data: []const u8) !void {
-        if (self.query.isEmpty()) {
-            try self.out.writeAll(data);
-        } else if (self.regex) |locator| {
+        if (self.query.isEmpty()) return self.writeBatch(data);
+        if (self.regex) |locator| {
             const matcher = &locator.matcher;
             var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;

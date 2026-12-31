@@ -1091,12 +1091,12 @@ class Cli(unittest.TestCase):
     def test_parallel_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            paths = {f"d{i}/s{j}/file{k}.zig" for i in range(12) for j in range(4) for k in range(3)}
+            paths = {f"d{i}/s{j}/file{k:04}.zig" for i in range(6) for j in range(2) for k in range(128)}
             for name in paths:
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-            for args in ([".zig"], ["-z", "flzg"], []):
+            for args in ([".zig"], ["-z", "flzg"], ["-e", "^.{0,300}zig$"], []):
                 out = subprocess.check_output([hay, "--in", ".", "--files", *args], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), paths)
 

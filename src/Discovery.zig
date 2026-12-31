@@ -102,12 +102,14 @@ const Worker = struct {
     entries: std.ArrayList(struct { end: usize, directory: bool }) = .empty,
     path: std.ArrayList(u8) = .empty,
     output: std.ArrayList(u8) = .empty,
+    matches: std.ArrayList(u8) = .empty,
 
     fn deinit(w: *Worker, gpa: Allocator) void {
         w.names.deinit(gpa);
         w.entries.deinit(gpa);
         w.path.deinit(gpa);
         w.output.deinit(gpa);
+        w.matches.deinit(gpa);
     }
 
     const RuleFiles = struct { git: bool, ignore: bool };
@@ -260,20 +262,20 @@ fn Workers(comptime Sink: type) type {
 
         fn flush(pool: *Pool, w: *Worker) !void {
             if (w.output.items.len == 0) return;
+            defer w.output.clearRetainingCapacity();
             const Output = @typeInfo(Sink).pointer.child;
-            if (@hasDecl(Output, "concurrent_append") and Output.concurrent_append) {
-                try pool.sink.append(w.output.items);
-                w.output.clearRetainingCapacity();
-                return;
-            }
+            if (@hasDecl(Output, "concurrent_append") and Output.concurrent_append) return pool.sink.append(w.output.items);
+            const filter = @hasDecl(Output, "filterPaths");
+            const ready = filter and pool.source.max_threads > 1 and try pool.sink.filterPaths(pool.gpa, w.output.items, &w.matches);
+            if (ready and w.matches.items.len == 0) return;
             pool.output_mutex.lockUncancelable(pool.io);
             defer pool.output_mutex.unlock(pool.io);
             if (pool.output_error) |err| return err;
-            pool.sink.append(w.output.items) catch |err| {
+            const result = if (filter and ready) pool.sink.writeBatch(w.matches.items) else pool.sink.append(w.output.items);
+            result catch |err| {
                 pool.output_error = err;
                 return err;
             };
-            w.output.clearRetainingCapacity();
         }
     };
 }
