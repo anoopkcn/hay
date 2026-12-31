@@ -424,17 +424,16 @@ fn locateCharacters(t: *const Term, hay: []const u8, comptime reverse: bool, pos
         }
         const n = end - start;
         const needle = t.chars[start..end];
-        const pos = if (n > 1) found: {
-            const result = if (reverse) std.mem.findLast(u8, hay[0..at], needle) else std.mem.findPos(u8, hay, at, needle);
-            break :found result orelse return false;
-        } else if (reverse) found: {
+        const pos = if (!reverse) found: {
+            if (hay.len - at < n) return false;
+            if (t.eql(start, hay[at]) and std.mem.eql(u8, hay[at..][1..n], needle[1..])) break :found at;
+            const skip = literal.first(hay[at + 1 ..], needle, t.fold[start] != 0) orelse return false;
+            break :found at + 1 + skip;
+        } else if (n > 1)
+            std.mem.findLast(u8, hay[0..at], needle) orelse return false
+        else found: {
             while (at > 0) {
                 at -= 1;
-                if (t.eql(start, hay[at])) break :found at;
-            }
-            return false;
-        } else found: {
-            while (at < hay.len) : (at += 1) {
                 if (t.eql(start, hay[at])) break :found at;
             }
             return false;
@@ -1838,6 +1837,15 @@ test "UTF-8 characters match only as complete sequences" {
     try testing.expect(testScore("é", "àΩé") != null);
     try testing.expect(testScore("aé", "A--é") != null);
     try testing.expectEqual(null, testScore("Aé", "a--é"));
+    const mixed = Query.parse("字a🧪");
+    const padding: [2 * scan_len]u8 = @splat('x');
+    for (0..scan_len) |start| {
+        const data = (&padding ++ "字" ++ &padding ++ "A" ++ &padding ++ "🧪")[start..];
+        try testing.expect(!mixed.hasFuzzyMatch(data[0 .. data.len - 1]));
+        try testing.expect(mixed.hasFuzzyMatch(data));
+        try testing.expect(m.locate(&mixed, data));
+        try testing.expectEqual(data.len - 1, m.spans[0].first[7]);
+    }
     const q = Query.parse("éa⭐");
     const gap: [3000]u8 = @splat('x');
     for ([_][]const u8{ "àΩé--a⭐", "àΩé" ++ &gap ++ "a⭐" }) |line| {
