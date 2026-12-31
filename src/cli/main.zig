@@ -619,10 +619,10 @@ const LineFilter = struct {
     }
 
     const Stream = struct {
-        const max_workers = 4;
+        const max_workers = 8;
         const max_bytes = 2 * read_size;
-        const sample_bytes = 2 << 20;
-        const min_sample_ns = 450_000;
+        const sample_bytes = 512 << 10;
+        const min_sample_ns = 112_500;
         const min_batch_ns = 4_000;
         const Slot = struct {
             input: std.ArrayList(u8) = .empty,
@@ -666,6 +666,8 @@ const LineFilter = struct {
             var locator: match.Regex.Locator = undefined;
             var lines = p.filter.*;
             lines.initRegex(&locator);
+            if (p.filter.regex) |warm| locator.matcher = warm.matcher;
+            lines.selector = p.filter.selector;
             var buffer: [max_bytes]u8 = undefined;
             var out: Io.Writer = .fixed(&buffer);
             lines.out = &out;
@@ -778,16 +780,23 @@ const LineFilter = struct {
             const matcher = &locator.matcher;
             var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;
+            var begin: usize = 0;
+            var end: usize = 0;
             while (lines.next()) |line| {
                 if (self.color) {
                     const span = lines.exactSpan() orelse locator.find(line) orelse continue;
                     try Output.writeLine(self.query, line, span, self.out, true);
                 } else {
                     if (!lines.confirmed() and !matcher.matches(line)) continue;
-                    try self.out.writeAll(data[lines.start..lines.end]);
+                    if (lines.start != end) {
+                        if (begin != end) try self.out.writeAll(data[begin..end]);
+                        begin = lines.start;
+                    }
+                    end = lines.end;
                 }
                 found = true;
             }
+            if (!self.color and begin != end) try self.out.writeAll(data[begin..end]);
             if (!found) return;
         } else if (!try Output.printLines(&self.selector.fixed, data, self.query.literal_text.?, self.out, .{
             .color = self.color,
@@ -862,7 +871,7 @@ fn filter(
         if (more_input) _ = try store.readUntil(io, .stdin(), std.math.maxInt(usize));
         break :blk (try searcher.search(query, null, &set, everything, false, &canceled)).?;
     };
-    if (grep != null or color) {
+    if (grep != null or color or (hits.len >= 32768 and searcher.workers.len >= 2)) {
         const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color, .matches = &set };
         try printer.write(&searcher, hits, out);
         return hits.len;
@@ -906,7 +915,10 @@ const RankedPrinter = struct {
     };
 
     fn write(p: *const RankedPrinter, searcher: *Searcher, hits: []const Searcher.Hit, out: *Io.Writer) !void {
-        const workers = searcher.workers[0..@min(searcher.workers.len, 12, std.math.divCeil(usize, hits.len, batch_size) catch unreachable)];
+        const plain = p.grep == null and !p.color;
+        const per_batch: usize = if (plain) 4096 else batch_size;
+        const max_batches: usize = if (plain) 8 else 12;
+        const workers = searcher.workers[0..@min(searcher.workers.len, max_batches, std.math.divCeil(usize, hits.len, per_batch) catch unreachable)];
         const matcher = &searcher.workers[0].matcher;
         if (workers.len < 2) {
             for (hits) |hit| try p.writeHit(hit, matcher, out);
@@ -916,10 +928,10 @@ const RankedPrinter = struct {
         defer searcher.gpa.free(batches);
         var remaining = hits;
         while (remaining.len > 0) {
-            const n = @min(batches.len, std.math.divCeil(usize, remaining.len, batch_size) catch unreachable);
+            const n = @min(batches.len, std.math.divCeil(usize, remaining.len, per_batch) catch unreachable);
             var group: Io.Group = .init;
             for (batches[0..n], workers[0..n], 0..) |*batch, *worker, i| {
-                const count = @min(remaining.len, batch_size);
+                const count = @min(remaining.len, per_batch);
                 batch.remaining = remaining[0..count];
                 remaining = remaining[count..];
                 if (i + 1 == n) {
@@ -939,6 +951,27 @@ const RankedPrinter = struct {
     fn render(p: *const RankedPrinter, batch: *Batch, matcher: *match.Matcher) void {
         var out: Io.Writer = .fixed(&batch.data);
         batch.written = 0;
+        if (p.grep == null and !p.color) {
+            const ahead = 16;
+            const hits = batch.remaining;
+            var i: usize = 0;
+            while (i < hits.len) : (i += 1) {
+                if (i + ahead < hits.len) {
+                    const later = p.store.line(hits[i + ahead].line());
+                    @prefetch(later.ptr, .{});
+                    if (later.len > 64) @prefetch(later.ptr + 64, .{});
+                }
+                const line = p.store.line(hits[i].line());
+                const space = out.unusedCapacitySlice();
+                if (space.len <= line.len) break;
+                @memcpy(space[0..line.len], line);
+                space[line.len] = '\n';
+                out.advance(line.len + 1);
+            }
+            batch.written = out.end;
+            batch.remaining = hits[i..];
+            return;
+        }
         while (batch.remaining.len != 0) {
             p.writeHit(batch.remaining[0], matcher, &out) catch break;
             batch.written = out.end;
