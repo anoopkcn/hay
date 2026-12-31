@@ -78,6 +78,7 @@ classes: [256]u8 = undefined,
 class_count: u8 = 0,
 filter: Filter = .{},
 alternatives: ?literal.Alternatives = null,
+literals: ?@import("LiteralSet.zig") = null,
 canceled: ?*const std.atomic.Value(bool) = null,
 
 pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
@@ -92,6 +93,7 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     re.filter = .init(&expr.found.required, re.fold);
     re.nodes[expr.exit].next = try parser.emit(.accept, 0);
     if (expr.found.texts) |*texts| re.alternatives = re.exactAlternatives(texts);
+    if (re.alternatives == null and re.ascii_only) re.literals = .init(pattern, ignore_case, re.len <= States.max_nodes);
 
     var node = re.nodes[re.start];
     re.anchored = node.op == .beginning;
@@ -464,6 +466,7 @@ pub fn fixedText(re: *const Regex) ?[]const u8 {
 pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []const u8) Filter.Lines {
     const re = matcher.dfa.re;
     if (re.fixedText()) |text| return .{ .data = data, .fixed = selector.fixed.lines(data, text, re.fold) };
+    if (re.literals) |*set| return .{ .data = data, .literals = set };
     const probe = selector.choose(&re.filter, data, re.fold);
     var lines: Filter.Lines = .{ .data = data, .probe = probe, .selector = selector, .fold = re.fold };
     if (probe == null) {
@@ -1248,7 +1251,48 @@ test "complete alternatives confirm lines until their byte pairs become common" 
     try std.testing.expect(candidateLines(&matcher, &selector, data).confirmed());
 }
 
-test "only complete case-sensitive alternatives can bypass the matcher" {
+test "literal sets preserve regex branch priority, offsets and line numbers" {
+    var re: Regex = .{};
+    var prng: std.Random.DefaultPrng = .init(913419);
+    const rng = prng.random();
+    const alphabet = "abcAB_x[]@";
+    const crowded: [1024]u8 = @splat('a');
+    for ([_][]const u8{
+        "abcd|abc|ab|aa|bc|ab",
+        "aa|ab|abc|abcd|bc",
+        "aabaaa|bbb|axx|xbb|aaaac|abba",
+        "ab|abc|ba|bc|ca|cb|xx|aa|bb|cc|xa|xb|xc|ax|bx|cx|a_|b_|c_|x_|_a|_b|_c|_x|__|" ++ &@as([512]u8, @splat('z')),
+        "abc|a@b|a_b|ba|aX|bca|ac|ab",
+    }) |pattern| {
+        for ([_]bool{ false, true }) |fold| {
+            try re.compile(pattern, fold);
+            const set = &re.literals.?;
+            try std.testing.expectEqual(re.find(&crowded), set.find(&crowded));
+            var matcher: Matcher = undefined;
+            matcher.init(&re);
+            var selector: Filter.Selector = .{};
+            var data: [256]u8 = undefined;
+            for (0..256) |n| {
+                for (data[0..n]) |*byte| byte.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+                data[n] = '\n';
+                var lines = candidateLines(&matcher, &selector, data[0 .. n + 1]);
+                const expected = re.find(data[0..n]);
+                if (expected) |hit| {
+                    try std.testing.expectEqualStrings(data[0..n], lines.nextNumbered().?);
+                    try std.testing.expectEqual(hit, lines.exactSpan().?);
+                    try std.testing.expectEqual(1, lines.number);
+                }
+                try std.testing.expect(lines.next() == null);
+            }
+        }
+    }
+    for ([_][]const u8{ "a|b$", "a\\|b", "|foo", "a||b", "foo|", "a|b.*", "a|[bc]", "a|(?i:b)", "a|猫" }) |pattern| {
+        try re.compile(pattern, false);
+        try std.testing.expect(re.literals == null);
+    }
+}
+
+test "only complete case-sensitive alternatives can use two masked words" {
     var re: Regex = .{};
     for ([_][]const u8{
         "abc|xyz",       "abc|abcd",  "abc|wxyz|mnop", "abc|wxyz|wxab", "ab|wxyz",   "abc|wxyz12345",

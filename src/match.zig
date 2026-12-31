@@ -323,7 +323,7 @@ pub const Query = struct {
     }
 
     pub fn hasLiteralFilter(q: *const Query) bool {
-        return if (q.regex) |re| re.filter.count != 0 else q.literal_text != null and !q.isEmpty();
+        return if (q.regex) |re| re.literals != null or re.filter.count != 0 else q.literal_text != null and !q.isEmpty();
     }
 
     pub fn candidateLines(matcher: ?*Regex.Matcher, selector: *Regex.Filter.Selector, data: []const u8) Regex.Filter.Lines {

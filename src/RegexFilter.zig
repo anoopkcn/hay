@@ -229,6 +229,8 @@ pub const Lines = struct {
     column: usize = 0,
     fixed: ?literal.Lines = null,
     alternatives: ?*const literal.Alternatives = null,
+    literals: ?*const @import("LiteralSet.zig") = null,
+    match_len: usize = 0,
     matcher: ?*Regex.Matcher = null,
     fold: bool = false,
     start: usize = 0,
@@ -254,14 +256,18 @@ pub const Lines = struct {
             if (it.end == it.data.len) return null;
         }
         const rest = it.data[it.end..];
-        const at = if (it.alternatives) |a|
+        const at = if (it.literals) |set| found: {
+            const hit = set.find(rest) orelse return null;
+            it.match_len = hit.end - hit.start;
+            break :found hit.start;
+        } else if (it.alternatives) |a|
             a.findFirst(rest) orelse return null
         else if (it.probe) |p|
             p.find(rest, it.fold) orelse return null
         else
             0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);
-        if (it.alternatives != null) {
+        if (it.alternatives != null or it.literals != null) {
             it.column = it.end + at - it.start;
         } else if (it.probe != null) {
             it.consecutive = if (it.start == it.end) it.consecutive + 1 else 0;
@@ -275,6 +281,7 @@ pub const Lines = struct {
     }
 
     pub fn exactSpan(it: *const Lines) ?Regex.Match {
+        if (it.literals != null) return .{ .start = it.column, .end = it.column + it.match_len };
         if (it.fixed) |*fixed| return .{ .start = fixed.column, .end = fixed.column + fixed.text.len };
         if (it.alternatives) |alts| {
             const len = alts.matchLength(it.data[it.start + it.column]);
@@ -284,7 +291,7 @@ pub const Lines = struct {
     }
 
     pub fn confirmed(it: *const Lines) bool {
-        return it.matcher != null or it.alternatives != null or it.fixed != null;
+        return it.matcher != null or it.alternatives != null or it.literals != null or it.fixed != null;
     }
 
     pub fn nextNumbered(it: *Lines) ?[]const u8 {

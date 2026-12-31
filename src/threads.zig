@@ -44,6 +44,7 @@ pub fn planFile(io: std.Io, file: std.Io.File, size: usize, query: *const match.
 
 fn skipsSample(query: *const match.Query, sample: []const u8) bool {
     if (query.regex) |re| {
+        if (re.literals) |*set| return set.find(sample) == null;
         for (re.filter.probes[0..re.filter.count]) |*probe| {
             if (probe.find(sample, re.fold) == null) return true;
         }

@@ -723,7 +723,7 @@ pub const Filter = struct {
         var lines = state.candidates(s.query, text.normalize(buffer, false));
         lines.number = preceding_lines;
         var next: ?[]const u8 = null;
-        if (input == .file and (lines.fixed != null or lines.probe != null)) {
+        if (input == .file and (lines.fixed != null or lines.probe != null or lines.literals != null)) {
             next = lines.nextNumbered() orelse return;
         }
         const cr = switch (input) {
