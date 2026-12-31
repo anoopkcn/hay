@@ -23,6 +23,13 @@ pub fn deinit(cache: *ScoreCache) void {
     for (cache.blocks) |slot| if (slot) |block| allocator.destroy(block);
 }
 
+pub fn reset(cache: *ScoreCache) void {
+    cache.term = null;
+    for (cache.blocks) |slot| {
+        if (slot) |block| block.state = .cold;
+    }
+}
+
 pub fn canExtend(cache: *const ScoreCache, term: *const match.Term) bool {
     const prev = cache.term orelse return false;
     return prev.len + 1 == term.len and prev.case_sensitive == term.case_sensitive and
@@ -107,6 +114,11 @@ test "a block needs less work to stay active and rests after poor reuse" {
     try std.testing.expect(cache.sampleChunk(io, 0, Chunk.max_lines, true) == null);
     const resumed = cache.sampleChunk(io, 0, Chunk.max_lines, true).?;
     try std.testing.expect(resumed.activate(io, sample_lines) == block);
+    try std.testing.expectEqual(0, block.reusableBits(sample_words));
+    block.finish(Chunk.max_lines - sample_lines, 0);
+    cache.term = match.Term.init("ab");
+    cache.reset();
+    try std.testing.expect(!cache.canExtend(&match.Term.init("abc")));
     try std.testing.expectEqual(0, block.reusableBits(sample_words));
 }
 

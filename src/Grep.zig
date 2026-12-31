@@ -60,7 +60,7 @@ files: std.ArrayList(File) = .empty,
 by_path: std.StringHashMapUnmanaged(usize) = .empty,
 overflow: std.StringArrayHashMapUnmanaged(Uncached) = .empty,
 overflow_changed: bool = false,
-used: usize = 0,
+used: std.atomic.Value(usize) = .init(0),
 garbage: usize = 0,
 mutex: Io.Mutex = .init,
 progress: ?struct {
@@ -101,7 +101,7 @@ fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     if (g.overflow.getPtr(path)) |file| {
-        if (file.cost <= g.options.memory -| g.used or !std.meta.eql(file.stamp, stamp)) return false;
+        if (file.cost <= g.options.memory -| g.used.raw or !std.meta.eql(file.stamp, stamp)) return false;
         file.seen = true;
         return true;
     }
@@ -118,6 +118,26 @@ fn cacheCost(data: []const u8, count: u64) usize {
     return data.len + bytes_per_line * count;
 }
 
+fn deferFile(g: *Grep, path: []const u8, stamp: Stamp, cost: usize) !void {
+    g.overflow_changed = true;
+    const uncached: Uncached = .{ .stamp = stamp, .cost = cost };
+    if (g.overflow.getPtr(path)) |file| {
+        file.* = uncached;
+        return;
+    }
+    const name = try g.store.gpa.dupe(u8, path);
+    errdefer g.store.gpa.free(name);
+    try g.overflow.put(g.store.gpa, name, uncached);
+}
+
+fn deferRead(g: *Grep, path: []const u8, stamp: Stamp) !bool {
+    if (stamp.size <= g.options.memory -| g.used.load(.monotonic)) return false;
+    g.mutex.lockUncancelable(g.io);
+    defer g.mutex.unlock(g.io);
+    try g.deferFile(path, stamp, @intCast(stamp.size));
+    return true;
+}
+
 fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *Store.FileIndex) !void {
     const limit = (g.options.memory -| data.len) / bytes_per_line;
     const count = try index.split(g.store.gpa, data, limit);
@@ -126,18 +146,7 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *S
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     const cost = cacheCost(data, count);
-    if (cost > g.options.memory -| g.used) {
-        g.overflow_changed = true;
-        const uncached: Uncached = .{ .stamp = stamp, .cost = cost };
-        if (g.overflow.getPtr(path)) |file| {
-            file.* = uncached;
-            return;
-        }
-        const name = try g.store.gpa.dupe(u8, path);
-        errdefer g.store.gpa.free(name);
-        try g.overflow.put(g.store.gpa, name, uncached);
-        return;
-    }
+    if (cost > g.options.memory -| g.used.raw) return g.deferFile(path, stamp, cost);
     try g.add(path, stamp, data, count, index);
     if (g.progress != null) {
         const now = Io.Timestamp.now(g.io, .awake).nanoseconds;
@@ -158,7 +167,7 @@ fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, i
     const stored = try g.store.appendIndexed(data, index);
     g.by_path.putAssumeCapacity(name, g.files.items.len);
     g.files.appendAssumeCapacity(.{ .path = name, .stamp = stamp, .data = stored, .first = first, .count = count });
-    g.used += cacheCost(data, count);
+    g.used.store(g.used.raw + cacheCost(data, count), .monotonic);
 }
 
 pub fn load(g: *Grep, source: Source) !void {
@@ -192,7 +201,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
         g.garbage += cacheCost(file.data, file.count);
         changed = true;
     }
-    if (g.garbage != 0 and (g.garbage > g.used / 4 or g.overflow.count() != 0)) {
+    if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.overflow.count() != 0)) {
         var store: Store = try .init(gpa);
         errdefer store.deinit();
         var fresh: Grep = .{ .store = &store, .io = g.io, .options = g.options };
@@ -266,7 +275,7 @@ fn Readers(comptime Sink: type) type {
     return struct {
         const Pool = @This();
         const scoring = @hasDecl(@typeInfo(Sink).pointer.child, "scoreFile");
-        const State = if (scoring) match.Matcher else if (Sink == *Filter) Filter.State else void;
+        const State = if (scoring) @typeInfo(Sink).pointer.child.State else if (Sink == *Filter) Filter.State else void;
 
         gpa: Allocator,
         io: Io,
@@ -494,6 +503,7 @@ fn Readers(comptime Sink: type) type {
         };
 
         fn stopped(pool: *Pool) bool {
+            if (scoring and pool.sink.full()) return true;
             return if (pool.canceled) |flag| flag.load(.monotonic) else false;
         }
 
@@ -603,6 +613,7 @@ fn Readers(comptime Sink: type) type {
             defer file.close(io);
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (stat.kind != .file or stat.size == 0 or stat.size > pool.max_size) return;
+            if (Sink == *Grep and try pool.sink.deferRead(path, .from(stat))) return;
             if (pool.source == .tree and stat.size >= 128 << 10 and pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);

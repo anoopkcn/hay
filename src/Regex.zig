@@ -455,13 +455,15 @@ pub const Matcher = struct {
     }
 };
 
+pub fn fixedText(re: *const Regex) ?[]const u8 {
+    if (re.fixed != .substring or re.anchored) return null;
+    const text = re.prefix[0..re.prefix_len];
+    return if (std.mem.findScalar(u8, text, '\n') == null) text else null;
+}
+
 pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []const u8) Filter.Lines {
     const re = matcher.dfa.re;
-    if (re.fixed == .substring and !re.anchored) {
-        const text = re.prefix[0..re.prefix_len];
-        if (std.mem.findScalar(u8, text, '\n') == null)
-            return .{ .data = data, .fixed = selector.fixed.lines(data, text, re.fold) };
-    }
+    if (re.fixedText()) |text| return .{ .data = data, .fixed = selector.fixed.lines(data, text, re.fold) };
     const probe = selector.choose(&re.filter, data, re.fold);
     var lines: Filter.Lines = .{ .data = data, .probe = probe, .selector = selector, .fold = re.fold };
     if (probe == null) {

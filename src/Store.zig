@@ -75,6 +75,12 @@ pub const Chunk = struct {
     first_line: u64 = 0,
     retired: [max_lines / 64]u64 = @splat(0),
     index: ?*Index = null,
+    gram: struct {
+        key: u32 = 0,
+        covered: u16 = 0,
+        len: u16 = 0,
+        positions: [16]u16 = undefined,
+    } = .{},
 
     pub const Index = struct {
         bits: [64][max_lines / 64]u64 = undefined,
@@ -83,9 +89,12 @@ pub const Chunk = struct {
         pub fn intersect(index: *Index, chunk: *const Chunk, wanted: u64) [max_lines / 64]u64 {
             var result: [max_lines / 64]u64 = @splat(~@as(u64, 0));
             var remaining = wanted;
-            while (remaining != 0) : (remaining &= remaining - 1) {
-                const bit = remaining & (0 -% remaining);
-                const words = &index.bits[@ctz(remaining)];
+            while (remaining != 0) {
+                const available = remaining & index.ready;
+                const choices = if (available == 0) remaining else available;
+                const bit = choices & (0 -% choices);
+                remaining ^= bit;
+                const words = &index.bits[@ctz(choices)];
                 if (index.ready & bit == 0) {
                     const mask: @Vector(64, u64) = @splat(bit);
                     for (words, 0..) |*word, i| {
@@ -95,6 +104,7 @@ pub const Chunk = struct {
                     index.ready |= bit;
                 }
                 for (&result, words) |*r, matches| r.* &= matches;
+                if (remaining != 0 and @reduce(.Or, @as(@Vector(64, u64), result)) == 0) break;
             }
             return result;
         }

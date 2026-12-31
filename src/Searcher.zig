@@ -12,6 +12,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const literal = @import("literal.zig");
 const match = @import("match.zig");
 const Store = @import("Store.zig");
 const Chunk = Store.Chunk;
@@ -147,6 +148,8 @@ const Job = struct {
     /// `best`, where they lie in input order.
     ordered: bool,
     use_masks: bool,
+    gram: ?Gram,
+    fixed: ?Fixed,
     cache: ?*ScoreCache,
     reuse: bool,
     io: Io,
@@ -189,13 +192,13 @@ pub fn deinit(s: *Searcher) void {
 /// only its lines, and lines that arrived after it, are searched.
 ///
 /// `same_query` says that `base` is the set of the last search this searcher
-/// finished, and that it had this same query and limit. Then only the lines
-/// that arrived after it are searched, and its hits are kept.
+/// finished with this query and, for ranked hits, the same limit. Only
+/// the lines that arrived after it are searched.
 ///
 /// Returns null when `canceled` was set during the search. `out` is then
-/// incomplete and must not be used as a base.
+/// incomplete unless the search was extending it in place.
 ///
-/// Asserts that the query is not empty and that `base` is not `out`. Assumes
+/// Asserts that the query is not empty and only `same_query` updates `base` in place. Assumes
 /// that no other search runs on the store, because the workers fill in the
 /// line masks of the chunks they visit.
 pub fn search(
@@ -208,14 +211,39 @@ pub fn search(
     canceled: *const std.atomic.Value(bool),
 ) (Allocator.Error || Io.Cancelable)!?[]const Hit {
     assert(!query.isEmpty());
-    assert(base != out);
+    assert(base != out or same_query);
     assert(limit > 0);
     assert(!same_query or base != null);
+    const chunks = s.store.chunkSlice();
+    const in_place = base == out;
+    const keep_hits = same_query and (query.isRanked() or s.result.items.len == @min(limit, base.?.count));
+    var start: usize = if (same_query) base.?.chunk_count else 0;
+    if (start != 0 and base.?.covered[start - 1] != chunks[start - 1].count.load(.acquire)) start -= 1;
+    if (in_place and start == chunks.len) {
+        if (canceled.load(.monotonic)) return null;
+        if (!keep_hits) try s.repage(out, limit);
+        return s.result.items;
+    }
+
     const reuse = query.len != 0 and base != null and s.cache != null and s.cache.?.canExtend(&query.terms[0]);
     if (s.cache) |*cache| cache.term = null;
-    const use_masks = s.use_masks and query.regex == null;
-    const chunks = s.store.chunkSlice();
+    const use_masks = s.use_masks and query.isRanked();
     try out.reserve(s.gpa, chunks.len);
+    const previous = if (same_query) base.?.* else undefined;
+    const growing = same_query and start < previous.chunk_count;
+    const saved_bits = if (in_place and growing) previous.bits[start] else undefined;
+    const saved_covered = if (growing) previous.covered[start] else 0;
+    const saved_matched = if (growing) previous.matched[start] else 0;
+    var rollback = in_place;
+    defer if (rollback) {
+        out.* = previous;
+        if (growing) {
+            out.bits[start] = saved_bits;
+            out.covered[start] = saved_covered;
+            out.matched[start] = saved_matched;
+        }
+    };
+    const prior = if (in_place) &previous else base;
     out.chunk_count = @intCast(chunks.len);
     out.count = 0;
 
@@ -224,7 +252,16 @@ pub fn search(
     // partially filled chunks.
     try s.chunk_starts.resize(s.gpa, chunks.len + 1);
     var total_lines: usize = 0;
-    for (chunks, 0..) |chunk, i| {
+    if (same_query) {
+        total_lines = @intCast(previous.examined - saved_covered);
+        out.count = previous.count - saved_matched;
+        if (!in_place) {
+            @memcpy(out.bits[0..start], previous.bits[0..start]);
+            @memcpy(out.covered[0..start], previous.covered[0..start]);
+            @memcpy(out.matched[0..start], previous.matched[0..start]);
+        }
+    }
+    for (chunks[start..], start..) |chunk, i| {
         s.chunk_starts.items[i] = total_lines;
         const n = chunk.count.load(.acquire);
         total_lines += n;
@@ -235,6 +272,11 @@ pub fn search(
     }
     s.chunk_starts.items[chunks.len] = total_lines;
     out.examined = total_lines;
+    if (same_query and start == chunks.len) {
+        if (canceled.load(.monotonic)) return null;
+        if (!keep_hits) try s.repage(out, limit);
+        return s.result.items;
+    }
     if (total_lines == 0) {
         out.chunk_count = 0;
         if (canceled.load(.monotonic)) return null;
@@ -243,7 +285,7 @@ pub fn search(
     }
 
     // Room for every hit that can be kept, so that no worker allocates.
-    const ordered = total_lines > 256 and limit >= total_lines and !same_query;
+    const ordered = query.isRanked() and total_lines > 256 and limit >= total_lines and !same_query;
     s.best.clearRetainingCapacity();
     try s.best.ensureTotalCapacity(s.gpa, @min(limit, total_lines));
     const eligible = !ordered and !same_query and total_lines >= Chunk.max_lines and
@@ -252,25 +294,28 @@ pub fn search(
         .store = s.store,
         .chunks = chunks,
         .query = query,
-        .base = base,
+        .base = prior,
+        .next = .init(start),
         .out = out,
         .limit = limit,
         .same_query = same_query,
         .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
         .use_masks = use_masks,
+        .gram = if (s.use_masks and !query.isRanked()) Gram.required(query) else null,
+        .fixed = Fixed.fromQuery(query),
         .cache = if (eligible and s.cache != null) &s.cache.? else null,
         .reuse = reuse,
         .io = s.io,
         .canceled = canceled,
         .best = &s.best,
     };
-    if (same_query) {
+    if (keep_hits) {
         // The hits of the last search are still the best among its lines.
         s.best.appendSliceAssumeCapacity(s.result.items);
-        if (s.best.items.len == limit) heapify(&job);
+        if (query.isRanked() and s.best.items.len == limit) heapify(&job);
     }
-    const work_items = if (same_query) 1 + (total_lines -| base.?.examined) / Chunk.max_lines else chunks.len;
+    const work_items = chunks.len - start;
     const workers = s.workers[0..@min(s.workers.len, work_items)];
     for (workers) |*w| {
         w.batch_len = 0;
@@ -290,13 +335,18 @@ pub fn search(
 
     if (job.cache) |cache| cache.term = query.terms[0];
     for (workers) |*w| out.count += w.count;
-    if (ordered and out.count != 0) {
+    if (!query.isRanked()) {
+        s.collect(out, limit, if (keep_hits) start else 0, if (keep_hits) saved_covered else 0);
+    } else if (ordered and out.count != 0) {
         try s.sortOrdered(out.matched[0..out.chunk_count], @intCast(out.count), query.history);
+        rollback = false;
         return s.result.items;
+    } else {
+        std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
     }
-    std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
     // The hits of the last search that finished stay in `result` until the
     // next one finishes, canceled searches or not.
+    rollback = false;
     std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
     return s.result.items;
 }
@@ -358,13 +408,57 @@ pub fn rankPipe(s: *Searcher, store: *Store, file: Io.File, q: *const match.Quer
     return s.result.items;
 }
 
+fn repage(s: *Searcher, set: *const MatchSet, limit: usize) !void {
+    s.best.clearRetainingCapacity();
+    try s.best.ensureTotalCapacity(s.gpa, @intCast(@min(set.count, limit)));
+    s.collect(set, limit, 0, 0);
+    std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
+}
+
+fn collect(s: *Searcher, set: *const MatchSet, limit: usize, start: usize, skip: usize) void {
+    const wanted = @min(limit, set.count);
+    if (s.best.items.len == wanted) return;
+    for (start..set.chunk_count) |c| {
+        if (set.matched[c] == 0) continue;
+        const first = if (c == start) skip else 0;
+        for (first / 64..set.bits[c].len) |word| {
+            var bits = set.bits[c][word] & ~firstBits(first -| word * 64);
+            while (bits != 0) : (bits &= bits - 1) {
+                const pos = word * 64 + @ctz(bits);
+                s.best.appendAssumeCapacity(.init(0, 0, .{ .chunk = @intCast(c), .pos = @intCast(pos) }));
+                if (s.best.items.len == wanted) return;
+            }
+        }
+    }
+}
+
+const Fixed = struct {
+    text: []const u8,
+    fold: bool,
+
+    fn fromQuery(query: *const match.Query) ?Fixed {
+        const fixed: Fixed = if (query.literal_text) |text|
+            .{ .text = text, .fold = query.ignore_case }
+        else if (query.regex) |re| regex: {
+            break :regex .{ .text = re.fixedText() orelse return null, .fold = re.fold };
+        } else return null;
+        if (fixed.text.len == 0 or std.mem.findScalar(u8, fixed.text, '\n') != null) return null;
+        return fixed;
+    }
+};
+
+const Scan = struct {
+    selector: match.Regex.Filter.Selector = .{},
+    regex: ?*match.Regex.Matcher,
+};
+
 fn work(job: *Job, w: *Worker) void {
     var matcher: match.Regex.Matcher = undefined;
-    const regex = job.query.regexMatcher(&matcher);
+    var scan: Scan = .{ .regex = job.query.regexMatcher(&matcher) };
     while (!job.canceled.load(.monotonic)) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.chunks.len) return;
-        if (job.query.isRanked()) searchChunk(job, w, c, true, null) else searchChunk(job, w, c, false, regex);
+        if (job.query.isRanked()) searchChunk(job, w, c, true, undefined) else searchChunk(job, w, c, false, &scan);
     }
 }
 
@@ -373,18 +467,79 @@ fn firstBits(n: usize) u64 {
     return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
 }
 
-fn regexCandidates(chunk: *const Chunk, count: u32, re: *const match.Regex) ?Words {
-    if (count == 0) return null;
-    var selector: match.Regex.Filter.Selector = .{};
+fn lineAt(chunk: *const Chunk, first: usize, count: usize, at: usize) usize {
+    var i = first;
+    if (i + 8 < count and chunk.offsets[i + 8] <= at) {
+        i += 8;
+        var high = count;
+        while (i + 1 < high) {
+            const mid = i + (high - i) / 2;
+            if (chunk.offsets[mid] <= at) i = mid else high = mid;
+        }
+    } else while (chunk.offsets[i + 1] <= at) i += 1;
+    return i;
+}
+
+const Gram = struct {
+    text: [3]u8,
+    fold: bool,
+
+    fn required(query: *const match.Query) ?Gram {
+        if (query.literal_text) |text| {
+            if (text.len < 3) return null;
+            return .{ .text = text[0..3].*, .fold = query.ignore_case };
+        }
+        const re = query.regex orelse return null;
+        for (re.filter.probes[0..re.filter.count]) |*probe| {
+            if (probe.count == 1 and probe.len >= 3) return .{ .text = probe.texts[0][0..3].*, .fold = re.fold };
+        }
+        return null;
+    }
+
+    fn candidates(gram: Gram, chunk: *Chunk, count: u32) ?Words {
+        if (count < 128) return null;
+        const key: u32 = @bitCast(gram.text ++ [_]u8{@intFromBool(gram.fold)});
+        const saved = &chunk.gram;
+        if (saved.covered != count or saved.key != key) {
+            const end = chunk.offsets[count] - 1;
+            var i: usize = 0;
+            saved.len = 0;
+            while (i < count) {
+                const start = chunk.offsets[i];
+                const at = literal.first(chunk.slab[start..end], &gram.text, gram.fold) orelse break;
+                if (saved.len == saved.positions.len) {
+                    saved.len += 1;
+                    break;
+                }
+                i = lineAt(chunk, i, count, start + at);
+                saved.positions[saved.len] = @intCast(i);
+                saved.len += 1;
+                i += 1;
+            }
+            saved.key = key;
+            saved.covered = @intCast(count);
+        }
+        if (saved.len > saved.positions.len) return null;
+        var words: Words = @splat(0);
+        for (saved.positions[0..saved.len]) |i| words[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        return words;
+    }
+};
+
+fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usize, count: u32) ?Words {
+    if (first == count) return null;
     const end = chunk.offsets[count] - 1;
-    const data = chunk.slab[chunk.offsets[0]..end];
-    const probe = selector.choose(&re.filter, data, re.fold) orelse return null;
+    const data = chunk.slab[chunk.offsets[first]..end];
+    const re = job.query.regex;
+    const probe = if (job.fixed != null) null else if (re) |r| scan.selector.choose(&r.filter, data, r.fold) orelse return null else return null;
+    const lines = if (job.fixed) |fixed| scan.selector.fixed.lines(data, fixed.text, fixed.fold) else undefined;
     var words: Words = @splat(0);
-    var i: usize = 0;
+    var i: usize = first;
     while (i < count) {
         const start = chunk.offsets[i];
-        const at = probe.find(chunk.slab[start..end], re.fold) orelse break;
-        while (chunk.offsets[i + 1] <= start + at) i += 1;
+        const rest = chunk.slab[start..end];
+        const at = (if (probe) |p| p.find(rest, re.?.fold) else lines.locate(rest)) orelse break;
+        i = lineAt(chunk, i, count, start + at);
         words[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         i += 1;
     }
@@ -395,7 +550,7 @@ fn recencyBonus(position: usize) u32 {
     return 8 -| std.math.log2_int(usize, position + 1);
 }
 
-fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*match.Regex.Matcher) void {
+fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Scan) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
     const batch = if (job.ordered) job.best.items.ptr[job.chunk_starts[c]..][0..count] else &w.batch;
@@ -410,11 +565,18 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
         }
     }
     const narrow = job.query.content and known_count == count;
-    const indexed = if (job.query.content and job.use_masks and !narrow) chunk.index else null;
+    const indexed = if (job.query.content and !narrow and
+        (job.use_masks or (job.query.literal_text != null and chunk.masked >= count))) chunk.index else null;
+    const gram = if (!ranked and indexed == null and known_count == 0 and job.gram != null)
+        job.gram.?.candidates(chunk, count)
+    else
+        null;
     const candidates_by_word: ?Words = if (indexed) |index|
         index.intersect(chunk, job.query.mask)
-    else if (!ranked and job.query.regex != null and known_count == 0)
-        regexCandidates(chunk, count, job.query.regex.?)
+    else if (gram != null)
+        gram
+    else if (!ranked and (known_count == 0 or job.same_query))
+        scanCandidates(scan, job, chunk, known_count, count)
     else
         null;
 
@@ -449,6 +611,10 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
             candidates &= @bitCast((masks & wanted) == wanted);
         }
 
+        if (!ranked and job.fixed != null and indexed == null and gram == null and candidates_by_word != null) {
+            found |= candidates;
+            candidates = 0;
+        }
         if (word == ScoreCache.sample_words and sample != null) {
             block = sample.?.activate(job.io, w.matcher.takeScoringPassCount());
         }
@@ -461,14 +627,10 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
             const line = chunk.line(pos);
             const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
             if (!ranked) {
-                if (regex) |m| {
+                if (scan.regex) |m| {
                     if (!m.matches(line)) continue;
                 } else if (job.query.findRange(line) == null) continue;
                 found |= @as(u64, 1) << bit;
-                const hit: Hit = .init(0, 0, index);
-                if (hit.rank() < floor) continue;
-                batch[w.batch_len] = hit;
-                w.batch_len += 1;
                 continue;
             }
             if (!w.matcher.locate(job.query, line)) continue;
@@ -523,7 +685,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
         // Hits that can raise the floor go in at once, since a higher floor
         // spares every worker the scoring of more lines: enough hits to
         // fill the heap, or any hit once it is full.
-        if (!job.ordered and w.batch_len != 0 and (floor != 0 or w.batch_len >= job.limit)) {
+        if (ranked and !job.ordered and w.batch_len != 0 and (floor != 0 or w.batch_len >= job.limit)) {
             flush(job, w);
         }
     }
@@ -531,6 +693,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
     job.out.matched[c] = @intCast(matched);
     job.out.covered[c] = count;
     w.count += matched;
+    if (!ranked) return;
     if (job.ordered) {
         assert(w.batch_len == matched);
         w.batch_len = 0;
@@ -1089,4 +1252,52 @@ test "history sorting keeps equal scores in input order across chunks" {
     try testing.expectEqual(0, (try bed.run("missing", null, &set, 10000)).len);
     const plain = try bed.run("abc", null, &set, 10000);
     try testing.expectEqual(1, plain[0].line().pos);
+}
+
+test "cached fragments match individual lines across alternatives, case changes, appends and retired rows" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    for (0..Chunk.max_lines + 350) |n| {
+        try bed.store.append(switch (n % 607) {
+            0 => "needle B\n",
+            1 => "NEEDLE A\n",
+            2 => "other\n",
+            else => "common line\n",
+        });
+    }
+    bed.store.retire(607, 2);
+    var program: match.Regex = undefined;
+    for ([_]match.Kind{ .literal, .regex }) |kind| {
+        for ([_]bool{ true, false }) |fold| {
+            const options: match.Options = .{ .content = true, .kind = kind, .ignore_case = fold };
+            for ([_][]const u8{ "needle A", "needle B", "other", "needle A|other", "(needle|other).*", "common", "line", "missing", "no", "NEEDLE [ABC]" }) |text| {
+                const query = try options.parse(text, &program);
+                const hits = (try bed.searcher.search(&query, null, &set, 7, false, &bed.canceled)).?;
+                var expected: usize = 0;
+                for (bed.store.chunkSlice(), 0..) |chunk, c| {
+                    for (0..chunk.count.raw) |i| {
+                        const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(i) };
+                        const retired = (chunk.retired[i / 64] >> @intCast(i % 64)) & 1 != 0;
+                        const found = !retired and query.findRange(chunk.line(i)) != null;
+                        try testing.expectEqual(found, set.contains(index));
+                        if (!found) continue;
+                        if (expected < 7) try testing.expectEqual(index, hits[expected].line());
+                        expected += 1;
+                    }
+                }
+                try testing.expectEqual(expected, set.count);
+                try testing.expectEqual(@min(7, expected), hits.len);
+                try bed.store.append("needle A\nNEEDLE C\n");
+            }
+        }
+    }
+    try bed.store.append("trailing needle");
+    try bed.store.finish();
+    const query = try (match.Options{ .kind = .literal }).parse("trailing needle", &program);
+    const hits = (try bed.searcher.search(&query, null, &set, 7, false, &bed.canceled)).?;
+    try testing.expectEqual(1, hits.len);
+    try testing.expectEqualStrings("trailing needle", bed.lineOf(hits[0]));
 }

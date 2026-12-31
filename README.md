@@ -208,7 +208,7 @@ hay -z 'zig std mem' | head
 
 A session reads its queries from stdin, so omit the query and `--picker`. Plain path sessions default to literal matching. Use `-z` for fuzzy matching, `-e` for a regular expression and `-i` to ignore ASCII case.
 
-In a JSON grep session, Hay caches file contents up to the `--grep-memory` budget. It rereads files outside that budget from disk when searching them, even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
+In a JSON grep session, Hay caches file contents up to the `--grep-memory` budget. If a file is already larger than the remaining budget, Hay defers reading it until a query needs it. Hay skips uncached files when cached literal or regex hits fill the page. Otherwise, Hay rereads uncached files even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
 
 Each grep result includes up to 4096 bytes of the line in `text`. The `matches` array lists only the highlighted bytes in that preview. Both `matches` and the preview's `offset` count bytes from zero at the start of the full line. Hay omits `offset` when it is zero. The first byte of the line is column 1.
 

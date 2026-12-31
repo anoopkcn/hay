@@ -401,14 +401,15 @@ fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const 
     }
     var buffer: Io.Writer.Allocating = .init(s.gpa);
     defer buffer.deinit();
-    if (query.content) {
-        try s.writeGrep(&s.contents.?, cmd, query, &buffer.writer);
-    } else {
+    const cacheable = if (query.content)
+        try s.writeGrep(&s.contents.?, cmd, query, &buffer.writer)
+    else paths: {
         try s.writePaths(cmd, query, &buffer.writer);
-    }
+        break :paths true;
+    };
     if (buffer.writer.end == 0 or s.canceled.load(.acquire)) return;
     try s.reply(cmd.id, done, buffer.writer.buffered());
-    if (done and buffer.writer.end <= 1 << 20 and (!query.content or s.contents.?.grep.overflow.count() == 0)) {
+    if (done and cacheable and buffer.writer.end <= 1 << 20) {
         const slot = &index.recent[index.next];
         slot.free(s.gpa);
         slot.query = try s.gpa.dupe(u8, text);
@@ -437,11 +438,11 @@ fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query,
     try std.json.Stringify.value(paths[0..count], .{}, out);
 }
 
-fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer) !void {
+fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer) !bool {
     const grep = &contents.grep;
     const text = cmd.text[0..cmd.len];
-    const result = try contents.index.session.search(text, query, cmd.limit, &s.canceled) orelse return;
-    if (contents.loader != null and result.hits.len == 0) return;
+    const result = try contents.index.session.search(text, query, cmd.limit, &s.canceled) orelse return false;
+    if (contents.loader != null and result.hits.len == 0) return false;
     var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
     defer page.deinit();
     for (result.hits) |hit| {
@@ -453,8 +454,9 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         page.len += 1;
     }
     const matcher = &contents.index.session.searcher.workers[0].matcher;
-    const full_unranked_page = !query.isRanked() and page.len == page.limit;
-    if (contents.loader == null and !full_unranked_page and grep.overflow.count() != 0) {
+    page.updateFloor();
+    const needs_overflow = contents.loader == null and !page.full() and grep.overflow.count() != 0;
+    if (needs_overflow) {
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
             defer partial.deinit();
@@ -464,8 +466,9 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .paths = grep.overflow.keys() };
         try Grep.scan(s.gpa, s.io, source, grep.options.max_file_size, &page, &s.canceled);
     }
-    if (s.canceled.load(.acquire)) return;
+    if (s.canceled.load(.acquire)) return false;
     try page.write(matcher, out);
+    return !needs_overflow;
 }
 
 const Page = struct {
@@ -474,10 +477,10 @@ const Page = struct {
         score: u32,
         text: []const u8,
         owned: ?[]const u8 = null,
+        span: ?match.Regex.Match = null,
 
-        fn better(a: Item, b: Item) bool {
-            if (a.score != b.score) return a.score > b.score;
-            return a.text.len < b.text.len;
+        fn rank(item: Item) u64 {
+            return (@as(u64, item.score) << 32) | ~@as(u32, @intCast(item.text.len));
         }
     };
 
@@ -489,30 +492,55 @@ const Page = struct {
     items: [Session.page_size]Item = undefined,
     len: usize = 0,
     mutex: Io.Mutex = .init,
-    floor: std.atomic.Value(u32) = .init(0),
+    floor: std.atomic.Value(u64) = .init(0),
 
     fn deinit(p: *Page) void {
         for (p.items[0..p.len]) |item| if (item.owned) |data| p.gpa.free(data);
     }
 
-    pub fn scoreFile(p: *Page, matcher: *match.Matcher, path: []const u8, data: []const u8) !void {
-        var selector: match.Regex.Filter.Selector = .{};
-        var storage: match.Regex.Matcher = undefined;
-        const regex = p.query.regexMatcher(&storage);
-        var lines = match.Query.candidateLines(regex, &selector, data);
+    pub const State = struct {
+        matcher: match.Matcher = .{},
+        selector: match.Regex.Filter.Selector = .{},
+        regex: match.Regex.Matcher = undefined,
+        ready: bool = false,
+    };
+
+    pub fn full(p: *const Page) bool {
+        return !p.query.isRanked() and p.floor.load(.monotonic) != 0;
+    }
+
+    fn updateFloor(p: *Page) void {
+        if (p.len == p.limit) p.floor.store(if (p.query.isRanked()) p.items[p.len - 1].rank() else 1, .monotonic);
+    }
+
+    pub fn scoreFile(p: *Page, state: *State, path: []const u8, data: []const u8) !void {
+        if (!state.ready) {
+            _ = p.query.regexMatcher(&state.regex);
+            state.ready = true;
+        }
+        const regex = if (p.query.regex != null) &state.regex else null;
+        var lines: match.Regex.Filter.Lines = if (p.query.literal_text) |text|
+            .{ .data = data, .fixed = state.selector.fixed.lines(data, text, p.query.ignore_case) }
+        else
+            match.Query.candidateLines(regex, &state.selector, data);
         while (lines.nextNumbered()) |line| {
-            if (p.canceled.load(.monotonic)) return;
-            const score = if (regex) |m| matched: {
-                if (!lines.confirmed() and !m.matches(line)) continue;
-                break :matched @as(u32, 0);
-            } else matcher.score(p.query, line) orelse continue;
-            if (score < p.floor.load(.monotonic)) continue;
-            var hit: Item = .{ .loc = .{ .path = path, .line = lines.number }, .text = line, .score = score };
+            if (p.canceled.load(.monotonic) or p.full()) return;
+            const score = if (p.query.isRanked()) state.matcher.score(p.query, line) orelse continue else unranked: {
+                if (!lines.confirmed() and !regex.?.matches(line)) continue;
+                break :unranked @as(u32, 0);
+            };
+            var hit: Item = .{
+                .loc = .{ .path = path, .line = lines.number },
+                .text = line,
+                .score = score,
+                .span = lines.exactSpan(),
+            };
+            if (p.query.isRanked() and hit.rank() <= p.floor.load(.monotonic)) continue;
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             var pos = p.len;
             if (p.query.isRanked()) {
-                while (pos != 0 and hit.better(p.items[pos - 1])) pos -= 1;
+                while (pos != 0 and hit.rank() > p.items[pos - 1].rank()) pos -= 1;
                 if (pos == p.limit) continue;
             } else if (pos == p.limit) return;
             const owned = try std.mem.concat(p.gpa, u8, &.{ path, line });
@@ -524,7 +552,8 @@ const Page = struct {
             } else p.len += 1;
             @memmove(p.items[pos + 1 .. p.len], p.items[pos .. p.len - 1]);
             p.items[pos] = hit;
-            if (p.len == p.limit) p.floor.store(p.items[p.len - 1].score, .monotonic);
+            p.updateFloor();
+            if (p.full()) return;
         }
     }
 
@@ -533,7 +562,10 @@ const Page = struct {
         try out.writeByte('[');
         for (p.items[0..p.len], 0..) |item, i| {
             if (i != 0) try out.writeByte(',');
-            const highlights = matcher.highlights(p.query, item.text, &buffer);
+            const highlights: match.Highlights = if (item.span) |span|
+                .{ .range = span }
+            else
+                matcher.highlights(p.query, item.text, &buffer);
             const first = highlights.first();
             var start: usize = if (item.text.len > buffer.len) first -| 256 else 0;
             while (start != 0 and item.text[start] & 0xc0 == 0x80) start -= 1;
