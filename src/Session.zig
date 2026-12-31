@@ -104,6 +104,10 @@ fn queryTooLong() void {
 fn respond(s: *Session, line: []const u8, out: *Io.Writer, matching: match.Options, recent: *Recent) !void {
     const text = std.mem.trimEnd(u8, line, "\r");
     if (text.len > Prompt.max_len) return queryTooLong();
+    if (std.mem.findScalar(u8, text, 0) != null) {
+        std.debug.print("hay: a query cannot contain a NUL byte\n", .{});
+        return;
+    }
     var program: match.Regex = undefined;
     const query = matching.parse(text, &program) catch |err| {
         std.debug.print("hay: {s}\n", .{match.Query.errorMessage(err)});

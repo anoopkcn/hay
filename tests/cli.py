@@ -810,6 +810,16 @@ class Cli(unittest.TestCase):
                         child.kill()
             self.assertEqual(subprocess.check_output([hay, "--in", ".", "--session"], cwd=root, input=b"o\n", timeout=5), b"other\n\n")
 
+    def test_session_rejects_nul_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "note<1").touch()
+            for mode in ("-s", "-zs", "-es"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([hay, mode], input=b"\0\nnote\n", cwd=tmp,
+                                            capture_output=True, timeout=5, check=True)
+                    self.assertEqual(result.stdout, b"\nnote<1\n\n")
+                    self.assertIn(b"NUL", result.stderr)
+
     def test_session_pages_and_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -208,7 +208,7 @@ Start `hay --in ~/develop --session` and keep the process open. Hay scans the di
 printf 'main\nREADME\n' | hay --in ~/develop --session
 ```
 
-Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order. Literal and regex matches appear in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query or invalid pattern produces an empty reply and a diagnostic on stderr. The next query still works.
+Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order. Literal and regex matches appear in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query, a query containing a NUL byte or an invalid pattern produces an empty reply and a diagnostic on stderr. The next query still works.
 
 The list stays fixed for the life of the process. Restart it to see created, renamed or deleted files and changes to ignore rules. Closing stdin ends the session. Hay saves nothing to disk. Ordinary file searches still scan on every launch.
 
