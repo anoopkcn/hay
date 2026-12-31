@@ -1,7 +1,7 @@
 const std = @import("std");
 pub const width = std.simd.suggestVectorLength(u8) orelse 16;
 const Block = @Vector(width, u8);
-const neon_masks = @import("builtin").cpu.arch == .aarch64 and width == 16;
+pub const neon_masks = @import("builtin").cpu.arch == .aarch64 and width == 16;
 
 pub const Plan = struct {
     const sample_interval = 256 << 10;
@@ -577,7 +577,42 @@ fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize
     return null;
 }
 
-inline fn neonMask(hits: @Vector(16, bool)) u64 {
+inline fn addp(a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+    return asm ("addp %[out].16b, %[a].16b, %[b].16b"
+        : [out] "=w" (-> @Vector(16, u8)),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+}
+
+const neon_bits: @Vector(16, u8) = .{ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+
+pub inline fn mask32(hits: @Vector(32, bool)) u32 {
+    if (!neon_masks) return @bitCast(hits);
+    const bytes: @Vector(32, u8) = @select(u8, hits, @as(@Vector(32, u8), @splat(0xff)), @as(@Vector(32, u8), @splat(0)));
+    const lo = std.simd.extract(bytes, 0, 16) & neon_bits;
+    const hi = std.simd.extract(bytes, 16, 16) & neon_bits;
+    const p0 = addp(lo, hi);
+    const p1 = addp(p0, p0);
+    const p2 = addp(p1, p1);
+    return @as(@Vector(4, u32), @bitCast(p2))[0];
+}
+
+pub inline fn mask64(hits: @Vector(64, bool)) u64 {
+    if (!neon_masks) return @bitCast(hits);
+    const bytes: @Vector(64, u8) = @select(u8, hits, @as(@Vector(64, u8), @splat(0xff)), @as(@Vector(64, u8), @splat(0)));
+    const t0 = std.simd.extract(bytes, 0, 16) & neon_bits;
+    const t1 = std.simd.extract(bytes, 16, 16) & neon_bits;
+    const t2 = std.simd.extract(bytes, 32, 16) & neon_bits;
+    const t3 = std.simd.extract(bytes, 48, 16) & neon_bits;
+    const p0 = addp(t0, t1);
+    const p1 = addp(t2, t3);
+    const p2 = addp(p0, p1);
+    const p3 = addp(p2, p2);
+    return @as(@Vector(2, u64), @bitCast(p3))[0];
+}
+
+pub inline fn neonMask(hits: @Vector(16, bool)) u64 {
     const bytes = @select(u8, hits, @as(@Vector(16, u8), @splat(0x11)), @as(@Vector(16, u8), @splat(0)));
     const words: @Vector(8, u16) = @bitCast(bytes);
     const packed_hits: @Vector(8, u8) = @truncate(words >> @splat(4));
