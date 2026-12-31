@@ -371,7 +371,8 @@ const ScanBlock = struct {
 
     fn matching(block: ScanBlock, char: u8, fold: u8) ScanMask {
         const bytes = block.bytes | @as(Scan, @splat(fold));
-        const matched: ScanMask = @bitCast(bytes == @as(Scan, @splat(char)));
+        const eq = bytes == @as(Scan, @splat(char));
+        const matched: ScanMask = if (scan_len == 32) literal.mask32(eq) else @bitCast(eq);
         return matched & block.live;
     }
 
@@ -606,51 +607,160 @@ fn isWhite(v: Bytes) @Vector(native_len, bool) {
     return (v == splat(' ')) | inRange(v, '\t', 5);
 }
 
-fn isWord(v: Bytes) @Vector(native_len, bool) {
-    return inRange(v, 'a', 26) | inRange(v, 'A', 26) | inRange(v, '0', 10) | (v >= splat(0x80));
-}
+const flag_white: u8 = 0x01;
+const flag_delim: u8 = 0x02;
+const flag_word: u8 = 0x04;
+const flag_lower: u8 = 0x08;
+const flag_digit: u8 = 0x10;
 
-/// `bonusFor` for a vector of characters, given the character before each.
-fn bonusVec(prev: Bytes, cur: Bytes) Bytes {
-    const cur_white = isWhite(cur);
-    const prev_delim = (prev == splat('/')) | (prev == splat(',')) | inRange(prev, ':', 2) |
-        (prev == splat('|'));
-    const camel = inRange(prev, 'a', 26) & inRange(cur, 'A', 26);
-    const number = ~inRange(prev, '0', 10) & inRange(cur, '0', 10);
-    const after_break = @select(
-        u8,
-        isWhite(prev),
-        splat(bonus_boundary_white),
-        @select(u8, prev_delim, splat(bonus_boundary_delim), splat(bonus_boundary)),
-    );
-    const on_its_own = @select(
-        u8,
-        cur_white,
-        splat(bonus_boundary_white),
-        @select(u8, isWord(cur), splat(0), splat(bonus_non_word)),
-    );
-    const inside_word = @select(u8, camel | number, splat(bonus_camel), on_its_own);
-    return @select(u8, ~cur_white & ~isWord(prev), after_break, inside_word);
+const byte_flags: [256]u8 = blk: {
+    var t: [256]u8 = undefined;
+    for (&t, 0..) |*f, c| f.* = switch (Class.table[c]) {
+        .white => flag_white,
+        .delim => flag_delim,
+        .lower => flag_word | flag_lower,
+        .upper, .letter => flag_word,
+        .digit => flag_word | flag_digit,
+        .non_word => 0,
+    };
+    break :blk t;
+};
+
+const neon_tbl = @import("builtin").cpu.arch == .aarch64 and native_len == 16;
+
+const class_lo_table: [64]u8 = blk: {
+    var t: [64]u8 = undefined;
+    for (&t, 0..) |*dst, i| dst.* = @intFromEnum(Class.table[i]);
+    break :blk t;
+};
+
+const class_hi_table: [64]u8 = blk: {
+    var t: [64]u8 = undefined;
+    for (&t, 0..) |*dst, i| dst.* = @intFromEnum(Class.table[i + 64]);
+    break :blk t;
+};
+
+const bonus_lut_64: [64]u8 = blk: {
+    var t: [64]u8 = @splat(0);
+    for (0..Class.count) |prev| {
+        for (0..Class.count) |cur| {
+            t[prev * 8 + cur] = bonus_table[prev][cur];
+        }
+    }
+    break :blk t;
+};
+
+inline fn tbl4(comptime bank: u2, t0: Bytes, t1: Bytes, t2: Bytes, t3: Bytes, idx: Bytes) Bytes {
+    return switch (bank) {
+        0 => asm ("tbl %[out].16b, { v16.16b, v17.16b, v18.16b, v19.16b }, %[idx].16b"
+            : [out] "=w" (-> Bytes),
+            : [t0] "{v16}" (t0),
+              [t1] "{v17}" (t1),
+              [t2] "{v18}" (t2),
+              [t3] "{v19}" (t3),
+              [idx] "w" (idx),
+        ),
+        1 => asm ("tbl %[out].16b, { v20.16b, v21.16b, v22.16b, v23.16b }, %[idx].16b"
+            : [out] "=w" (-> Bytes),
+            : [t0] "{v20}" (t0),
+              [t1] "{v21}" (t1),
+              [t2] "{v22}" (t2),
+              [t3] "{v23}" (t3),
+              [idx] "w" (idx),
+        ),
+        else => asm ("tbl %[out].16b, { v24.16b, v25.16b, v26.16b, v27.16b }, %[idx].16b"
+            : [out] "=w" (-> Bytes),
+            : [t0] "{v24}" (t0),
+              [t1] "{v25}" (t1),
+              [t2] "{v26}" (t2),
+              [t3] "{v27}" (t3),
+              [idx] "w" (idx),
+        ),
+    };
 }
 
 /// Prepares the scoring pass's inputs for the window `hay[start..end]`: the
 /// bonus of each position, and the bytes to compare with the term.
 fn fillWindow(t: *const Term, hay: []const u8, start: usize, end: usize, s: *Scratch) void {
     const w = end - start;
+    if (comptime neon_tbl) {
+        const lo0: Bytes = class_lo_table[0..16].*;
+        const lo1: Bytes = class_lo_table[16..32].*;
+        const lo2: Bytes = class_lo_table[32..48].*;
+        const lo3: Bytes = class_lo_table[48..64].*;
+        const hi0: Bytes = class_hi_table[0..16].*;
+        const hi1: Bytes = class_hi_table[16..32].*;
+        const hi2: Bytes = class_hi_table[32..48].*;
+        const hi3: Bytes = class_hi_table[48..64].*;
+        const b0: Bytes = bonus_lut_64[0..16].*;
+        const b1: Bytes = bonus_lut_64[16..32].*;
+        const b2: Bytes = bonus_lut_64[32..48].*;
+        const b3: Bytes = bonus_lut_64[48..64].*;
+        var carry_class: u8 = @intFromEnum(if (start == 0) Class.white else Class.of(hay[start - 1]));
+        var j: usize = 0;
+        while (j < w) : (j += native_len) {
+            const v = loadBytes(native_len, hay[start + j ..]);
+            const c_lo = tbl4(0, lo0, lo1, lo2, lo3, v);
+            const c_hi = tbl4(1, hi0, hi1, hi2, hi3, v -% splat(64));
+            const cur_class = @select(u8, v >= splat(0x80), splat(@intFromEnum(Class.letter)), c_lo | c_hi);
+            const prev_class = std.simd.shiftElementsRight(cur_class, 1, carry_class);
+            carry_class = cur_class[native_len - 1];
+            const idx = (prev_class << @splat(3)) | cur_class;
+            s.bonus[j..][0..native_len].* = tbl4(2, b0, b1, b2, b3, idx);
+            const fold = if (t.case_sensitive) splat(0) else @select(u8, cur_class == splat(@intFromEnum(Class.upper)), splat(0x20), splat(0));
+            s.folded[j..][0..native_len].* = v | fold;
+        }
+        s.folded[w..][0..native_len].* = splat(0);
+        s.bonus[w..][0..native_len].* = splat(0);
+        return;
+    }
+    var carry_flag: u8 = byte_flags[if (start == 0) ' ' else hay[start - 1]];
     var j: usize = 0;
     while (j < w) : (j += native_len) {
         const at = start + j;
         const v = loadBytes(native_len, hay[at..]);
-        // The start of the line counts as following whitespace.
-        const prev = std.simd.shiftElementsRight(v, 1, if (at == 0) ' ' else hay[at - 1]);
-        s.bonus[j..][0..native_len].* = bonusVec(prev, v);
-        const upper = inRange(v, 'A', 26);
-        const fold = if (t.case_sensitive) splat(0) else @select(u8, upper, splat(0x20), splat(0));
+        const cur_lower = inRange(v, 'a', 26);
+        const cur_upper = inRange(v, 'A', 26);
+        const cur_digit = inRange(v, '0', 10);
+        const cur_white = isWhite(v);
+        const cur_delim = (v == splat('/')) | (v == splat(',')) | inRange(v, ':', 2) | (v == splat('|'));
+        const cur_word = cur_lower | cur_upper | cur_digit | (v >= splat(0x80));
+
+        const cur_flags = @select(u8, cur_white, splat(flag_white), splat(0)) |
+            @select(u8, cur_delim, splat(flag_delim), splat(0)) |
+            @select(u8, cur_word, splat(flag_word), splat(0)) |
+            @select(u8, cur_lower, splat(flag_lower), splat(0)) |
+            @select(u8, cur_digit, splat(flag_digit), splat(0));
+        const prev_flags = std.simd.shiftElementsRight(cur_flags, 1, carry_flag);
+        carry_flag = cur_flags[native_len - 1];
+
+        const prev_white = (prev_flags & splat(flag_white)) != splat(0);
+        const prev_delim = (prev_flags & splat(flag_delim)) != splat(0);
+        const prev_word = (prev_flags & splat(flag_word)) != splat(0);
+        const prev_lower = (prev_flags & splat(flag_lower)) != splat(0);
+        const prev_digit = (prev_flags & splat(flag_digit)) != splat(0);
+
+        const camel = prev_lower & cur_upper;
+        const number = ~prev_digit & cur_digit;
+        const after_break = @select(
+            u8,
+            prev_white,
+            splat(bonus_boundary_white),
+            @select(u8, prev_delim, splat(bonus_boundary_delim), splat(bonus_boundary)),
+        );
+        const on_its_own = @select(
+            u8,
+            cur_white,
+            splat(bonus_boundary_white),
+            @select(u8, cur_word, splat(0), splat(bonus_non_word)),
+        );
+        const inside_word = @select(u8, camel | number, splat(bonus_camel), on_its_own);
+        s.bonus[j..][0..native_len].* = @select(u8, ~cur_white & ~prev_word, after_break, inside_word);
+        const fold = if (t.case_sensitive) splat(0) else @select(u8, cur_upper, splat(0x20), splat(0));
         s.folded[j..][0..native_len].* = v | fold;
     }
-    // Zeros never equal a term character, so cells past the window stay empty.
-    @memset(s.folded[w..][0..pad], 0);
-    @memset(s.bonus[w..][0..pad], 0);
+    s.folded[w..][0..native_len].* = splat(0);
+    s.bonus[w..][0..native_len].* = splat(0);
 }
 
 /// Running maximum with a decay of one per element: element `i` becomes the
