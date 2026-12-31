@@ -282,6 +282,27 @@ class Cli(unittest.TestCase):
                 output = subprocess.check_output([hay, "--in", ".", "-S", "4", *args, "find"], cwd=root)
                 self.assertCountEqual(output.decode().splitlines(), expected)
 
+    def test_directory_workers_keep_the_parent_of_each_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = root / "café tree"
+            expected = []
+            for name in ("left", "right/deep"):
+                folder = tree / name
+                folder.mkdir(parents=True)
+                (folder / ".gitignore").write_text("skip*\n")
+                (folder / "skip").write_text("needle")
+                (folder / "link").symlink_to("0.txt")
+                for i in range(600):
+                    path = folder / f"{i}.txt"
+                    line = f"needle {name} {i}"
+                    path.write_text(f"first\n{line}")
+                    expected.append(f"{path.relative_to(tree)}:2:1:{line}")
+            (root / "0.txt").write_text("needle in the wrong directory")
+            for prefix, args in [(tree.name, []), (str(tree), ["--threads", "3"]), (tree.name, ["--threads", "1"])]:
+                output = subprocess.check_output([hay, "--in", prefix + "/", *args, "needle"], cwd=root, timeout=10)
+                self.assertCountEqual(output.decode().splitlines(), [f"{prefix}/{row}" for row in expected])
+
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

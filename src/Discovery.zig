@@ -11,6 +11,7 @@ prefix: []const u8,
 options: Options,
 max_threads: usize = if (@import("builtin").os.tag == .macos) 6 else 12,
 max_file_size: ?usize = null,
+spare_threads: usize = 0,
 
 pub const Options = struct {
     hidden: bool = false,
@@ -43,7 +44,8 @@ fn openDirectory(io: Io, path: []const u8, options: Options) !Discovery {
 
 const Job = struct {
     path: []const u8,
-    ignore: ?*const Ignore,
+    ignore: ?*const Ignore = null,
+    files: bool = false,
 };
 
 fn ancestors(io: Io, arena: Allocator, path: []const u8) !?*const Ignore {
@@ -89,12 +91,8 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
         while (pool.jobs.popFront()) |job| gpa.free(job.path);
         pool.jobs.deinit(gpa);
     }
-    var worker: Worker = .{};
-    defer worker.deinit(gpa);
-    try pool.scan(&worker, dir, .{ .path = root, .ignore = ignore });
-    if (pool.jobs.len == 0) return;
-
-    pool.work(&worker);
+    try pool.enqueueDir(root, ignore);
+    pool.run();
     try pool.group.await(io);
     if (pool.failure) |err| return err;
 }
@@ -152,6 +150,19 @@ const Worker = struct {
 fn Workers(comptime Sink: type) type {
     return struct {
         const Pool = @This();
+        const Output = @typeInfo(Sink).pointer.child;
+        const reads_files = @hasDecl(Output, "readPaths");
+        const Local = struct {
+            listing: Worker = .{},
+            reader: if (reads_files) ?*Output.Worker else void = if (reads_files) null else {},
+
+            fn deinit(local: *Local, gpa: Allocator) void {
+                local.listing.deinit(gpa);
+                if (reads_files) {
+                    if (local.reader) |reader| reader.destroy(gpa);
+                }
+            }
+        };
 
         io: Io,
         gpa: Allocator,
@@ -170,21 +181,18 @@ fn Workers(comptime Sink: type) type {
         output_error: ?anyerror = null,
 
         fn run(pool: *Pool) void {
-            var worker: Worker = .{};
+            var worker: Local = .{};
             defer worker.deinit(pool.gpa);
             pool.work(&worker);
         }
 
-        fn work(pool: *Pool, worker: *Worker) void {
+        fn work(pool: *Pool, worker: *Local) void {
             pool.mutex.lockUncancelable(pool.io);
             defer pool.mutex.unlock(pool.io);
             while (pool.failure == null) {
                 if (pool.jobs.popFront()) |job| {
                     pool.active += 1;
-                    const starting = @min(pool.jobs.len, pool.unstarted);
-                    pool.unstarted -= starting;
                     pool.mutex.unlock(pool.io);
-                    for (0..starting) |_| pool.group.concurrent(pool.io, run, .{pool}) catch break;
                     const result = pool.visit(worker, job);
                     pool.gpa.free(job.path);
                     pool.mutex.lockUncancelable(pool.io);
@@ -201,16 +209,38 @@ fn Workers(comptime Sink: type) type {
             pool.ready.broadcast(pool.io);
         }
 
-        fn enqueue(pool: *Pool, path: []const u8, ignore: ?*const Ignore) !void {
-            const copy = try pool.gpa.dupe(u8, path);
-            errdefer pool.gpa.free(copy);
+        fn enqueueDir(pool: *Pool, path: []const u8, ignore: ?*const Ignore) !void {
             pool.mutex.lockUncancelable(pool.io);
             defer pool.mutex.unlock(pool.io);
-            try pool.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = ignore });
+            try pool.push(.{ .path = path, .ignore = ignore });
+        }
+
+        fn shareFiles(pool: *Pool, local: *Local, paths: []const u8) !bool {
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            if (pool.source.spare_threads != 0 and local.reader != null and local.reader.?.wantsMoreWorkers()) {
+                pool.unstarted += pool.source.spare_threads;
+                pool.source.spare_threads = 0;
+            }
+            if (pool.jobs.len >= pool.source.max_threads) return false;
+            try pool.push(.{ .path = paths, .files = true });
+            return true;
+        }
+
+        fn push(pool: *Pool, job: Job) !void {
+            const copy = try pool.gpa.dupe(u8, job.path);
+            errdefer pool.gpa.free(copy);
+            try pool.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = job.ignore, .files = job.files });
+            if (pool.active != 0 and pool.unstarted != 0) {
+                pool.unstarted -= 1;
+                pool.group.concurrent(pool.io, run, .{pool}) catch {};
+            }
             pool.ready.signal(pool.io);
         }
 
-        fn visit(pool: *Pool, w: *Worker, job: Job) !void {
+        fn visit(pool: *Pool, w: *Local, job: Job) !void {
+            if (reads_files and job.files) return pool.sink.readPaths(&w.reader, null, job.path);
+            if (job.path.len < pool.root_len) return pool.scan(w, pool.source.dir.?, job);
             const dir = pool.source.dir.?.openDir(pool.io, job.path[pool.root_len..], .{
                 .iterate = true,
                 .follow_symlinks = false,
@@ -222,7 +252,8 @@ fn Workers(comptime Sink: type) type {
             try pool.scan(w, dir, job);
         }
 
-        fn scan(pool: *Pool, w: *Worker, dir: Io.Dir, job: Job) !void {
+        fn scan(pool: *Pool, local: *Local, dir: Io.Dir, job: Job) !void {
+            const w = &local.listing;
             const options = pool.source.options;
             const base = job.path.len + 1;
             w.path.clearRetainingCapacity();
@@ -252,7 +283,7 @@ fn Workers(comptime Sink: type) type {
                         if (rules.excludes(path, name, entry.directory)) continue;
                     }
                     if (entry.directory) {
-                        try pool.enqueue(path, ignore);
+                        try pool.enqueueDir(path, ignore);
                         continue;
                     }
                     const prefix = pool.source.prefix;
@@ -260,17 +291,32 @@ fn Workers(comptime Sink: type) type {
                     if (prefix.len > 0 and prefix[prefix.len - 1] != '/') try w.output.append(pool.gpa, '/');
                     try w.output.appendSlice(pool.gpa, path[pool.root_len..]);
                     try w.output.append(pool.gpa, '\n');
-                    if (w.output.items.len >= 32768) try pool.flush(w);
+                    if (w.output.items.len >= 32768) try pool.flush(local, dir);
                 }
-                try pool.flush(w);
+                try pool.flush(local, dir);
             }
         }
 
-        fn flush(pool: *Pool, w: *Worker) !void {
+        fn processFiles(pool: *Pool, local: *Local, dir: Io.Dir, paths: []const u8) !void {
+            const count = pool.source.max_threads;
+            const chunk = paths.len / count / count;
+            var rest = paths;
+            while (count > 1 and rest.len > chunk) {
+                const end = (std.mem.findScalarPos(u8, rest, chunk, '\n') orelse break) + 1;
+                if (end == rest.len) break;
+                if (!try pool.shareFiles(local, rest[0..end])) {
+                    try pool.sink.readPaths(&local.reader, dir, rest[0..end]);
+                }
+                rest = rest[end..];
+            }
+            try pool.sink.readPaths(&local.reader, dir, rest);
+        }
+
+        fn flush(pool: *Pool, local: *Local, dir: Io.Dir) !void {
+            const w = &local.listing;
             if (w.output.items.len == 0) return;
             defer w.output.clearRetainingCapacity();
-            const Output = @typeInfo(Sink).pointer.child;
-            if (@hasDecl(Output, "concurrent_append") and Output.concurrent_append) return pool.sink.append(w.output.items);
+            if (reads_files) return pool.processFiles(local, dir, w.output.items);
             const filter = @hasDecl(Output, "filterPaths");
             const ready = filter and pool.source.max_threads > 1 and try pool.sink.filterPaths(pool.gpa, w.output.items, &w.matches);
             if (ready and w.matches.items.len == 0) return;

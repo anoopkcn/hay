@@ -244,54 +244,36 @@ pub const Source = union(enum) {
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
     const Pool = Readers(@TypeOf(sink));
-    var queue: [128][]const u8 = undefined;
     var pool: Pool = .{
         .gpa = gpa,
         .io = io,
         .sink = sink,
         .cache = if (@TypeOf(sink) == *Grep) sink else if (Pool.scoring) sink.cache else null,
         .max_size = max_size,
-        .jobs = .init(&queue),
         .source = source,
         .canceled = canceled,
     };
-    var count = threads.count(max_readers);
-    const limited = threads.limit != null;
-    const walking = source == .tree and source.tree.dir != null;
-    if (os == .macos and @TypeOf(sink) == *Filter and
-        walking and !limited and count > 6 and sink.query.hasLiteralFilter())
-    {
-        pool.spare = .init(count - 6);
-        count = 6;
+    const count = threads.count(max_readers);
+    if (source == .tree) {
+        var tree = source.tree;
+        tree.max_threads = count;
+        if (os == .macos and @TypeOf(sink) == *Filter and threads.limit == null and count > 6 and sink.query.hasLiteralFilter()) {
+            tree.max_threads = 6;
+            tree.spare_threads = count - 6;
+        }
+        if (os == .macos and max_size <= 64 << 10) tree.max_file_size = max_size;
+        return tree.walk(gpa, io, &pool);
     }
     const workers = switch (source) {
-        .tree => |tree| if (tree.dir == null) 1 else count,
+        .tree => unreachable,
         .snapshot => |chunks| if (chunks.len == 0) 0 else @min(count, chunks[0].count.load(.acquire)),
         .paths => |paths| @min(count, paths.len),
     };
     if (workers == 0) return;
-    if (os == .macos and walking and max_size <= 64 << 10) pool.source.tree.max_file_size = max_size;
-    if (source == .tree and workers == 1) {
-        const worker = try Pool.Worker.create(&pool);
-        defer worker.destroy(gpa);
-        pool.walker = worker;
-        return pool.source.tree.walk(gpa, io, &pool);
-    }
-    const walkers = if (!walking or limited) 1 else @max(1, workers / 4);
-    pool.unstarted = .init(workers - walkers);
-    if (walking) try pool.startReader();
-    const result = if (source == .tree) walk: {
-        var tree = pool.source.tree;
-        tree.max_threads = walkers;
-        break :walk tree.walk(gpa, io, &pool);
-    } else {};
-    if (walkers > 1) _ = pool.unstarted.fetchAdd(walkers - 1, .monotonic);
-    pool.jobs.close(io);
+    pool.unstarted = .init(workers - 1);
     pool.run();
     try pool.group.await(io);
-    while (pool.jobs.getOneUncancelable(io)) |path| gpa.free(path) else |_| {}
     if (pool.failure) |err| return err;
-    try result;
 }
 
 fn Readers(comptime Sink: type) type {
@@ -305,19 +287,15 @@ fn Readers(comptime Sink: type) type {
         sink: Sink,
         cache: ?*Grep,
         max_size: usize,
-        jobs: Io.Queue([]const u8),
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
-        waiting: std.atomic.Value(usize) = .init(0),
-        spare: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
         group: Io.Group = .init,
         canceled: ?*const std.atomic.Value(bool),
         mutex: Io.Mutex = .init,
         failure: ?anyerror = null,
-        walker: ?*Worker = null,
 
-        const Worker = struct {
+        pub const Worker = struct {
             buffer: std.ArrayList(u8) = .empty,
             state: State,
             index: Store.FileIndex,
@@ -334,7 +312,11 @@ fn Readers(comptime Sink: type) type {
                 return worker;
             }
 
-            fn destroy(worker: *Worker, gpa: Allocator) void {
+            pub fn wantsMoreWorkers(worker: *const Worker) bool {
+                return worker.large_files >= 4;
+            }
+
+            pub fn destroy(worker: *Worker, gpa: Allocator) void {
                 if (Sink == *Filter) worker.state.output.deinit();
                 worker.index.deinit(gpa);
                 worker.buffer.deinit(gpa);
@@ -546,11 +528,7 @@ fn Readers(comptime Sink: type) type {
 
         fn nextPath(pool: *Pool) ?[]const u8 {
             switch (pool.source) {
-                .tree => {
-                    const path = pool.jobs.getOneUncancelable(pool.io) catch return null;
-                    _ = pool.waiting.fetchSub(1, .monotonic);
-                    return path;
-                },
+                .tree => unreachable,
                 .paths => |paths| {
                     const i = pool.next.fetchAdd(1, .monotonic);
                     return if (i < paths.len) paths[i] else null;
@@ -569,49 +547,37 @@ fn Readers(comptime Sink: type) type {
             }
         }
 
-        pub fn append(pool: *Pool, paths: []const u8) !void {
-            if (pool.walker) |worker| return pool.readBatch(worker, paths);
-            var names = std.mem.tokenizeScalar(u8, paths, '\n');
-            while (names.next()) |first| {
-                const start = names.index - first.len;
-                const batch: usize = switch (pool.waiting.load(.monotonic)) {
-                    0, 1 => 1,
-                    2...15 => 4,
-                    else => 8,
-                };
-                for (1..batch) |_| _ = names.next() orelse break;
-                const copy = try pool.gpa.dupe(u8, paths[start..names.index]);
-                errdefer pool.gpa.free(copy);
-                const pending = pool.waiting.fetchAdd(1, .monotonic);
-                try pool.jobs.putOne(pool.io, copy);
-                if (pending == 2 or pending == 8) pool.startReader() catch {};
-            }
+        pub fn append(pool: *Pool, path: []const u8) !void {
+            var reader: ?*Worker = null;
+            defer if (reader) |worker| worker.destroy(pool.gpa);
+            try pool.readPaths(&reader, null, path);
         }
 
-        pub const concurrent_append = true;
-
-        fn readBatch(pool: *Pool, worker: *Worker, batch: []const u8) !void {
+        pub fn readPaths(pool: *Pool, reader: *?*Worker, dir: ?Io.Dir, batch: []const u8) !void {
+            if (reader.* == null) reader.* = try Worker.create(pool);
+            const tree = pool.source.tree;
+            const base = dir orelse tree.dir orelse Io.Dir.cwd();
             var names = std.mem.tokenizeScalar(u8, batch, '\n');
             while (names.next()) |path| {
                 if (pool.stopped()) return;
                 if (!std.unicode.utf8ValidateSlice(path)) continue;
-                try pool.read(path, worker);
+                const name = if (dir != null)
+                    std.fs.path.basename(path)
+                else if (tree.dir != null)
+                    std.mem.trimStart(u8, path[tree.prefix.len..], "/")
+                else
+                    path;
+                try pool.read(path, base, name, reader.*.?);
             }
         }
 
         fn run(pool: *Pool) void {
             const worker = Worker.create(pool) catch |err| return pool.fail(err);
             defer worker.destroy(pool.gpa);
-            while (pool.nextPath()) |job| {
-                if (pool.source == .tree) {
-                    defer pool.gpa.free(job);
-                    if (pool.waiting.load(.monotonic) >= 4) pool.startReader() catch {};
-                    pool.readBatch(worker, job) catch |err| return pool.fail(err);
-                } else {
-                    if (pool.stopped()) return;
-                    pool.startReader() catch {};
-                    pool.read(job, worker) catch |err| return pool.fail(err);
-                }
+            while (!pool.stopped()) {
+                const path = pool.nextPath() orelse return;
+                pool.startReader() catch {};
+                pool.read(path, Io.Dir.cwd(), path, worker) catch |err| return pool.fail(err);
             }
         }
 
@@ -619,7 +585,6 @@ fn Readers(comptime Sink: type) type {
             pool.mutex.lockUncancelable(pool.io);
             pool.failure = err;
             pool.mutex.unlock(pool.io);
-            pool.jobs.close(pool.io);
         }
 
         fn readFailed(pool: *Pool, err: anyerror) !void {
@@ -630,7 +595,7 @@ fn Readers(comptime Sink: type) type {
             return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
         }
 
-        fn read(pool: *Pool, path: []const u8, worker: *Worker) !void {
+        fn read(pool: *Pool, path: []const u8, dir: Io.Dir, name: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const state = &worker.state;
             const score = scoring and !pool.sink.full() and !pool.sink.canceled.load(.monotonic);
@@ -639,14 +604,14 @@ fn Readers(comptime Sink: type) type {
             else
                 false;
             if (check_cache or (os == .linux and worker.rejected >= 4)) {
-                const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
+                const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
                 if (!pool.eligible(stat)) return;
                 if (pool.cache) |cache| {
                     if (cache.refreshing and cache.keep(path, .from(stat))) return;
                     if (!score and try cache.deferRead(path, .from(stat))) return;
                 }
             }
-            const handle = std.posix.openat(Io.Dir.cwd().handle, path, .{
+            const handle = std.posix.openat(dir.handle, name, .{
                 .ACCMODE = .RDONLY,
                 .CLOEXEC = true,
                 .NOCTTY = true,
@@ -663,16 +628,8 @@ fn Readers(comptime Sink: type) type {
             worker.rejected = 0;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (Sink != *Filter and !score and !cacheable) return;
-            if (pool.source == .tree and stat.size >= 128 << 10) {
-                if (os == .macos and Sink == *Filter) {
-                    worker.large_files += 1;
-                    if (worker.large_files == 4) {
-                        const extra = pool.spare.swap(0, .monotonic);
-                        _ = pool.unstarted.fetchAdd(extra, .monotonic);
-                    }
-                }
-                if (pool.waiting.load(.monotonic) > 0) pool.startReader() catch {};
-            } else worker.large_files = 0;
+            if (os == .macos and Sink == *Filter)
+                worker.large_files = if (stat.size >= 128 << 10) worker.large_files + 1 else 0;
             if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
