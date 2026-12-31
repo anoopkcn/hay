@@ -128,6 +128,8 @@ hay -fzp --in ~/develop
 
 If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips unreadable files and continues searching the others.
 
+In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules. Use `-I` to skip those rules and `.gitignore` files.
+
 Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.
 
 Hay searches piped or redirected lines without adding file names or locations. With no query it prints every input line. Use `--in .` to search the current directory even with piped input. The `--files` and `--session` options also select the filesystem.

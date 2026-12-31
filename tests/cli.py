@@ -1003,6 +1003,29 @@ class Cli(unittest.TestCase):
                 out = subprocess.check_output([hay, "--in", arg, "--files"], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), expected)
 
+    def test_linked_worktree_excludes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            common = Path(tmp, "main repo", ".git")
+            admin = common / "worktrees" / "linked"
+            admin.mkdir(parents=True)
+            (admin / "commondir").write_text("../..\n")
+            (common / "info").mkdir()
+            (common / "info/exclude").write_text("/src/*.tmp\n")
+            root = Path(tmp, "linked")
+            (root / "src").mkdir(parents=True)
+            (root / ".gitignore").write_text("!keep.tmp\n")
+            for name in ("keep.tmp", "skip.tmp"):
+                (root / "src" / name).write_text("needle\n")
+            for path in (admin, os.path.relpath(admin, root)):
+                with self.subTest(path=path):
+                    (root / ".git").write_text(f"gitdir: {path}\n")
+                    out = subprocess.check_output([hay, "-f"], cwd=root, timeout=5)
+                    self.assertEqual(out, b"src/keep.tmp\n")
+                    out = subprocess.check_output([hay, "--in", "src", "needle"], cwd=root, timeout=5)
+                    self.assertEqual(out, b"src/keep.tmp:1:1:needle\n")
+            out = subprocess.check_output([hay, "-fI"], cwd=root, timeout=5)
+            self.assertCountEqual(out.splitlines(), [b"src/keep.tmp", b"src/skip.tmp"])
+
     def test_large_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

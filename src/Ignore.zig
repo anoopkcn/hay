@@ -60,10 +60,28 @@ pub fn load(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const 
     return readRules(arena, io, dir, ".gitignore", base, parent);
 }
 
+fn linkedDirectory(io: Io, dir: Io.Dir, name: []const u8, comptime prefix: []const u8) ?Io.Dir {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
+    var buf: [prefix.len + Io.Dir.max_path_bytes + "\r\n".len]u8 = undefined;
+    if (stat.kind != .file or stat.size <= prefix.len or stat.size > buf.len) return null;
+    const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch return null;
+    defer file.close(io);
+    const n = file.readPositionalAll(io, buf[0..stat.size], 0) catch return null;
+    if (n != stat.size or !mem.startsWith(u8, buf[0..n], prefix)) return null;
+    const path = mem.trimEnd(u8, buf[prefix.len..n], "\r\n");
+    if (path.len == 0 or mem.findScalar(u8, path, 0) != null) return null;
+    return dir.openDir(io, path, .{ .follow_symlinks = false }) catch null;
+}
+
 pub fn excludeFile(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
-    const git = dir.openDir(io, ".git", .{ .follow_symlinks = false }) catch return parent;
+    const git = dir.openDir(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.NotDir => linkedDirectory(io, dir, ".git", "gitdir: ") orelse return parent,
+        else => return parent,
+    };
     defer git.close(io);
-    const info = git.openDir(io, "info", .{ .follow_symlinks = false }) catch return parent;
+    const common = linkedDirectory(io, git, "commondir", "");
+    defer if (common) |d| d.close(io);
+    const info = (common orelse git).openDir(io, "info", .{ .follow_symlinks = false }) catch return parent;
     defer info.close(io);
     return readRules(arena, io, info, "exclude", base, parent);
 }
