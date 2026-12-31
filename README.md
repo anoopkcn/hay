@@ -1,10 +1,6 @@
 # hay
 
-`hay` is an extremely fast command-line search tool. Like `rg` but faster.
-
-`hay` is a fuzzy picker for files and lines, and it can search the shell history. Like `fzf` but faster.
-
-`hay` is a finder for entries in your file system. Like `fd` but faster.
+`hay` searches file contents, finds files by name and ranks fuzzy matches. Use it on the command line or open the interactive picker to search files, lines and shell history.
 
 ```sh
 hay main
@@ -22,39 +18,15 @@ Hay runs on macOS and Linux. It uses only Zig's standard library and has no exte
 
 ## Performance
 
-| Benchmark | rg 16.0.0 | Hay 0.11.2 |
-|---|---:|---:|
-| [Blood's regex search on a 50 MB log](https://github.com/anomalyco/blood-benchmarks/blob/510e46f8465c8fdc10e6c19ef990510a5fadd637/results/v0.0.17/cli-suite.json#L3628-L3684), one thread each | 24.0 ms | 7.07 ms |
-| The same search with default settings | 24.0 ms | 2.26 ms |
-| The same search with the log split across 72 files | 8.99 ms | 3.08 ms |
+The table shows median times in milliseconds over nine warm runs on an Apple M6 Mac and idli, an Intel machine running Linux.
 
-Both tools found the same 28,166 lines in all three tests. With default settings, Hay used 12 threads to search the single log and `rg` used one. In the folder test, both tools searched files in parallel and printed the same file, line and column for every match.
+| Search | Tool | Hay (Mac) | Tool (Mac) | Hay (idli) | Tool (idli) |
+|---|---|---:|---:|---:|---:|
+| Regex in a 50 MB log | `rg` | 4.80 | 30.83 | 5.07 | 42.62 |
+| Find Linux kernel headers | `fd` | 32.01 | 41.45 | 11.05 | 14.75 |
+| Fuzzy `main` in 1 million paths | `fzf` | 22.81 | 287.24 | 31.30 | 299.54 |
 
-The first row limits each tool to one search thread.
-
-```sh
-hay --threads 1 -e 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
-rg -j1 'svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}' < log.txt
-```
-
-The next table compares fuzzy ranking in Hay and [fzf](https://github.com/junegunn/fzf). Both tools returned the same paths for each query, though the order can differ. These timings measure filtering a list of paths, so they exclude interactive picker response time.
-
-| Fuzzy search | fzf 0.77.0 | Hay 0.11.2 |
-|---|---:|---:|
-| `main` in 1 million file paths | 267 ms | 10.8 ms |
-| `cmpnt9zig` in 1 million file paths | 46.7 ms | 5.66 ms |
-| `main` in 20,000 file paths | 6.96 ms | 1.39 ms |
-
-The first fuzzy search reads one million paths from `paths.txt`.
-
-```sh
-hay -z main < paths.txt
-fzf --filter=main < paths.txt
-```
-
-Both tables use the [Hay 0.11.2 release](https://github.com/anoopkcn/hay/releases/tag/v0.11.2) for macOS arm64 on a 12-core Apple M6. The [input generators](https://github.com/anoopkcn/hay/blob/cde933506c1417bb3a6b6f310974752b7eb24444/README.md?plain=1#L55-L78) produce the log and the paths. The smaller fuzzy search uses the first 20,000 paths.
-
-A C program alternated the tools and measured elapsed time from process launch to exit with output sent to `/dev/null`. Each tool ran three sets of 100 searches per regex test and three sets of 50 per fuzzy test. Each cell shows the median of the three set medians.
+On idli, `rg` was faster on four of the five [kernel searches with matches](BENCHMARK.md#linux-kernel-and-openssl). See the [full benchmarks and test setup](BENCHMARK.md).
 
 ## How `hay` compares with `rg`
 
@@ -325,7 +297,7 @@ zig build release                        # pack a binary for each platform in zi
 
 The source is in `src`. After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
 
-To compare two speed-optimized builds, generate the log and the million paths from the [performance section](#performance). Run the comparison with Python 3.11 or later.
+To compare two speed-optimized builds, generate the [benchmark log and path list](BENCHMARK.md#inputs). Run the comparison with Python 3.11 or later.
 
 ```sh
 zig build --release
