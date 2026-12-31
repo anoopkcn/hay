@@ -622,6 +622,7 @@ const LineFilter = struct {
         const max_workers = 8;
         const max_bytes = 2 * read_size;
         const sample_bytes = 512 << 10;
+        const min_input_bytes = 2 << 20;
         const min_sample_ns = 112_500;
         const min_batch_ns = 4_000;
         const Slot = struct {
@@ -713,8 +714,8 @@ const LineFilter = struct {
         if (size) |len| try self.filterFile(gpa, io, len);
         var stream: Stream = .{ .io = io, .filter = self, .output = stdout };
         defer stream.stop(gpa);
-        const can_split = size == null and !self.color and self.thread_limit != 1 and self.regex != null and self.query.regex.?.fixed == .no;
-        var sample: usize = if (can_split) Stream.sample_bytes else 0;
+        var can_split = size == null and !self.color and self.thread_limit != 1 and self.regex != null and self.query.regex.?.fixed == .no;
+        var processed: usize = 0;
         var elapsed: i96 = 0;
         var batches: usize = 0;
         var input: std.ArrayList(u8) = .empty;
@@ -731,6 +732,10 @@ const LineFilter = struct {
             const complete = literal.afterLastNewline(buffer[0..n]);
             if (complete == 0) continue;
             const end = carried + complete;
+            if (can_split and processed >= Stream.min_input_bytes) {
+                can_split = false;
+                if (end <= Stream.max_bytes) stream.start();
+            }
             if (stream.count != 0) {
                 if (end <= Stream.max_bytes) {
                     try stream.send(gpa, &input, end);
@@ -739,14 +744,15 @@ const LineFilter = struct {
                 stream.stop(gpa);
             }
             const data = input.items[0..end];
-            if (sample != 0) {
+            if (can_split and processed < Stream.sample_bytes) {
                 const start = Io.Timestamp.now(io, .awake).nanoseconds;
                 try self.append(data);
                 elapsed += Io.Timestamp.now(io, .awake).nanoseconds - start;
-                sample -|= end;
                 batches += 1;
-                if (sample == 0 and elapsed >= Stream.min_sample_ns and elapsed >= batches * Stream.min_batch_ns) stream.start();
+                if (processed + end >= Stream.sample_bytes)
+                    can_split = elapsed >= Stream.min_sample_ns and elapsed >= batches * Stream.min_batch_ns;
             } else try self.append(data);
+            if (can_split) processed += end;
             input.replaceRangeAssumeCapacity(0, end, &.{});
         }
         stream.stop(gpa);

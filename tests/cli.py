@@ -36,6 +36,12 @@ def color_env(**overrides):
     return env
 
 
+def count_threads(pid):
+    if sys.platform == "linux":
+        return len(os.listdir(f"/proc/{pid}/task"))
+    return len(subprocess.check_output(["ps", "-M", str(pid)]).splitlines()) - 1
+
+
 class Cli(unittest.TestCase):
     def start(self, *args, rows=12, env=None, cwd=None, terminal_stdin=False):
         self.master, slave = pty.openpty()
@@ -672,6 +678,27 @@ class Cli(unittest.TestCase):
                     self.assertEqual([(h["path"], h["line"]) for h in hits], [("one", 3)])
                     hits = self.session_pages(child, 2, "nwqr", mode="grep")[-1]["results"]
                     self.assertEqual([(h["path"], h["line"]) for h in hits], [("two", 4)])
+
+    def test_large_fuzzy_file_checks_the_whole_boundary_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "large")
+            data = b"early\n".ljust((1 << 20) - 4, b"x") + "\naXé xyz\r\n".encode()
+            data += b"x" * (3 << 20) + b"\nlate"
+            path.write_bytes(data)
+            args = ["--in", path.name, "-S", str(len(data) + 1), "--threads", "4", "-z"]
+            for query, expected in [("early", "large:1:1:early\n"), ("aé xyz", "large:3:1:aXé xyz\n"),
+                                    ("late", "large:5:1:late\n"), ("absent", "")]:
+                with self.subTest(query=query):
+                    result = subprocess.run([hay, *args, query], cwd=tmp, capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (0 if expected else 1, expected.encode()))
+            for budget in ("0", "16"):
+                with self.session(*args, "-sj", "-m", budget, cwd=tmp) as child:
+                    self.assertEqual(self.session_pages(child, 1, "absent", mode="grep")[-1]["results"], [])
+                    hits = self.session_pages(child, 2, "aé xyz", mode="grep")[-1]["results"]
+                    self.assertEqual([(h["line"], h["text"]) for h in hits], [(3, "aXé xyz")])
+            path.write_bytes(data + b"\xff")
+            result = subprocess.run([hay, *args, "early"], cwd=tmp, capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
 
     def test_fuzzy_preview_clips_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1485,11 +1512,6 @@ class Cli(unittest.TestCase):
                     self.assertEqual((proc.returncode, proc.stdout), (1, b""))
 
     def test_thread_limit(self):
-        def count_threads(pid):
-            if sys.platform == "linux":
-                return len(os.listdir(f"/proc/{pid}/task"))
-            return len(subprocess.check_output(["ps", "-M", str(pid)]).splitlines()) - 1
-
         with tempfile.TemporaryDirectory() as root:
             for i in range(40):
                 folder = Path(root, "tree", str(i % 8))
@@ -1617,6 +1639,18 @@ class Cli(unittest.TestCase):
                 if child.returncode != 0:
                     self.assertEqual(child.returncode, 2, err)
                     self.assertIn(b"cut short", err)
+
+    def test_regex_pipe_waits_for_more_input_before_starting_workers(self):
+        self.start("-e", "^[a-z]+[0-9]$")
+        block = (b"x" * 63 + b"\n") * (1 << 14)
+        self.feed(block + b"hit1\n")
+        self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
+        self.assertEqual(self.child.stdout.readline(), b"hit1\n")
+        self.assertEqual(count_threads(self.child.pid), 1)
+        self.feed(block + b"hit2\n" + block + b"hit3")
+        self.child.stdin.close()
+        self.assertEqual(self.child.stdout.read(), b"hit2\nhit3\n")
+        self.assertEqual(self.child.wait(timeout=5), 0)
 
     def test_regex_streams_before_eof(self):
         self.start("-e", "^x+y$")

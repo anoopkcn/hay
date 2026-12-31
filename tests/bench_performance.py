@@ -148,9 +148,15 @@ def main():
                 measure(options, f"{label} literal one thread", ["--threads", "1", *args])
                 measure(options, f"{label} fuzzy", ["-z", "-S", str(path.stat().st_size), *args])
             measure(options, "dense file fuzzy", ["-z", "--in", options.log, "-S", str(options.log.stat().st_size), "level"])
+            measure(options, "file fuzzy miss", ["-z", "--in", options.log, "-S", str(options.log.stat().st_size), "NEEDLE_B"])
             measure(options, "file regex", ["-e", "--in", options.log, regex])
             measure(options, "redirected regex", ["-e", regex], options.log)
             measure(options, "redirected fuzzy", ["-z", "main"], options.paths)
+    with tempfile.TemporaryDirectory() as root:
+        short = Path(root, "short")
+        with options.log.open("rb") as log:
+            short.write_bytes(log.read(1 << 20))
+        measure(options, "1 MiB pipe regex", ["-e", regex], short, True)
     measure(options, "pipe regex", ["-e", regex], options.log, True)
     measure(options, "pipe regex no prefix", ["-e", "[a-z]+=[0-9]{7}"], options.log, True)
     measure(options, "pipe regex anchors", ["-e", r"^\d{4}[-0-9T:]+Z.*(INFO|WARN).*\b\w+\b$"], options.log, True)

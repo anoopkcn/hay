@@ -360,7 +360,7 @@ fn Readers(comptime Sink: type) type {
                 try worker.buffer.ensureTotalCapacity(pool.gpa, end - start + 1);
                 worker.buffer.items.len = end - start;
                 const data = worker.buffer.items;
-                if (try file.readPositionalAll(pool.io, data, start) != data.len) return error.UnexpectedEndOfFile;
+                try readExact(pool.io, file, data, start);
                 return data;
             }
         };
@@ -636,7 +636,16 @@ fn Readers(comptime Sink: type) type {
                 } else |_| {}
             }
 
-            fn run(pool: *Pool, file: Io.File, buf: []u8, workers: usize, collect_ends: bool) !?Result {
+            fn run(pool: *Pool, file: Io.File, buf: []u8, workers: usize, collect_ends: bool, fuzzy: ?*const match.Query) !?Result {
+                const loaded = if (fuzzy) |query| blk: {
+                    const prefix = buf[0..chunk_size];
+                    try readExact(pool.io, file, prefix, 0);
+                    if (query.hasFuzzyMatch(prefix)) break :blk prefix.len;
+                    if (pool.stopped()) return null;
+                    try readExact(pool.io, file, buf[prefix.len..], prefix.len);
+                    if (!query.hasFuzzyMatch(buf[literal.afterLastNewline(prefix)..])) return null;
+                    break :blk buf.len;
+                } else 0;
                 const count = (buf.len + chunk_size - 1) / chunk_size;
                 const seams = try pool.gpa.alloc(Seam, count);
                 defer pool.gpa.free(seams);
@@ -659,17 +668,13 @@ fn Readers(comptime Sink: type) type {
                 for (0..count) |i| {
                     if (job.invalid.load(.monotonic) or pool.stopped()) break;
                     const start = i * chunk_size;
-                    const end = @min(buf.len, start + chunk_size);
-                    const piece = buf[start..end];
-                    const n = file.readPositionalAll(pool.io, piece, start) catch |err| {
-                        job.invalid.store(true, .monotonic);
-                        pool.fail(err);
-                        break;
-                    };
-                    if (n != piece.len) {
-                        job.invalid.store(true, .monotonic);
-                        pool.fail(error.UnexpectedEndOfFile);
-                        break;
+                    if (start >= loaded) {
+                        const end = @min(buf.len, start + chunk_size);
+                        readExact(pool.io, file, buf[start..end], start) catch |err| {
+                            job.invalid.store(true, .monotonic);
+                            pool.fail(err);
+                            break;
+                        };
                     }
                     job.queue.putOneUncancelable(pool.io, i) catch break;
                 }
@@ -935,6 +940,10 @@ fn Readers(comptime Sink: type) type {
             if (pool.source == .tree and pool.source.tree.dir == null) return err;
         }
 
+        fn readExact(io: Io, file: Io.File, bytes: []u8, offset: usize) !void {
+            if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.UnexpectedEndOfFile;
+        }
+
         fn eligible(pool: *const Pool, stat: Io.File.Stat) bool {
             return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
         }
@@ -989,16 +998,15 @@ fn Readers(comptime Sink: type) type {
             const buffer = if (direct) &owned else &worker.buffer;
             try buffer.ensureTotalCapacity(pool.gpa, stat.size + 1);
             buffer.items.len = stat.size;
+            const fuzzy = if (Sink == *Grep)
+                pool.sink.print_query
+            else if (scoring and !cacheable and pool.sink.query.isRanked())
+                pool.sink.query
+            else
+                null;
             if (par_workers > 1) {
-                var loaded = (ParallelLoad.run(pool, file, buffer.items, par_workers, direct) catch |err| return pool.readFailed(err)) orelse return;
+                var loaded = (ParallelLoad.run(pool, file, buffer.items, par_workers, direct, fuzzy) catch |err| return pool.readFailed(err)) orelse return;
                 defer loaded.deinit(pool.gpa);
-                const fuzzy = if (Sink == *Grep)
-                    pool.sink.print_query
-                else if (scoring and !cacheable and pool.sink.query.isRanked())
-                    pool.sink.query
-                else
-                    null;
-                if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
                 const had_nl = buffer.getLast() == '\n';
                 const data = text.normalize(buffer, loaded.cr);
                 const line_count = loaded.lines + @intFromBool(!had_nl);
@@ -1007,15 +1015,8 @@ fn Readers(comptime Sink: type) type {
                 if (scoring and score) try pool.sink.scoreFile(state, path, data);
                 return;
             }
-            const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
-            if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
+            readExact(io, file, buffer.items, 0) catch |err| return pool.readFailed(err);
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
-            const fuzzy = if (Sink == *Grep)
-                pool.sink.print_query
-            else if (scoring and !cacheable and pool.sink.query.isRanked())
-                pool.sink.query
-            else
-                null;
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
             const info = text.inspect(buffer.items, false) orelse return;
             const data = text.normalize(buffer, info.cr);
