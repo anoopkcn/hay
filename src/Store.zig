@@ -181,13 +181,18 @@ pub fn line(s: *const Store, index: LineIndex) []const u8 {
 /// The line at position `n` of the input, counting from 0, or null when the
 /// input does not have that many lines yet.
 pub fn nth(s: *const Store, n: u64) ?LineIndex {
-    var before: u64 = 0;
-    for (s.chunkSlice(), 0..) |c, chunk| {
-        const count = c.count.load(.acquire);
-        if (n < before + count) return .{ .chunk = @intCast(chunk), .pos = @intCast(n - before) };
-        before += count;
+    const chunks = s.chunkSlice();
+    var lo: usize = 0;
+    var hi = chunks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (chunks[mid].first_line <= n) lo = mid + 1 else hi = mid;
     }
-    return null;
+    if (lo == 0) return null;
+    const c = chunks[lo - 1];
+    const pos = n - c.first_line;
+    if (pos >= c.count.load(.acquire)) return null;
+    return .{ .chunk = @intCast(lo - 1), .pos = @intCast(pos) };
 }
 
 /// The line after `index` in the input, or null when no line follows it yet.
@@ -302,8 +307,10 @@ const Newlines = struct {
             }
             const Block = @Vector(block_len, u8);
             const block: Block = it.bytes[it.at..][0..block_len].*;
-            it.mask = @bitCast(block == @as(Block, @splat('\n')));
+            const hits = block == @as(Block, @splat('\n'));
             it.at += block_len;
+            if (builtin.cpu.arch == .aarch64 and !@reduce(.Or, hits)) continue;
+            it.mask = @bitCast(hits);
         }
         const index = it.at - block_len + @ctz(it.mask);
         it.mask &= it.mask - 1;
@@ -391,6 +398,7 @@ fn splitMapped(s: *Store, io: Io, slab: Slab, len: usize) !void {
     index = s.chunk_count.raw;
     for (pieces) |piece| {
         for (piece.items) |c| {
+            c.first_line = lines;
             c.count.raw = c.offsets_set;
             lines += c.offsets_set;
             s.chunks[index] = c;
@@ -420,18 +428,75 @@ pub fn append(s: *Store, bytes: []const u8) !void {
     }
 }
 
+pub const FileIndex = struct {
+    ends: std.ArrayList(u32) = .empty,
+    slab: ?Slab = null,
+
+    pub fn deinit(index: *FileIndex, gpa: Allocator) void {
+        index.ends.deinit(gpa);
+        index.release();
+    }
+
+    pub fn release(index: *FileIndex) void {
+        if (index.slab) |slab| page_allocator.free(slab);
+        index.slab = null;
+    }
+
+    pub fn allocate(index: *FileIndex, len: usize) !std.ArrayList(u8) {
+        index.slab = try allocateSlab(len + 1);
+        return .initBuffer(index.slab.?);
+    }
+
+    pub fn split(index: *FileIndex, gpa: Allocator, bytes: []const u8, limit: usize) !usize {
+        index.ends.clearRetainingCapacity();
+        var newlines: Newlines = .{ .bytes = bytes, .at = 0 };
+        while (newlines.next()) |newline| {
+            if (index.ends.items.len == limit) return limit + std.mem.countScalar(u8, bytes[newline..], '\n');
+            try index.ends.append(gpa, @intCast(newline + 1));
+        }
+        return index.ends.items.len;
+    }
+};
+
 pub fn appendFile(s: *Store, bytes: []const u8) ![]const u8 {
+    return s.appendIndexed(bytes, null);
+}
+
+pub fn appendIndexed(s: *Store, bytes: []const u8, index: ?*FileIndex) ![]const u8 {
     assert(bytes.len != 0 and bytes[bytes.len - 1] == '\n');
-    var slab = s.slabs.getLastOrNull() orelse try s.addSlab(bytes.len);
-    if (s.used + bytes.len + match.pad > slab.len) {
-        slab = try s.addSlab(bytes.len);
+    const owned = if (index) |idx| idx.slab else null;
+    if (owned != null or s.slabs.items.len == 0 or s.used + bytes.len + match.pad > s.slabs.getLast().len) {
+        if (owned) |slab| {
+            assert(bytes.ptr == slab.ptr);
+            try s.slabs.append(s.gpa, slab);
+            index.?.slab = null;
+        } else _ = try s.addSlab(bytes.len);
         s.open = null;
         s.used = 0;
         s.line_start = 0;
     }
+    const slab = s.slabs.getLast();
     const data = slab[s.used..][0..bytes.len];
-    @memcpy(data, bytes);
-    try s.commit(data.len);
+    if (owned == null) @memcpy(data, bytes);
+    const idx = index orelse {
+        try s.commit(data.len);
+        return data;
+    };
+    var ends: []const u32 = idx.ends.items;
+    assert(ends[ends.len - 1] == data.len);
+    const base: u32 = @intCast(s.used);
+    while (ends.len != 0) {
+        const c = s.open orelse try s.addChunk(slab);
+        const n = @min(ends.len, Chunk.max_lines - c.offsets_set);
+        const dst = c.offsets[c.offsets_set + 1 ..][0..n];
+        for (dst, ends[0..n]) |*offset, end| offset.* = base + end;
+        c.offsets_set += @intCast(n);
+        s.line_start = dst[n - 1];
+        s.publish();
+        if (c.offsets_set == Chunk.max_lines) s.open = null;
+        ends = ends[n..];
+    }
+    s.used += data.len;
     return data;
 }
 
@@ -526,15 +591,20 @@ fn addChunk(s: *Store, slab: Slab) !*Chunk {
 /// Allocates a slab of at least `min_len` bytes and makes it the one being
 /// filled.
 fn addSlab(s: *Store, min_len: usize) !Slab {
-    const len = @max(s.slab_len, min_len) + match.pad;
+    const slab = try allocateSlab(@max(s.slab_len, min_len));
+    errdefer page_allocator.free(slab);
+    try s.slabs.append(s.gpa, slab);
+    return slab;
+}
+
+fn allocateSlab(size: usize) !Slab {
+    const len = size + match.pad;
     if (len > std.math.maxInt(u32)) return error.LineTooLong;
     const slab = try page_allocator.alignedAlloc(u8, .fromByteUnits(slab_alignment), len);
-    errdefer page_allocator.free(slab);
     // Where huge pages are given only on request, this is the request.
     if (builtin.os.tag == .linux) {
         _ = std.os.linux.madvise(slab.ptr, slab.len, std.os.linux.MADV.HUGEPAGE);
     }
-    try s.slabs.append(s.gpa, slab);
     return slab;
 }
 
@@ -706,4 +776,29 @@ test "mapped input preserves lines spanning many boundaries and the last offset"
             try testing.expectEqualStrings(bytes[first + 1 ..], mapped.line(mapped.nth(1).?));
         } else try testing.expectEqual(1, mapped.lineCount());
     }
+}
+
+test "indexed files span chunks and transfer large buffers to the store" {
+    const gpa = testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    var index: FileIndex = .{};
+    defer index.deinit(gpa);
+    _ = try store.appendFile("first\n");
+    const repeated: [Chunk.max_lines][2]u8 = @splat("r\n".*);
+    const rows = std.mem.asBytes(&repeated);
+    try testing.expectEqual(Chunk.max_lines, try index.split(gpa, rows, 2));
+    try testing.expectEqual(2, index.ends.items.len);
+    _ = try index.split(gpa, rows, rows.len);
+    _ = try store.appendIndexed(rows, &index);
+    var owned = try index.allocate(5);
+    owned.appendSliceAssumeCapacity("last\n");
+    _ = try index.split(gpa, owned.items, 1);
+    const saved = try store.appendIndexed(owned.items, &index);
+    try testing.expect(saved.ptr == owned.items.ptr);
+    try testing.expect(index.slab == null);
+    try testing.expectEqualStrings("first", store.line(store.nth(0).?));
+    try testing.expectEqualStrings("r", store.line(store.nth(Chunk.max_lines).?));
+    try testing.expectEqualStrings("last", store.line(store.nth(Chunk.max_lines + 1).?));
+    try testing.expectEqual(null, store.nth(Chunk.max_lines + 2));
 }

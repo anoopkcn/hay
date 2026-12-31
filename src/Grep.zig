@@ -7,6 +7,7 @@ const Store = @import("Store.zig");
 const match = @import("match.zig");
 const literal = @import("literal.zig");
 const Highlight = @import("Highlight.zig");
+const text = @import("text.zig");
 const threads = @import("threads.zig");
 
 const max_readers = if (@import("builtin").os.tag == .macos) 12 else 8;
@@ -108,13 +109,15 @@ fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
     return true;
 }
 
+const bytes_per_line = @sizeOf(u32) + 2 * @sizeOf(u64);
+
 fn cacheCost(data: []const u8, count: u64) usize {
-    const bytes_per_line = @sizeOf(u32) + 2 * @sizeOf(u64);
     return data.len + bytes_per_line * count;
 }
 
-fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8) !void {
-    const count = std.mem.countScalar(u8, data, '\n');
+fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, index: *Store.FileIndex) !void {
+    const limit = (g.options.memory -| data.len) / bytes_per_line;
+    const count = try index.split(g.store.gpa, data, limit);
     var announce = false;
     defer if (announce) g.progress.?.notify(g.progress.?.ctx);
     g.mutex.lockUncancelable(g.io);
@@ -132,7 +135,7 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8) !void {
         try g.overflow.put(g.store.gpa, name, uncached);
         return;
     }
-    try g.add(path, stamp, data, count);
+    try g.add(path, stamp, data, count, index);
     if (g.progress != null) {
         const now = Io.Timestamp.now(g.io, .awake).nanoseconds;
         if (now >= g.next_update) {
@@ -142,14 +145,14 @@ fn consume(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8) !void {
     }
 }
 
-fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64) !void {
+fn add(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, count: u64, index: ?*Store.FileIndex) !void {
     const gpa = g.store.gpa;
     const name = try gpa.dupe(u8, path);
     errdefer gpa.free(name);
     try g.files.ensureUnusedCapacity(gpa, 1);
     try g.by_path.ensureUnusedCapacity(gpa, 1);
     const first = g.store.lineCount();
-    const stored = try g.store.appendFile(data);
+    const stored = try g.store.appendIndexed(data, index);
     g.by_path.putAssumeCapacity(name, g.files.items.len);
     g.files.appendAssumeCapacity(.{ .path = name, .stamp = stamp, .data = stored, .first = first, .count = count });
     g.used += cacheCost(data, count);
@@ -192,7 +195,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
         var fresh: Grep = .{ .store = &store, .io = g.io, .options = g.options };
         errdefer fresh.deinit();
         for (g.files.items) |file| {
-            if (file.live) try fresh.add(file.path, file.stamp, file.data, file.count);
+            if (file.live) try fresh.add(file.path, file.stamp, file.data, file.count, null);
         }
         fresh.overflow = g.overflow;
         g.overflow = .empty;
@@ -211,25 +214,6 @@ pub const Source = union(enum) {
     snapshot: []const *Store.Chunk,
     paths: []const []const u8,
 };
-
-fn isText(bytes: []const u8) bool {
-    return std.mem.findScalar(u8, bytes, 0) == null and std.unicode.utf8ValidateSlice(bytes);
-}
-
-fn normalize(buffer: *std.ArrayList(u8)) []const u8 {
-    const bytes = buffer.items;
-    if (std.mem.findScalar(u8, bytes, '\r')) |first| {
-        var len = first;
-        for (bytes[first..]) |c| {
-            if (c == '\n' and len > 0 and bytes[len - 1] == '\r') len -= 1;
-            bytes[len] = c;
-            len += 1;
-        }
-        buffer.items.len = len;
-    }
-    if (buffer.getLast() != '\n') buffer.appendAssumeCapacity('\n');
-    return buffer.items;
-}
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, max_size: usize, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
     const Pool = Readers(@TypeOf(sink));
@@ -297,16 +281,19 @@ fn Readers(comptime Sink: type) type {
         const Worker = struct {
             buffer: std.ArrayList(u8) = .empty,
             state: State,
+            index: Store.FileIndex,
 
             fn create(pool: *Pool) !*Worker {
                 const worker = try pool.gpa.create(Worker);
                 worker.buffer = .empty;
+                worker.index = .{};
                 if (Sink == *Filter) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
 
             fn destroy(worker: *Worker, gpa: Allocator) void {
                 if (Sink == *Filter) worker.state.output.deinit();
+                worker.index.deinit(gpa);
                 worker.buffer.deinit(gpa);
                 gpa.destroy(worker);
             }
@@ -396,14 +383,15 @@ fn Readers(comptime Sink: type) type {
                 const bytes = try worker.readRange(p.pool, p.file, start, @min(start + len + 3, p.len));
                 const first = if (i == 0) 0 else continuations(bytes);
                 const last = len + continuations(bytes[len..]);
-                if (first > 3 or !isText(bytes[first..last])) {
+                const info = if (first > 3) null else text.inspect(bytes[first..last], true);
+                if (info == null) {
                     p.stopped.store(true, .monotonic);
                     return;
                 }
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
                 p.items[i] = .{
                     .end = if (end == 0) 0 else start + end,
-                    .lines = std.mem.countScalar(u8, bytes[0..end], '\n'),
+                    .lines = info.?.lines,
                 };
             }
 
@@ -421,7 +409,8 @@ fn Readers(comptime Sink: type) type {
                     piece.done.set(p.pool.io);
                 }
                 _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
-                try p.pool.sink.consume(&worker.state, p.path, normalize(&worker.buffer), piece.lines);
+                const cr = std.mem.findScalar(u8, worker.buffer.items, '\r') != null;
+                try p.pool.sink.consume(&worker.state, p.path, text.normalize(&worker.buffer, cr), piece.lines);
             }
         };
 
@@ -527,15 +516,19 @@ fn Readers(comptime Sink: type) type {
                 const count = threads.planFile(io, file, stat.size, pool.sink.query, .path).workers;
                 if (count != 0) return Pieces.search(pool, worker, file, path, stat.size, count);
             }
-            const bytes = worker.readRange(pool, file, 0, stat.size) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return pool.readFailed(err),
-            };
-            if (!isText(bytes)) return;
-            const data = normalize(&worker.buffer);
+            const direct = Sink == *Grep and stat.size >= 1 << 20;
+            var owned: std.ArrayList(u8) = if (direct) try worker.index.allocate(stat.size) else undefined;
+            defer if (direct) worker.index.release();
+            const buffer = if (direct) &owned else &worker.buffer;
+            try buffer.ensureTotalCapacity(pool.gpa, stat.size + 1);
+            buffer.items.len = stat.size;
+            const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
+            if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
+            const info = text.inspect(buffer.items, false) orelse return;
+            const data = text.normalize(buffer, info.cr);
             if (scoring) return pool.sink.scoreFile(state, path, data);
             if (Sink == *Filter) return pool.sink.consume(state, path, data, 0);
-            try pool.sink.consume(path, .from(stat), data);
+            try pool.sink.consume(path, .from(stat), data, &worker.index);
         }
     };
 }
