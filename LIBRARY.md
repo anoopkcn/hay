@@ -1,6 +1,6 @@
-# Embed Hay in a Zig application
+# Embed Hay in an application
 
-The `hay` module searches files, lines and application records. It runs in your process and returns structured matches. The CLI uses the same discovery, matching, ranking and incremental search code. Your application controls input, rendering and cancellation.
+Use the Zig module or [C interface](#c-interface) to search files, lines and application records. Hay runs in your process and returns structured matches. The CLI uses the same discovery, matching, ranking and incremental search code. Your application controls input, rendering and cancellation.
 
 This API is experimental. Use Zig 0.17.1 and pin the source revision you test. The [Zig example](examples/search.zig) runs with `zig build example` in this repository.
 
@@ -72,3 +72,24 @@ Use `engine.visitFiles`, `engine.visitGrep`, `index.visit` or `session.visit` wi
 File visitors return the number delivered. Index visitors return the total matches before the limit or early stop. Fuzzy searches finish ranking before delivery. Pass a pointer to a `hay.CancelFlag` initialized with `.init(false)` in `.canceled` to cancel during search. Store true from another thread and keep the flag alive and set until the call returns. Cancellation is cooperative. It returns `error.Canceled` and preserves any callbacks already delivered.
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
+
+## C interface
+
+Run `zig build lib --release` to install `zig-out/include/hay.h`, `zig-out/lib/libhay.a` and the shared library (`libhay.dylib` on macOS or `libhay.so` on Linux). Run `zig build test-lib --release` to exercise both link modes and the Zig and C examples. The CLI build stays independent of these artifacts.
+
+Build the [C example](examples/search.c) with your system compiler from the repository root.
+
+```sh
+cc -std=c11 -Izig-out/include examples/search.c zig-out/lib/libhay.a -pthread -lm -o search
+./search
+```
+
+Include [hay.h](include/hay.h) and initialize `hay_options` to zero before setting fields. All searches default to literal mode in C. Set `mode` to `HAY_REGEX` or `HAY_FUZZY` as needed. For index queries, `ranking` selects `HAY_TEXT`, `HAY_PATH` or `HAY_HISTORY`. Zero selects automatic worker counts, unlimited results and the default file size policy in the corresponding fields.
+
+- Create an engine with `hay_engine_create`. Call `hay_find_files` or `hay_grep` with a root path and a visitor. Search calls are synchronous. A nonzero callback result continues. Zero stops successfully.
+- For application records, call `hay_index_create`, then `hay_index_add`. Use `hay_index_search` for one search or `hay_session_create` and `hay_session_search` for repeated queries. Destroy the session, index and engine in that order. Destroying an index with an active session or an engine with live indexes returns `HAY_BUSY` and leaves the handle alive.
+- Each `hay_bytes` is a pointer and a byte count. Strings need no trailing NUL. Keep the inputs alive for the call. Copy any output you need before the callback returns. `start` and `end` describe the first literal or regex match. Fuzzy matches use `positions` and `positions_len`. Only index hits have a meaningful `id`.
+- Serialize calls on each engine and its handles. Use separate engines for parallel application requests. A callback may run on a worker thread. Do not reenter the engine or destroy handles from a callback. You may call `hay_engine_cancel` from any thread while the engine is alive. After the search returns, call `hay_engine_reset` before the next search.
+- `HAY_OK` includes no matches and successful early stops. Other statuses report invalid arguments, malformed queries, allocation failure, cancellation, I/O errors or busy handles. A failed search may already have delivered matches.
+
+The C ABI is experimental. Use the header and library from the same revision.

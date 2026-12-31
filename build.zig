@@ -66,6 +66,38 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib })).step);
 
+    const libraries = b.step("lib", "Install static and shared libhay and the C header");
+    const test_lib = b.step("test-lib", "Test the Zig and C examples and both C libraries");
+    test_lib.dependOn(&run_example.step);
+    libraries.dependOn(&b.addInstallHeaderFile(b.path("include/hay.h"), "hay.h").step);
+    for ([_]std.builtin.LinkMode{ .static, .dynamic }) |linkage| {
+        const library = b.addLibrary(.{
+            .name = "hay",
+            .linkage = linkage,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/c.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "hay", .module = lib }},
+            }),
+        });
+        if (linkage == .static) library.bundle_compiler_rt = true;
+        libraries.dependOn(&b.addInstallArtifact(library, .{}).step);
+        for ([_][]const u8{ "tests/library.c", "examples/search.c" }) |file| {
+            const consumer = b.addExecutable(.{
+                .name = b.fmt("hay-{s}-{s}", .{ std.fs.path.stem(file), @tagName(linkage) }),
+                .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+            });
+            consumer.root_module.addIncludePath(b.path("include"));
+            consumer.root_module.addCSourceFile(.{ .file = b.path(file), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+            consumer.root_module.linkLibrary(library);
+            const check = b.addRunArtifact(consumer);
+            check.setCwd(b.path("."));
+            test_lib.dependOn(&check.step);
+        }
+    }
+
     const release = b.step("release", "Pack a binary for each platform in zig-out/releases");
     const v3: std.Target.Query.CpuModel = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
     for ([_]std.Target.Query{
