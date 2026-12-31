@@ -334,6 +334,10 @@ fn regexCandidates(chunk: *const Chunk, count: u32, re: *const match.Regex) ?Wor
     return words;
 }
 
+fn recencyBonus(position: usize) u32 {
+    return 8 -| std.math.log2_int(usize, position + 1);
+}
+
 fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*match.Regex.Matcher) void {
     const chunk = job.chunks[c];
     const count: u32 = @intCast(job.chunk_starts[c + 1] - job.chunk_starts[c]);
@@ -412,12 +416,13 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
             }
             if (!w.matcher.locate(job.query, line)) continue;
             const len = if (job.query.history) 0 else line.len;
+            const bonus = if (job.query.history) recencyBonus(job.chunk_starts[c] + pos) else 0;
             found |= @as(u64, 1) << bit;
             var bounded = false;
             if (floor != 0) {
                 // Without its mask, a line is taken to have every character.
                 const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
-                const bound = match.upperBound(job.query, line, mask);
+                const bound = match.upperBound(job.query, line, mask) + bonus;
                 if (Hit.better(job.store, @bitCast(floor), Hit.init(bound, len, index))) continue;
                 // That bound is the same for most lines, so it rules a line
                 // out only when the floor is a perfect score. This one knows
@@ -426,7 +431,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
                     w.bound.resting -= 1;
                 } else {
                     bounded = true;
-                    const tighter = w.matcher.boundLocated(job.query, line, mask);
+                    const tighter = w.matcher.boundLocated(job.query, line, mask) + bonus;
                     const ruled_out = Hit.better(job.store, @bitCast(floor), Hit.init(tighter, len, index));
                     w.bound.tried += 1;
                     w.bound.ruled_out += @intFromBool(ruled_out);
@@ -450,7 +455,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, regex: ?*
                 w.matcher.scoreCached(job.query, line, bounded, null, false)
             else
                 w.matcher.scoreLocated(job.query, line, bounded);
-            const hit: Hit = .init(score, len, index);
+            const hit: Hit = .init(score + bonus, len, index);
             if (floor != 0 and Hit.better(job.store, @bitCast(floor), hit)) continue;
             batch[w.batch_len] = hit;
             w.batch_len += 1;
@@ -705,15 +710,38 @@ test "history ties go to the earlier line, whatever its length" {
     var bed: TestBed = undefined;
     try bed.init(1);
     defer bed.deinit();
-    try bed.store.append("ab cd ef\nab cd\nab cx\n");
+    try bed.store.append("ab cd ef\nab cd\nab x\n");
     var set: MatchSet = .{};
     defer set.deinit(testing.allocator);
     var query: match.Query = .parse("ab");
     query.history = true;
-    for ([_]usize{ std.math.maxInt(usize), 10, 2 }) |limit| {
+    for ([_]usize{ 2, 3 }) |limit| {
         const hits = (try bed.searcher.search(&query, null, &set, limit, false, &bed.canceled)).?;
-        try testing.expectEqual(@min(limit, 3), hits.len);
+        try testing.expectEqual(limit, hits.len);
         for (hits, 0..) |hit, i| try testing.expectEqual(i, hit.line().pos);
+    }
+}
+
+test "limited and full history searches rank recent commands the same across chunks" {
+    var bed: TestBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    try bed.store.append("my-git log\n");
+    for (1..64) |_| try bed.store.append("ls\n");
+    try bed.store.append("git status\n");
+    for (65..Chunk.max_lines) |_| try bed.store.append("ls\n");
+    try bed.store.append("./git fetch\ngit branch\n");
+
+    var query = match.Query.parse("git");
+    query.history = true;
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    const expected = [_][]const u8{ "git status", "my-git log", "git branch", "./git fetch" };
+    for ([_]usize{ 1, 2, std.math.maxInt(usize) }) |limit| {
+        const hits = (try bed.searcher.search(&query, null, &set, limit, false, &bed.canceled)).?;
+        try testing.expectEqual(expected.len, set.count);
+        try testing.expectEqual(@min(limit, expected.len), hits.len);
+        for (hits, 0..) |hit, i| try testing.expectEqualStrings(expected[i], bed.lineOf(hit));
     }
 }
 
@@ -959,6 +987,11 @@ test "history sorting keeps equal scores in input order across chunks" {
     const hits = (try bed.searcher.search(&q, null, &set, 10000, false, &bed.canceled)).?;
     try testing.expectEqual(Chunk.max_lines + 15, hits.len);
     for (hits, 0..) |hit, i| try testing.expectEqual(bed.store.nth(i).?, hit.line());
+    const base = hits[hits.len - 1].score;
+    try testing.expectEqual(base + 8, hits[0].score);
+    try testing.expectEqual(base + 7, hits[1].score);
+    try testing.expectEqual(base + 1, hits[254].score);
+    try testing.expectEqual(base, hits[255].score);
     try testing.expectEqual(0, (try bed.run("missing", null, &set, 10000)).len);
     const plain = try bed.run("abc", null, &set, 10000);
     try testing.expectEqual(1, plain[0].line().pos);

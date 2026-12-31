@@ -185,7 +185,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
 | `-z`, `--fuzzy` | Rank fuzzy matches by score. |
 | `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-z`. |
-| `-R`, `--history` | Use fuzzy ranking for shell history given newest first.<br>Ties go to the earlier line, and paths earn no file name bonus.<br>Incompatible with content searches. |
+| `-R`, `--history` | Search shell history supplied newest first.<br>Fuzzy ranking favors recent commands when scores are close.<br>Incompatible with content searches. |
 | `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-r`, `--height <size>` | Set the picker height in rows or as a percentage of the window.<br>The default is `40%`. Use `100%` for the whole window. |
 | `-S`, `--max-file-size <n>` | Skip files larger than `n` bytes.<br>Directory searches, fuzzy searches, the picker and sessions default to 1 MiB.<br>Printing literal or regex matches from a single file has no default size limit. |
@@ -261,7 +261,9 @@ Keep the channel open while the picker is in use. Send the full query on each ed
 
 ### Search the shell history with Ctrl-R
 
-hay has no shell integration of its own, but a short function in your shell's startup file binds it to Ctrl-R. With either function below, the list shows the newest command first and each command once. What you typed before pressing Ctrl-R becomes the query. The functions pass `--history`, so that the newer of two equally good matches comes first, and a command does not rank higher for containing a path. Enter puts the selected command on the command line without running it, and Esc leaves the command line as it was.
+The functions below bind Hay to Ctrl-R and pass each command to `--history` once, newest first. What you typed before pressing Ctrl-R becomes the query. Enter puts the selected command on the command line without running it, and Esc leaves the command line as it was.
+
+Hay uses input order to estimate recency. The first line gets eight extra points. The bonus drops by one point at lines 2, 4, 8 and so on, reaching zero at line 256. A stronger match can still outrank a more recent command. Ties go to the earlier line. Paths earn no file name bonus.
 
 For zsh, add this to `~/.zshrc`:
 

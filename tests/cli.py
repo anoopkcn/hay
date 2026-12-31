@@ -225,11 +225,15 @@ class Cli(unittest.TestCase):
             self.assertRegex(screen, rb"1 marked\x1b\[0m   \x1b\[2m0/2\x1b\[0m   -fz")
             self.accept(b"", b"src/main.zig\n")
 
-    def test_history_picker(self):
+    def test_history_favors_recent_commands_when_scores_are_close(self):
+        data = b"go init\n./git status\n" + b"ls\n" * 100 + b"git log\n"
+        out = subprocess.check_output([hay, "--history", "git"], input=data, timeout=5)
+        self.assertEqual(out, b"./git status\ngit log\ngo init\n")
+
         self.start("--history", "-p", "git", env=color_env(NO_COLOR="1"))
-        self.feed(b"git status\nls\n")
-        self.assertIn(b"-R", self.wait_for(b"git status"))
-        self.accept(b"", b"git status\n")
+        self.feed(data)
+        self.assertIn(b"-R", self.wait_for(b"3/103"))
+        self.accept(b"", b"./git status\n")
 
     def test_history_picker_with_numbers(self):
         self.start("-Rp", "git", env=color_env())
