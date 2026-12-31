@@ -426,6 +426,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
             .canceled => std.process.exit(exit_canceled),
         }
     }
+    var more_input = false;
     if (grep) |g| {
         try g.load(.{ .tree = files.? });
     } else if (files) |source| {
@@ -434,10 +435,10 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         // The store maps a regular file, and loses pages of it when another
         // process cuts the file short. Reading one of those raises this signal.
         watchMappedInput();
-        try store.readAll(io, .stdin());
+        more_input = !try store.readInitial(io, .stdin(), if (threads.limit == 1) std.math.maxInt(usize) else Searcher.pipe_workers);
     }
 
-    const printed = filter(gpa, io, &store, grep, &query, out, color_stdout) catch |err| switch (err) {
+    const printed = filter(gpa, io, &store, grep, &query, out, color_stdout, more_input) catch |err| switch (err) {
         error.WriteFailed => writeFailed(&stdout),
         else => |e| return e,
     };
@@ -549,9 +550,8 @@ const LineFilter = struct {
         try self.out.writeAll(data[end..]);
     }
 
-    fn filterFile(self: *LineFilter, gpa: Allocator, io: Io) !void {
+    fn filterFile(self: *LineFilter, gpa: Allocator, io: Io, len: usize) !void {
         const file = Io.File.stdin();
-        const len = Store.mappableSize(io, file) orelse return;
         const plan = threads.planFile(io, file, len, self.query, .stdin);
         if (plan.workers == 0) return;
         const buffers = if (self.color) null else std.heap.page_allocator.alloc(u8, threads.buffer_per_worker * plan.workers) catch return;
@@ -612,12 +612,103 @@ const LineFilter = struct {
         if (Store.seek(file, offset - line.items.len, .start) == null) return error.Unseekable;
     }
 
-    fn readInput(self: *LineFilter, gpa: Allocator, io: Io) !void {
+    const Stream = struct {
+        const max_workers = 4;
+        const max_bytes = 2 * read_size;
+        const sample_bytes = 2 << 20;
+        const min_sample_ns = 450_000;
+        const min_batch_ns = 4_000;
+        const Slot = struct {
+            input: std.ArrayList(u8) = .empty,
+            ready: Io.Event = .unset,
+            vacant: Io.Event = .unset,
+            turn: Io.Event = .unset,
+        };
+
+        io: Io,
+        filter: *LineFilter,
+        output: *Io.File.Writer,
+        slots: [max_workers]Slot = @splat(.{}),
+        group: Io.Group = .init,
+        count: usize = 0,
+        next: usize = 0,
+        printed: bool = false,
+
+        fn start(p: *Stream) void {
+            const count = threads.count(max_workers + 1);
+            p.slots[0].turn.set(p.io);
+            for (1..count) |_| {
+                p.slots[p.count].vacant.set(p.io);
+                p.group.concurrent(p.io, work, .{ p, p.count }) catch break;
+                p.count += 1;
+            }
+        }
+
+        fn send(p: *Stream, gpa: Allocator, input: *std.ArrayList(u8), end: usize) !void {
+            const slot = &p.slots[p.next];
+            slot.vacant.waitUncancelable(p.io);
+            slot.input.clearRetainingCapacity();
+            try slot.input.appendSlice(gpa, input.items[end..]);
+            slot.vacant.reset();
+            input.items.len = end;
+            std.mem.swap(std.ArrayList(u8), input, &slot.input);
+            slot.ready.set(p.io);
+            p.next = (p.next + 1) % p.count;
+        }
+
+        fn work(p: *Stream, i: usize) void {
+            var locator: match.Regex.Locator = undefined;
+            var lines = p.filter.*;
+            lines.initRegex(&locator);
+            var buffer: [max_bytes]u8 = undefined;
+            var out: Io.Writer = .fixed(&buffer);
+            lines.out = &out;
+            const slot = &p.slots[i];
+            while (true) {
+                slot.ready.waitUncancelable(p.io);
+                slot.ready.reset();
+                if (slot.input.items.len == 0) return;
+                out.end = 0;
+                lines.append(slot.input.items) catch unreachable;
+                slot.turn.waitUncancelable(p.io);
+                slot.turn.reset();
+                if (out.end != 0) {
+                    p.output.interface.writeAll(out.buffered()) catch writeFailed(p.output);
+                    p.output.interface.flush() catch writeFailed(p.output);
+                    p.printed = true;
+                }
+                p.slots[(i + 1) % p.count].turn.set(p.io);
+                slot.vacant.set(p.io);
+            }
+        }
+
+        fn stop(p: *Stream, gpa: Allocator) void {
+            if (p.count == 0) return;
+            for (p.slots[0..p.count]) |*slot| {
+                slot.vacant.waitUncancelable(p.io);
+                slot.input.clearRetainingCapacity();
+                slot.ready.set(p.io);
+            }
+            p.group.await(p.io) catch {};
+            for (p.slots[0..p.count]) |*slot| slot.input.deinit(gpa);
+            p.filter.printed = p.filter.printed or p.printed;
+            p.count = 0;
+        }
+    };
+
+    fn readInput(self: *LineFilter, gpa: Allocator, io: Io, stdout: *Io.File.Writer) !void {
         if (self.query.isEmpty()) {
             self.printed = try copyInput(io, self.out);
             return;
         }
-        try self.filterFile(gpa, io);
+        const size = Store.mappableSize(io, .stdin());
+        if (size) |len| try self.filterFile(gpa, io, len);
+        var stream: Stream = .{ .io = io, .filter = self, .output = stdout };
+        defer stream.stop(gpa);
+        const can_split = size == null and !self.color and threads.limit != 1 and self.regex != null and self.query.regex.?.fixed == .no;
+        var sample: usize = if (can_split) Stream.sample_bytes else 0;
+        var elapsed: i96 = 0;
+        var batches: usize = 0;
         var input: std.ArrayList(u8) = .empty;
         defer input.deinit(gpa);
         while (true) {
@@ -632,9 +723,25 @@ const LineFilter = struct {
             const complete = literal.afterLastNewline(buffer[0..n]);
             if (complete == 0) continue;
             const end = carried + complete;
-            try self.append(input.items[0..end]);
+            if (stream.count != 0) {
+                if (end <= Stream.max_bytes) {
+                    try stream.send(gpa, &input, end);
+                    continue;
+                }
+                stream.stop(gpa);
+            }
+            const data = input.items[0..end];
+            if (sample != 0) {
+                const start = Io.Timestamp.now(io, .awake).nanoseconds;
+                try self.append(data);
+                elapsed += Io.Timestamp.now(io, .awake).nanoseconds - start;
+                sample -|= end;
+                batches += 1;
+                if (sample == 0 and elapsed >= Stream.min_sample_ns and elapsed >= batches * Stream.min_batch_ns) stream.start();
+            } else try self.append(data);
             input.replaceRangeAssumeCapacity(0, end, &.{});
         }
+        stream.stop(gpa);
         if (input.items.len != 0) {
             input.appendAssumeCapacity('\n');
             try self.append(input.items);
@@ -676,7 +783,7 @@ fn streamFilter(gpa: Allocator, io: Io, files: ?Discovery, query: *const match.Q
         .color = color,
     };
     output.initRegex(&locator);
-    const result = if (files) |source| source.walk(gpa, io, &output) else output.readInput(gpa, io);
+    const result = if (files) |source| source.walk(gpa, io, &output) else output.readInput(gpa, io, stdout);
     result catch |err| switch (err) {
         error.WriteFailed => writeFailed(stdout),
         else => |e| return e,
@@ -706,14 +813,15 @@ fn copyInput(io: Io, out: *Io.Writer) !bool {
 fn filter(
     gpa: Allocator,
     io: Io,
-    store: *const Store,
+    store: *Store,
     grep: ?*Grep,
     query: *const match.Query,
     out: *Io.Writer,
     color: bool,
+    more_input: bool,
 ) !u64 {
     if (store.lineCount() == 0) return 0;
-    const workers = threads.count(store.chunkSlice().len);
+    const workers = threads.count(if (more_input) Searcher.pipe_workers else store.chunkSlice().len);
     var searcher: Searcher = try .init(gpa, io, store, workers);
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.
@@ -722,7 +830,13 @@ fn filter(
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);
     const everything = std.math.maxInt(usize);
-    const hits = (try searcher.search(query, null, &set, everything, false, &canceled)).?;
+    const min_workers: usize = if (builtin.os.tag == .linux) 3 else 2;
+    const hits = if (more_input and workers >= min_workers)
+        try searcher.rankPipe(store, .stdin(), query)
+    else blk: {
+        if (more_input) _ = try store.readUntil(io, .stdin(), std.math.maxInt(usize));
+        break :blk (try searcher.search(query, null, &set, everything, false, &canceled)).?;
+    };
     if (grep != null or color) {
         const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color };
         try printer.write(&searcher, hits, out);
@@ -924,4 +1038,42 @@ test {
     _ = @import("Prompt.zig");
     _ = @import("Regex.zig");
     _ = @import("width.zig");
+}
+
+test "pipe workers flush before EOF and preserve order across slot reuse" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "output", .{ .read = true });
+    defer file.close(io);
+    var buffer: [256]u8 = undefined;
+    var out = file.writerStreaming(io, &buffer);
+    var re: match.Regex = undefined;
+    const options: match.Options = .{ .kind = .regex };
+    const query = try options.parse("^hit[0-9]+$", &re);
+    var lines: LineFilter = .{ .out = &out.interface, .query = &query, .color = false };
+    var stream: LineFilter.Stream = .{ .io = io, .filter = &lines, .output = &out };
+    stream.start();
+    if (stream.count == 0) return error.SkipZigTest;
+    defer stream.stop(gpa);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    var expected: Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    for (0..63) |i| {
+        try input.print(gpa, "skip\nhit{d}\ncarry", .{i});
+        try stream.send(gpa, &input, input.items.len - 5);
+        try std.testing.expectEqualStrings("carry", input.items);
+        try expected.writer.print("hit{d}\n", .{i});
+        if (i == 0) {
+            stream.slots[0].vacant.waitUncancelable(io);
+            try std.testing.expectEqual(expected.written().len, try file.length(io));
+        }
+    }
+    stream.stop(gpa);
+    try std.testing.expect(lines.printed);
+    var actual: [512]u8 = undefined;
+    const n = try file.readPositionalAll(io, &actual, 0);
+    try std.testing.expectEqualStrings(expected.written(), actual[0..n]);
 }

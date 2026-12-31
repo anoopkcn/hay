@@ -291,13 +291,70 @@ pub fn search(
     if (job.cache) |cache| cache.term = query.terms[0];
     for (workers) |*w| out.count += w.count;
     if (ordered and out.count != 0) {
-        try s.sortOrdered(out, query.history);
+        try s.sortOrdered(out.matched[0..out.chunk_count], @intCast(out.count), query.history);
         return s.result.items;
     }
     std.mem.sortUnstable(Hit, s.best.items, s.store, Hit.better);
     // The hits of the last search that finished stay in `result` until the
     // next one finishes, canceled searches or not.
     std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
+    return s.result.items;
+}
+
+pub const pipe_workers = 12;
+
+fn rankChunk(w: *Worker, chunk: *const Chunk, c: usize, q: *const match.Query) void {
+    w.batch_len = 0;
+    for (0..chunk.count.load(.acquire)) |pos| {
+        const line = chunk.line(pos);
+        const score = w.matcher.score(q, line) orelse continue;
+        const bonus = if (q.history) recencyBonus(chunk.first_line + pos) else 0;
+        const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
+        w.batch[w.batch_len] = .init(score + bonus, if (q.history) 0 else line.len, index);
+        w.batch_len += 1;
+    }
+}
+
+pub fn rankPipe(s: *Searcher, store: *Store, file: Io.File, q: *const match.Query) ![]const Hit {
+    assert(s.store == store and q.isRanked() and !q.content);
+    assert(s.workers.len > 1 and s.workers.len <= pipe_workers);
+    s.best.clearRetainingCapacity();
+    s.chunk_starts.clearRetainingCapacity();
+    const workers = s.workers[1..];
+    var pending: [pipe_workers - 1]?Io.Future(void) = @splat(null);
+    defer for (&pending) |*task| {
+        if (task.*) |*t| t.await(s.io);
+    };
+    var done: usize = 0;
+    var sent: usize = 0;
+    var eof = false;
+    while (true) {
+        const sealed = store.chunkSlice().len - @intFromBool(!eof);
+        if (sent == sealed and !eof) {
+            eof = try store.readUntil(s.io, file, sent + 2);
+            continue;
+        }
+        if (sent - done == workers.len or sent == sealed) {
+            if (done == sent) break;
+            const i = done % workers.len;
+            if (pending[i]) |*task| task.await(s.io);
+            const w = &workers[i];
+            try s.best.appendSlice(s.gpa, w.batch[0..w.batch_len]);
+            done += 1;
+            continue;
+        }
+        const i = sent % workers.len;
+        const chunk = store.chunks[sent];
+        pending[i] = s.io.concurrent(rankChunk, .{ &workers[i], chunk, sent, q }) catch blk: {
+            rankChunk(&workers[i], chunk, sent, q);
+            break :blk null;
+        };
+        sent += 1;
+    }
+    const total = s.best.items.len;
+    if (total == 0) return s.best.items;
+    try s.chunk_starts.append(s.gpa, 0);
+    try s.sortOrdered(&.{@intCast(total)}, total, q.history);
     return s.result.items;
 }
 
@@ -503,15 +560,13 @@ fn startsFromCounts(counts: []u32) void {
     }
 }
 
-fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Error!void {
-    const total: usize = @intCast(set.count);
+fn sortOrdered(s: *Searcher, matched: []const u32, total: usize, history: bool) Allocator.Error!void {
     // The hits of the search before are not needed any more.
     try s.result.resize(s.gpa, total);
     const first_pass = s.result.items;
     if (total <= 1024) {
         var next: usize = 0;
-        for (0..set.chunk_count) |c| {
-            const n = set.matched[c];
+        for (matched, 0..) |n, c| {
             @memcpy(first_pass[next..][0..n], s.best.items.ptr[s.chunk_starts.items[c]..][0..n]);
             next += n;
         }
@@ -526,9 +581,9 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
     @memset(scores, 0);
     if (!history) @memset(brevities, 0);
 
-    for (0..set.chunk_count) |c| {
+    for (matched, 0..) |n, c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
-        for (place[0..set.matched[c]]) |hit| {
+        for (place[0..n]) |hit| {
             scores[hit.score] += 1;
             if (!history) brevities[hit.brevity] += 1;
         }
@@ -536,9 +591,9 @@ fn sortOrdered(s: *Searcher, set: *const MatchSet, history: bool) Allocator.Erro
     startsFromCounts(scores);
     if (!history) startsFromCounts(brevities);
     const first_long = if (history) total else brevities[0];
-    for (0..set.chunk_count) |c| {
+    for (matched, 0..) |n, c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
-        for (place[0..set.matched[c]]) |hit| {
+        for (place[0..n]) |hit| {
             const at = if (history) &scores[hit.score] else &brevities[hit.brevity];
             first_pass[at.*] = hit;
             at.* += 1;
@@ -915,6 +970,33 @@ test "narrowing and the top hits agree with a full search" {
         try testing.expectEqualSlices(Hit, saved.items, all[0..saved.items.len]);
     }
     try testing.expect(prev.count > 0);
+}
+
+test "ranking sealed chunks matches a full search across partial slabs and an unfinished last line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rows: [1200][26]u8 = @splat("xxab ab\n--ab -x\nabsent\nab\n".*);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stream", .data = std.mem.asBytes(&rows) ++ "ab" });
+    for ([_]bool{ false, true }) |history| {
+        var bed: TestBed = undefined;
+        try bed.init(3);
+        defer bed.deinit();
+        bed.store.slab_len = 2048;
+        bed.searcher.use_masks = false;
+        const file = try tmp.dir.openFile(testing.io, "stream", .{});
+        defer file.close(testing.io);
+        try testing.expect(!try bed.store.readInitial(testing.io, file, 2));
+        var q = match.Query.parse("ab");
+        q.history = history;
+        const hits = try bed.searcher.rankPipe(&bed.store, file, &q);
+        try testing.expectEqual(4801, hits.len);
+        const saved = try testing.allocator.dupe(Hit, hits);
+        defer testing.allocator.free(saved);
+        var set: MatchSet = .{};
+        defer set.deinit(testing.allocator);
+        const full = (try bed.searcher.search(&q, null, &set, std.math.maxInt(usize), false, &bed.canceled)).?;
+        try testing.expectEqualSlices(Hit, saved, full);
+    }
 }
 
 test "an ordered search with a full chunk and exact limit preserves input order" {

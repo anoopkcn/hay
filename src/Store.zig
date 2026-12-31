@@ -213,26 +213,41 @@ pub fn after(s: *const Store, index: LineIndex) ?LineIndex {
 
 /// Reads `file` to its end.
 pub fn readAll(s: *Store, io: Io, file: Io.File) !void {
+    _ = try s.readInitial(io, file, std.math.maxInt(usize));
+}
+
+pub fn readInitial(s: *Store, io: Io, file: Io.File, chunk_limit: usize) !bool {
     try s.mapFile(io, file);
     if (s.slabs.items.len > 0) {
         // A mapped file is usually already at EOF; probe before `writable`
         // allocates a new slab.
         var extra: [4096]u8 = undefined;
         const n = file.readStreaming(io, &.{&extra}) catch |err| switch (err) {
-            error.EndOfStream => return s.finish(),
+            error.EndOfStream => {
+                try s.finish();
+                return true;
+            },
             else => |e| return e,
         };
         try s.append(extra[0..n]);
+        return s.readUntil(io, file, std.math.maxInt(usize));
     }
-    while (true) {
+    return s.readUntil(io, file, chunk_limit);
+}
+
+pub fn readUntil(s: *Store, io: Io, file: Io.File, chunk_limit: usize) !bool {
+    while (s.chunk_count.raw < chunk_limit) {
         const buffer = try s.writable();
         const n = file.readStreaming(io, &.{buffer}) catch |err| switch (err) {
-            error.EndOfStream => break,
+            error.EndOfStream => {
+                try s.finish();
+                return true;
+            },
             else => |e| return e,
         };
         try s.commit(n);
     }
-    try s.finish();
+    return false;
 }
 
 /// Takes a regular file by mapping it, and splits it into lines on every
