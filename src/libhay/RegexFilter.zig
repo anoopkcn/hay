@@ -169,21 +169,27 @@ pub const Selector = struct {
     const rejected_interval = 32 << 10;
     selected: Probe = undefined,
     enabled: bool = false,
+    rejected: bool = false,
     remaining: usize = 0,
+    reject_interval: usize = rejected_interval,
     fixed: literal.Plan = .{},
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
         if (f.count == 0) return null;
-        if (s.remaining == 0 or (!s.enabled and data.len >= rejected_interval)) {
+        if (s.remaining == 0 or (!s.enabled and data.len >= s.reject_interval)) {
             const sample = data[0..@min(data.len, sample_interval)];
             if (rarest(f, sample, fold)) |index| {
                 s.selected = f.probes[index];
                 s.selected.selectBytes(sample, fold);
                 s.enabled = true;
+                s.rejected = false;
                 s.remaining = sample_interval;
+                s.reject_interval = rejected_interval;
             } else {
+                if (s.rejected) s.reject_interval = @min(s.reject_interval * 2, sample_interval);
                 s.enabled = false;
-                s.remaining = rejected_interval;
+                s.rejected = true;
+                s.remaining = s.reject_interval;
             }
         }
         s.remaining -|= data.len;
