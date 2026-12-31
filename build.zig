@@ -45,15 +45,15 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = exe.root_module });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 
-    // The archives that install.sh downloads, named hay-<arch>-<os>.tar.gz.
-    // Each is built for the baseline CPU of its architecture, so the x86_64
-    // ones run without AVX2, at the cost of up to 20% of the search speed.
     const release = b.step("release", "Pack a binary for each platform in zig-out/releases");
+    const v3: std.Target.Query.CpuModel = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
     for ([_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux },
         .{ .cpu_arch = .aarch64, .os_tag = .linux },
         .{ .cpu_arch = .x86_64, .os_tag = .macos },
         .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = v3 },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos, .cpu_model = v3 },
     }) |query| {
         const release_target = b.resolveTargetQuery(query);
         const release_exe = b.addExecutable(.{
@@ -67,12 +67,31 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const t = release_target.result;
-        const name = b.fmt("hay-{t}-{t}.tar.gz", .{ t.cpu.arch, t.os.tag });
+        const specialized = query.cpu_model == .explicit;
+        const arch = if (specialized) t.cpu.model.name else @tagName(t.cpu.arch);
+        const name = b.fmt("hay-{s}-{t}.tar.gz", .{ arch, t.os.tag });
         const tar = b.addSystemCommand(&.{ "tar", "-czf" });
         const archive = tar.addOutputFileArg(name);
         tar.addArg("-C");
-        tar.addDirectoryArg(release_exe.getEmittedBinDirectory());
-        tar.addArg("hay");
+        if (specialized) {
+            const check = b.addExecutable(.{
+                .name = "hay-check-cpu",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/check_cpu.zig"),
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = t.os.tag }),
+                    .optimize = .ReleaseSmall,
+                    .strip = true,
+                }),
+            });
+            const files = b.addWriteFiles();
+            _ = files.addCopyFile(release_exe.getEmittedBin(), "hay");
+            _ = files.addCopyFile(check.getEmittedBin(), "hay-check-cpu");
+            tar.addDirectoryArg(files.getDirectory());
+            tar.addArgs(&.{ "hay", "hay-check-cpu" });
+        } else {
+            tar.addDirectoryArg(release_exe.getEmittedBinDirectory());
+            tar.addArg("hay");
+        }
         release.dependOn(&b.addInstallFileWithDir(archive, .{ .custom = "releases" }, name).step);
     }
 }

@@ -94,7 +94,13 @@ zig build --release --prefix ~/.local
 
 This installs the binary as `~/.local/bin/hay`. Without `--prefix`, the binary is written to `zig-out/bin/hay`.
 
-A build from source uses every vector instruction your CPU has. The `x86_64` release binaries are built to run on any `x86_64` CPU, so they do not use AVX2. On the Intel laptop this was measured on, that made searches up to 20% slower.
+A native build targets the CPU of the build machine. The default `x86_64` archives work without AVX2. On newer x86 machines, you can request the `x86_64_v3` archive for wider vector searches. The installer checks CPU and operating system support before replacing Hay. If the check fails, use the default archive.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anoopkcn/hay/HEAD/install.sh | HAY_CPU=x86_64_v3 sh
+```
+
+If you unpack an `x86_64_v3` archive yourself, run the included `./hay-check-cpu` first. Use the optimized binary only if the check exits with status zero.
 
 hay is tested on an Apple Silicon Mac and on x86_64 Linux.
 

@@ -28,6 +28,14 @@ main() {
         *) fail "no release for $(uname -m). Build hay from source instead." ;;
     esac
 
+    case "${HAY_CPU:-baseline}" in
+        baseline) ;;
+        x86_64_v3)
+            [ "$arch" = x86_64 ] || fail "x86_64_v3 requires an x86_64 machine"
+            arch=x86_64_v3
+            ;;
+        *) fail "HAY_CPU must be baseline or x86_64_v3" ;;
+    esac
     archive="hay-$arch-$os.tar.gz"
     url="https://github.com/anoopkcn/hay/releases/latest/download/$archive"
 
@@ -50,7 +58,12 @@ main() {
         actual=$(shasum -a 256 < "$tmp/$archive")
     fi
     [ "${actual%% *}" = "$expected" ] || fail "checksum mismatch for $archive"
-    tar -xzf "$tmp/$archive" -C "$tmp" hay || fail "cannot unpack $archive"
+    if [ "$arch" = x86_64_v3 ]; then
+        tar -xzf "$tmp/$archive" -C "$tmp" hay hay-check-cpu || fail "cannot unpack $archive"
+        "$tmp/hay-check-cpu" || fail "x86_64_v3 is unavailable on this system. Use HAY_CPU=baseline."
+    else
+        tar -xzf "$tmp/$archive" -C "$tmp" hay || fail "cannot unpack $archive"
+    fi
     version=$("$tmp/hay" --version 2>/dev/null) ||
         version=$("$tmp/hay" version </dev/null) ||
         fail "the downloaded binary does not run on this system"

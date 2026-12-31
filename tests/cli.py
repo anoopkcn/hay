@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import io
 import json
 import os
 from itertools import groupby
@@ -1603,7 +1604,7 @@ class Cli(unittest.TestCase):
             directory = Path(tmp)
             dest = directory / "hay"
             dest.write_bytes(b"old")
-            env = dict(os.environ, HAY_INSTALL_DIR=tmp)
+            env = dict(os.environ, HAY_INSTALL_DIR=tmp, HAY_CPU="baseline")
             script = '''
             curl() {
                 case "$4" in
@@ -1625,6 +1626,24 @@ class Cli(unittest.TestCase):
                 success = valid and mode == 0o755
                 self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
                 self.assertEqual(dest.read_bytes(), hay.read_bytes() if success else b"old")
+                self.assertFalse(list(directory.glob(".hay.*")))
+
+            env["HAY_CPU"] = "x86_64_v3"
+            script = 'uname() { case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac; }\n' + script
+            for supported in (False, True):
+                dest.write_bytes(b"old")
+                with tarfile.open(fixture, "w:gz", compresslevel=1) as archive:
+                    archive.add(hay, arcname="hay")
+                    probe = tarfile.TarInfo("hay-check-cpu")
+                    body = b"#!/bin/sh\nexit %d\n" % (0 if supported else 1)
+                    probe.size = len(body)
+                    probe.mode = 0o755
+                    archive.addfile(probe, io.BytesIO(body))
+                env["HASH"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+                proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, timeout=10)
+                self.assertIn(b"hay-x86_64_v3-linux.tar.gz", proc.stdout)
+                self.assertEqual(proc.returncode, 0 if supported else 1, proc.stderr)
+                self.assertEqual(dest.read_bytes(), hay.read_bytes() if supported else b"old")
                 self.assertFalse(list(directory.glob(".hay.*")))
 
 
