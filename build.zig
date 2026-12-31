@@ -14,8 +14,10 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", package.version);
 
+    const lib_root = b.path("src/libhay/root.zig");
+    const cli_root = b.path("src/cli/main.zig");
     const lib = b.addModule("hay", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = lib_root,
         .target = target,
         .optimize = optimize,
     });
@@ -35,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "hay",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = cli_root,
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "build_options", .module = options.createModule() }, .{ .name = "hay", .module = lib } },
@@ -52,7 +54,7 @@ pub fn build(b: *std.Build) void {
         .name = "hay-bench",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/bench.zig"),
-            .imports = &.{.{ .name = "hay", .module = b.createModule(.{ .root_source_file = b.path("src/root.zig") }) }},
+            .imports = &.{.{ .name = "hay", .module = b.createModule(.{ .root_source_file = lib_root }) }},
             .target = target,
             .optimize = .ReleaseFast,
         }),
@@ -75,7 +77,7 @@ pub fn build(b: *std.Build) void {
             .name = "hay",
             .linkage = linkage,
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/c.zig"),
+                .root_source_file = b.path("src/libhay/c.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
@@ -112,11 +114,11 @@ pub fn build(b: *std.Build) void {
         const release_exe = b.addExecutable(.{
             .name = "hay",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/main.zig"),
+                .root_source_file = cli_root,
                 .target = release_target,
                 .optimize = .ReleaseFast,
                 .strip = true,
-                .imports = &.{ .{ .name = "build_options", .module = options.createModule() }, .{ .name = "hay", .module = b.createModule(.{ .root_source_file = b.path("src/root.zig") }) } },
+                .imports = &.{ .{ .name = "build_options", .module = options.createModule() }, .{ .name = "hay", .module = b.createModule(.{ .root_source_file = lib_root }) } },
             }),
         });
         const t = release_target.result;

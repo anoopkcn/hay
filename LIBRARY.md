@@ -4,6 +4,8 @@ Use the Zig module or [C interface](#c-interface) to search files, lines and app
 
 This API is experimental. Use Zig 0.17.1 and pin the source revision you test. The [Zig example](examples/search.zig) runs with `zig build example` in this repository.
 
+The [Zig module](src/libhay/root.zig) exports the [application API](src/libhay/api.zig). The [C bindings](src/libhay/c.zig) implement [hay.h](include/hay.h).
+
 ## Add the module
 
 With a checkout at `hay/` inside your project, add this entry under `.dependencies` in `build.zig.zon`.

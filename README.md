@@ -116,7 +116,7 @@ Use `--in` to search one file or a directory and its subdirectories. With `-f`, 
 
 ```sh
 hay main --in src
-hay main --in src/main.zig
+hay main --in src/cli/main.zig
 hay -f main --in src
 hay -fzp --in ~/develop
 ```
@@ -314,7 +314,9 @@ zig build bench -- <file> [query...]     # time searches over a file of lines
 zig build release                        # pack a binary for each platform in zig-out/releases
 ```
 
-The source is in `src`. After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
+The search library lives in [`src/libhay/`](src/libhay/) and the command-line interface in [`src/cli/`](src/cli/). The benchmark and CPU check live directly under `src/`.
+
+After `zig build`, run `python3 -I tests/cli.py zig-out/bin/hay` to check the interface, filters and installer. These checks use the Python standard library and local fixtures.
 
 To compare two speed-optimized builds, generate the [benchmark log and path list](BENCHMARK.md#inputs). Run the comparison with Python 3.11 or later.
 
