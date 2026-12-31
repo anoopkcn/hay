@@ -1178,6 +1178,19 @@ pub const Matcher = struct {
         return n;
     }
 
+    pub fn scoreAndColumn(self: *Matcher, q: *const Query, hay: []const u8, column: *u32) u32 {
+        assert(q.isRanked() and q.content and !q.history);
+        var found: [max_term_len]u32 = undefined;
+        var first: u32 = std.math.maxInt(u32);
+        var total: u32 = 0;
+        for (q.slice(), self.spans[0..q.len]) |*t, *span| {
+            total += locatedPositions(t, hay, false, &self.scratch, span, found[0..t.len], .first);
+            first = @min(first, found[0]);
+        }
+        column.* = first;
+        return total;
+    }
+
     pub fn firstPosition(self: *Matcher, q: *const Query, hay: []const u8) u32 {
         assert(q.isRanked());
         var found: [max_term_len]u32 = undefined;
@@ -1315,6 +1328,8 @@ fn fileNameBonus(
     return if (equalsName(q, name)) nameBonus(base, true) else nameBonus(in_name, false);
 }
 
+const PositionMode = enum { reference, full, first };
+
 /// The scalar form of the scoring pass, which also recovers the alignment.
 fn termPositions(
     t: *const Term,
@@ -1322,32 +1337,44 @@ fn termPositions(
     history: bool,
     s: *Scratch,
     positions: []u32,
-    comptime mode: enum { reference, full, first },
+    comptime mode: PositionMode,
 ) ?u32 {
     var span: Span = .{};
     if (!locateTerm(t, hay, &span)) return null;
+    return locatedPositions(t, hay, history, s, &span, positions, mode);
+}
+
+fn locatedPositions(
+    t: *const Term,
+    hay: []const u8,
+    history: bool,
+    s: *Scratch,
+    span: *Span,
+    positions: []u32,
+    comptime mode: PositionMode,
+) u32 {
     const out = if (mode == .first) positions[0..1] else positions;
     if (singleOrHistoryRun(t, hay, span.first[0], history)) |run| {
         for (out, 0..) |*pos, i| pos.* = @intCast(run.at + i);
         return run.score;
     }
-    if (mode != .reference and perfectRun(t, hay, &span)) {
+    if (mode != .reference and perfectRun(t, hay, span)) {
         @memcpy(out, span.first[0..out.len]);
         return maxTermScore(t.len, max_bonus);
     }
-    findEnd(t, hay, &span);
+    findEnd(t, hay, span);
     if (mode != .reference) {
-        if (winningRunStart(t, hay, &span)) |start| {
+        if (winningRunStart(t, hay, span)) |start| {
             for (out, 0..) |*pos, i| pos.* = @intCast(start + i);
             return scoreFrom(hay, start, span.first[1..t.len]);
         }
     }
-    if (!fitsScoringPass(t, &span)) {
-        greedyPositions(t, hay, &span, positions);
+    if (!fitsScoringPass(t, span)) {
+        greedyPositions(t, hay, span, positions);
         return scorePositions(hay, positions);
     }
     fillWindow(t, hay, span.first[0], span.end, s);
-    return scoreRuns(t, &span, 0, s, out).score;
+    return scoreRuns(t, span, 0, s, out).score;
 }
 
 fn scoreRuns(t: *const Term, span: *const Span, name_start: usize, s: *Scratch, positions: ?[]u32) Scored {
@@ -1938,6 +1965,14 @@ test "the first column uses the earliest winning position across terms" {
             try testing.expectEqual(pos[0], m.firstPosition(&q, case[1]));
             var actual: [max_terms * max_term_len]u32 = undefined;
             try testing.expectEqualSlices(u32, pos[0..count], m.sortedPositions(&q, case[1], &actual));
+            if (!history) {
+                q.content = true;
+                const expected = m.score(&q, case[1]).?;
+                var column: u32 = undefined;
+                try testing.expectEqual(expected, m.scoreAndColumn(&q, case[1], &column));
+                try testing.expectEqual(pos[0], column);
+                q.content = false;
+            }
         }
     }
 }

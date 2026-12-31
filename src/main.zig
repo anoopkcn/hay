@@ -844,6 +844,8 @@ fn filter(
     defer searcher.deinit();
     // One search does not repay the cost of the line masks.
     searcher.use_masks = false;
+    if (grep != null and !color) searcher.columns = try gpa.alloc(u32, store.lineCount());
+    defer if (searcher.columns) |columns| gpa.free(columns);
     var set: Searcher.MatchSet = .{};
     defer set.deinit(gpa);
     var canceled: std.atomic.Value(bool) = .init(false);
@@ -856,7 +858,7 @@ fn filter(
         break :blk (try searcher.search(query, null, &set, everything, false, &canceled)).?;
     };
     if (grep != null or color) {
-        const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color };
+        const printer: RankedPrinter = .{ .store = store, .grep = grep, .query = query, .color = color, .columns = searcher.columns };
         try printer.write(&searcher, hits, out);
         return hits.len;
     }
@@ -889,6 +891,7 @@ const RankedPrinter = struct {
     grep: ?*const Grep,
     query: *const match.Query,
     color: bool,
+    columns: ?[]const u32 = null,
 
     const batch_size = 2048;
     const Batch = struct {
@@ -944,7 +947,7 @@ const RankedPrinter = struct {
         var buffer: [match.max_terms * match.max_term_len]u32 = undefined;
         const positions = if (p.color) matcher.sortedPositions(p.query, line, &buffer) else &.{};
         if (p.grep) |g| {
-            const first = if (p.color) positions[0] else matcher.firstPosition(p.query, line);
+            const first = if (p.color) positions[0] else p.columns.?[p.store.chunks[index.chunk].first_line + index.pos];
             const loc = g.loadedLocation(index);
             try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, first + 1 });
         }

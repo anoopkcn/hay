@@ -37,6 +37,7 @@ chunk_starts: std.ArrayList(usize) = .empty,
 /// Computing the masks of a chunk costs more than one search of it saves,
 /// so a caller that searches once turns this off.
 use_masks: bool = true,
+columns: ?[]u32 = null,
 cache: ?ScoreCache = null,
 
 /// The match bits of one chunk's lines.
@@ -147,6 +148,7 @@ const Job = struct {
     /// Every hit is kept, so each chunk's hits go to a place of their own in
     /// `best`, where they lie in input order.
     ordered: bool,
+    columns: ?[]u32 = null,
     use_masks: bool,
     gram: ?Gram,
     fixed: ?Fixed,
@@ -301,6 +303,7 @@ pub fn search(
         .same_query = same_query,
         .chunk_starts = s.chunk_starts.items,
         .ordered = ordered,
+        .columns = s.columns,
         .use_masks = use_masks,
         .gram = if (s.use_masks and !query.isRanked()) Gram.required(query) else null,
         .fixed = Fixed.fromQuery(query),
@@ -663,7 +666,9 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
                     if (ruled_out) continue;
                 }
             }
-            const score = if (block) |b| score: {
+            const score = if (job.columns) |columns|
+                w.matcher.scoreAndColumn(job.query, line, &columns[chunk.first_line + pos])
+            else if (block) |b| score: {
                 const row = b.row(pos);
                 const flag = @as(u64, 1) << bit;
                 const reuse = previous & flag != 0;
