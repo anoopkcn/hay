@@ -1,12 +1,13 @@
 const EditorSession = @This();
 const std = @import("std");
+const hay = @import("hay");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Discovery = @import("Discovery.zig");
-const Grep = @import("Grep.zig");
-const Store = @import("Store.zig");
-const Session = @import("Session.zig");
-const match = @import("match.zig");
+const Discovery = hay.Discovery;
+const Grep = hay.Grep;
+const Store = hay.Store;
+const Session = hay.Session;
+const match = hay.match;
 const Prompt = @import("Prompt.zig");
 
 const Request = struct {
@@ -507,7 +508,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
     const matcher = &contents.index.session.searcher.workers[0].matcher;
     if (grep.options.memory == 0) {
         try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options, &page, &s.canceled);
-        if (!s.canceled.load(.acquire)) try page.write(matcher, out);
+        if (!s.canceled.load(.acquire)) try writePage(&page, matcher, out);
         return false;
     }
     const text = cmd.text[0..cmd.len];
@@ -535,140 +536,46 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
             defer partial.deinit();
-            try page.write(matcher, &partial.writer);
+            try writePage(&page, matcher, &partial.writer);
             try s.reply(cmd.id, false, partial.writer.buffered());
         }
         const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .paths = grep.overflow.keys() };
         try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
     }
     if (s.canceled.load(.acquire)) return false;
-    try page.write(matcher, out);
+    try writePage(&page, matcher, out);
     return !needs_overflow;
 }
 
-const Page = struct {
-    const Item = struct {
-        loc: Grep.Location,
-        score: u32,
-        text: []const u8,
-        owned: ?[]const u8 = null,
-        span: ?match.Regex.Match = null,
+const Page = hay.Page;
 
-        fn rank(item: Item) u64 {
-            return (@as(u64, item.score) << 32) | ~@as(u32, @intCast(item.text.len));
-        }
-    };
-
-    gpa: Allocator,
-    io: Io,
-    canceled: *const std.atomic.Value(bool),
-    cache: ?*Grep = null,
-    query: *const match.Query,
-    limit: usize,
-    items: [Session.page_size]Item = undefined,
-    len: usize = 0,
-    mutex: Io.Mutex = .init,
-    floor: std.atomic.Value(u64) = .init(0),
-
-    fn deinit(p: *Page) void {
-        for (p.items[0..p.len]) |item| if (item.owned) |data| p.gpa.free(data);
-    }
-
-    pub const State = struct {
-        matcher: match.Matcher = .{},
-        selector: match.Regex.Filter.Selector = .{},
-        regex: match.Regex.Matcher = undefined,
-        ready: bool = false,
-    };
-
-    pub fn full(p: *const Page) bool {
-        return !p.query.isRanked() and p.floor.load(.monotonic) != 0;
-    }
-
-    fn updateFloor(p: *Page) void {
-        if (p.len == p.limit) p.floor.store(if (p.query.isRanked()) p.items[p.len - 1].rank() else 1, .monotonic);
-    }
-
-    fn position(p: *const Page, hit: Item) ?usize {
-        var pos = p.len;
-        if (p.query.isRanked()) {
-            while (pos != 0 and hit.rank() > p.items[pos - 1].rank()) pos -= 1;
-        }
-        return if (pos == p.limit) null else pos;
-    }
-
-    fn insert(p: *Page, pos: usize, hit: Item) void {
-        if (p.len == p.limit) {
-            if (p.items[p.len - 1].owned) |old| p.gpa.free(old);
-        } else p.len += 1;
-        @memmove(p.items[pos + 1 .. p.len], p.items[pos .. p.len - 1]);
-        p.items[pos] = hit;
-        p.updateFloor();
-    }
-
-    pub fn scoreFile(p: *Page, state: *State, path: []const u8, data: []const u8) !void {
-        if (!state.ready) {
-            _ = p.query.regexMatcher(&state.regex);
-            state.ready = true;
-        }
-        const regex = if (p.query.regex != null) &state.regex else null;
-        var lines: match.Regex.Filter.Lines = if (p.query.literal_text) |text|
-            .{ .data = data, .fixed = state.selector.fixed.lines(data, text, p.query.ignore_case) }
+fn writePage(p: *Page, matcher: *match.Matcher, out: *Io.Writer) !void {
+    var buffer: [4096]u32 = undefined;
+    try out.writeByte('[');
+    for (p.items[0..p.len], 0..) |item, i| {
+        if (i != 0) try out.writeByte(',');
+        const highlights: match.Highlights = if (item.span) |span|
+            .{ .range = span }
         else
-            match.Query.candidateLines(regex, &state.selector, data);
-        while (lines.nextNumbered()) |line| {
-            if (p.canceled.load(.monotonic) or p.full()) return;
-            const score = if (p.query.isRanked()) state.matcher.score(p.query, line) orelse continue else unranked: {
-                if (!lines.confirmed() and !regex.?.matches(line)) continue;
-                break :unranked @as(u32, 0);
-            };
-            var hit: Item = .{
-                .loc = .{ .path = path, .line = lines.number },
-                .text = line,
-                .score = score,
-                .span = lines.exactSpan(),
-            };
-            if (p.query.isRanked() and hit.rank() <= p.floor.load(.monotonic)) continue;
-            p.mutex.lockUncancelable(p.io);
-            defer p.mutex.unlock(p.io);
-            const pos = p.position(hit) orelse continue;
-            const owned = try std.mem.concat(p.gpa, u8, &.{ path, line });
-            hit.owned = owned;
-            hit.loc.path = owned[0..path.len];
-            hit.text = owned[path.len..];
-            p.insert(pos, hit);
-            if (p.full()) return;
-        }
+            matcher.highlights(p.query, item.text, &buffer);
+        const first = highlights.first();
+        var start: usize = if (item.text.len > buffer.len) first -| 256 else 0;
+        while (start != 0 and item.text[start] & 0xc0 == 0x80) start -= 1;
+        var end = @min(start + buffer.len, item.text.len);
+        while (end < item.text.len and item.text[end] & 0xc0 == 0x80) end -= 1;
+        var matches = highlights.offsets(buffer[0 .. end - first]);
+        while (matches.len != 0 and matches[matches.len - 1] >= end) matches = matches[0 .. matches.len - 1];
+        try std.json.Stringify.value(.{
+            .path = item.loc.path,
+            .line = item.loc.line,
+            .column = first + 1,
+            .text = item.text[start..end],
+            .offset = if (start == 0) @as(?usize, null) else start,
+            .matches = matches,
+        }, .{ .emit_null_optional_fields = false }, out);
     }
-
-    fn write(p: *Page, matcher: *match.Matcher, out: *Io.Writer) !void {
-        var buffer: [4096]u32 = undefined;
-        try out.writeByte('[');
-        for (p.items[0..p.len], 0..) |item, i| {
-            if (i != 0) try out.writeByte(',');
-            const highlights: match.Highlights = if (item.span) |span|
-                .{ .range = span }
-            else
-                matcher.highlights(p.query, item.text, &buffer);
-            const first = highlights.first();
-            var start: usize = if (item.text.len > buffer.len) first -| 256 else 0;
-            while (start != 0 and item.text[start] & 0xc0 == 0x80) start -= 1;
-            var end = @min(start + buffer.len, item.text.len);
-            while (end < item.text.len and item.text[end] & 0xc0 == 0x80) end -= 1;
-            var matches = highlights.offsets(buffer[0 .. end - first]);
-            while (matches.len != 0 and matches[matches.len - 1] >= end) matches = matches[0 .. matches.len - 1];
-            try std.json.Stringify.value(.{
-                .path = item.loc.path,
-                .line = item.loc.line,
-                .column = first + 1,
-                .text = item.text[start..end],
-                .offset = if (start == 0) @as(?usize, null) else start,
-                .matches = matches,
-            }, .{ .emit_null_optional_fields = false }, out);
-        }
-        try out.writeByte(']');
-    }
-};
+    try out.writeByte(']');
+}
 
 test "idle masks pause for a request and resume without changing matches" {
     const gpa = std.testing.allocator;

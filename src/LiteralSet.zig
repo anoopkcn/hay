@@ -1,7 +1,7 @@
 const LiteralSet = @This();
 const std = @import("std");
 const width = @import("literal.zig").width;
-const max_len = @import("Prompt.zig").max_len;
+const max_len = @import("limits.zig").max_query_len;
 const Block = @Vector(width, u8);
 const Mask = @Int(.unsigned, width);
 const Hit = @import("Regex.zig").Match;

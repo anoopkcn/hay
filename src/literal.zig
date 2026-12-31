@@ -1,14 +1,7 @@
 const std = @import("std");
-const Highlight = @import("Highlight.zig");
-const Io = std.Io;
 pub const width = std.simd.suggestVectorLength(u8) orelse 16;
 const Block = @Vector(width, u8);
 const neon_masks = @import("builtin").cpu.arch == .aarch64 and width == 16;
-
-pub const Options = struct {
-    color: bool = false,
-    ignore_case: bool = false,
-};
 
 pub const Plan = struct {
     const sample_interval = 256 << 10;
@@ -45,27 +38,6 @@ pub const Plan = struct {
     pub fn find(p: *Plan, data: []const u8, text: []const u8, ignore_case: bool) ?usize {
         if (p.choose(data, text, ignore_case)) |probe| return probe.find(data, ignore_case);
         return first(data, text, ignore_case);
-    }
-
-    pub fn print(p: *Plan, data: []const u8, text: []const u8, out: *Io.Writer, options: Options) !bool {
-        if (text.len == 0) {
-            try out.writeAll(data);
-            return data.len != 0;
-        }
-        var it = p.lines(data, text, options.ignore_case);
-        var begin: usize = 0;
-        var end: usize = 0;
-        while (it.next()) |_| {
-            if (options.color) {
-                try highlightLine(data[it.start..it.end], text, out, it.column, options.ignore_case);
-            } else if (it.start != end) {
-                if (begin != end) try out.writeAll(data[begin..end]);
-                begin = it.start;
-            }
-            end = it.end;
-        }
-        if (!options.color and begin != end) try out.writeAll(data[begin..end]);
-        return end != 0;
     }
 };
 
@@ -120,11 +92,6 @@ pub const Lines = struct {
         return line;
     }
 };
-
-pub fn printMatches(lines: []const u8, text: []const u8, out: *Io.Writer, options: Options) !bool {
-    var plan: Plan = .{};
-    return plan.print(lines, text, out, options);
-}
 
 pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
     if (text.len == 0) return 0;
@@ -470,12 +437,12 @@ pub const Alternatives = struct {
     }
 };
 
-pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: usize, ignore_case: bool) !void {
-    var highlight: Highlight = .{ .out = out, .line = line };
+pub fn visitMatches(line: []const u8, text: []const u8, at: usize, ignore_case: bool, visitor: anytype) !void {
+    if (text.len == 0) return;
     const pattern = if (text.len > TwoWay.limit) TwoWay.init(text, ignore_case) else null;
     var pos = at;
     while (true) {
-        try highlight.add(pos, text.len);
+        try visitor.add(pos, text.len);
         if (pattern) |long| {
             pos += long.period;
             pos += long.searchFrom(line[pos..], text, ignore_case, long.overlap) orelse break;
@@ -484,7 +451,6 @@ pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: us
             pos += first(line[pos..], text, ignore_case) orelse break;
         }
     }
-    try highlight.finish();
 }
 
 pub fn afterLastNewline(bytes: []const u8) usize {
@@ -657,41 +623,6 @@ pub fn skipUntil(bytes: []const u8, stops: [3]u8, stop_non_ascii: bool) usize {
         } else if (std.simd.firstTrue(hits)) |i| return pos + i;
     }
     return pos;
-}
-
-test "searching blocks agrees with searching each line separately" {
-    var prng: std.Random.DefaultPrng = .init(42);
-    const rand = prng.random();
-    var input: [4096]u8 = undefined;
-    var expected: [input.len]u8 = undefined;
-    var actual: [input.len]u8 = undefined;
-    for (0..100) |iteration| {
-        for (&input) |*byte| byte.* = if (rand.uintLessThan(u8, 32) == 0) '\n' else rand.intRangeAtMost(u8, 'a', 'c');
-        input[input.len - 1] = '\n';
-        var pattern: [40]u8 = undefined;
-        const text = pattern[0 .. 1 + iteration % pattern.len];
-        for (text) |*byte| byte.* = rand.intRangeAtMost(u8, 'a', 'c');
-        if (iteration < pattern.len) {
-            const at = rand.uintLessThan(usize, input.len - text.len);
-            @memcpy(input[at..][0..text.len], text);
-        }
-
-        var reference: Io.Writer = .fixed(&expected);
-        var lines = std.mem.splitScalar(u8, &input, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.findPosLinear(u8, line, 0, text) == null) continue;
-            try reference.writeAll(line);
-            try reference.writeByte('\n');
-        }
-        var uppercase: [pattern.len]u8 = undefined;
-        for ([_]bool{ false, true }) |ignore_case| {
-            const query = if (ignore_case) std.ascii.upperString(&uppercase, text) else text;
-            var output: Io.Writer = .fixed(&actual);
-            const printed = try printMatches(&input, query, &output, .{ .ignore_case = ignore_case });
-            try std.testing.expectEqual(reference.end != 0, printed);
-            try std.testing.expectEqualSlices(u8, reference.buffered(), output.buffered());
-        }
-    }
 }
 
 test "ignoring case only folds ASCII letters" {
@@ -922,17 +853,6 @@ test "two way scans agree with direct search for overlapping and folded patterns
             known = tw.overlap;
         }
     }
-}
-
-test "long periodic colored matches merge overlapping spans" {
-    const lower: [1000][2]u8 = @splat("ab".*);
-    const upper: [50][2]u8 = @splat("AB".*);
-    const data = "x" ++ std.mem.asBytes(&lower) ++ "y\n";
-    const text = std.mem.asBytes(&upper);
-    var buffer: [data.len + 16]u8 = undefined;
-    var out: Io.Writer = .fixed(&buffer);
-    try std.testing.expect(try printMatches(data, text, &out, .{ .color = true, .ignore_case = true }));
-    try std.testing.expectEqualStrings("x" ++ Highlight.matched ++ std.mem.asBytes(&lower) ++ Highlight.unmatched ++ "y\n", out.buffered());
 }
 
 test "long SIMD scans preserve offsets when switching to two way search" {

@@ -8,7 +8,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const literal = @import("literal.zig");
-const Highlight = @import("Highlight.zig");
 pub const Regex = @import("Regex.zig");
 
 pub const pad = 64;
@@ -341,19 +340,6 @@ pub const Query = struct {
         if (text.len == 0) return .{ .start = 0, .end = 0 };
         const at = literal.first(line, text, q.ignore_case) orelse return null;
         return .{ .start = at, .end = at + text.len };
-    }
-
-    pub fn writeLine(q: *const Query, line: []const u8, span: Regex.Match, out: *std.Io.Writer, color: bool) !void {
-        if (!color or span.start == span.end) {
-            try out.writeAll(line);
-        } else if (q.literal_text) |text| {
-            try literal.highlightLine(line, text, out, span.start, q.ignore_case);
-        } else {
-            var highlight: Highlight = .{ .out = out, .line = line };
-            try highlight.add(span.start, span.end - span.start);
-            try highlight.finish();
-        }
-        try out.writeByte('\n');
     }
 };
 

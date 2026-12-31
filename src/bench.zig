@@ -1,10 +1,11 @@
 //! Times searches over a file of lines: zig build bench -- <file> [query...]
 
 const std = @import("std");
+const hay = @import("hay");
 const Io = std.Io;
-const match = @import("match.zig");
-const Store = @import("Store.zig");
-const Searcher = @import("Searcher.zig");
+const match = hay.match;
+const Store = hay.Store;
+const Searcher = hay.Searcher;
 const MatchSet = Searcher.MatchSet;
 
 const default_queries = [_][]const u8{
@@ -12,7 +13,7 @@ const default_queries = [_][]const u8{
 };
 const runs = 7;
 /// What the interface asks for: enough hits to fill a screen.
-const top = @import("Interface.zig").min_limit;
+const top = hay.Session.page_size;
 const everything = std.math.maxInt(usize);
 
 const print = std.debug.print;

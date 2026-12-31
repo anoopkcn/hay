@@ -1,22 +1,24 @@
 const std = @import("std");
+const hay = @import("hay");
 const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
-const match = @import("match.zig");
-const literal = @import("literal.zig");
+const match = hay.match;
+const literal = hay.literal;
+const Output = @import("Output.zig");
 const Highlight = @import("Highlight.zig");
-const Store = @import("Store.zig");
-const Searcher = @import("Searcher.zig");
-const Discovery = @import("Discovery.zig");
-const Grep = @import("Grep.zig");
+const Store = hay.Store;
+const Searcher = hay.Searcher;
+const Discovery = hay.Discovery;
+const Grep = hay.Grep;
 const EditorSession = @import("EditorSession.zig");
-const Session = @import("Session.zig");
+const Session = hay.Session;
 const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
 const runtime = @import("runtime.zig");
-const threads = @import("threads.zig");
+const threads = hay.threads;
 const version = @import("build_options").version;
 
 pub const std_options = runtime.std_options;
@@ -377,7 +379,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         defer session.deinit();
         var input_buffer: [8192]u8 = undefined;
         var stdin = Io.File.stdin().readerStreaming(io, &input_buffer);
-        session.serve(&stdin.interface, out, options.matching) catch |err| switch (err) {
+        @import("LineSession.zig").serve(&session, &stdin.interface, out, options.matching) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),
             error.ReadFailed => return stdin.err.?,
             else => |e| return e,
@@ -393,7 +395,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout);
         if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
-        var sink: Grep.Filter = .{ .io = io, .out = out, .query = &query, .color = color_stdout };
+        var sink: Grep.Filter(Output) = .{ .io = io, .output = .{ .out = out, .color = color_stdout }, .query = &query, .full_span = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config, &sink, null) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),
             else => |e| return e,
@@ -417,7 +419,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         switch (outcome) {
             .accepted => |selections| {
                 for (selections) |item| {
-                    if (grep) |g| g.writeLocation(item.line, item.column, out) catch writeFailed(&stdout);
+                    if (grep) |g| Output.writeLocation(g, item.line, item.column, out) catch writeFailed(&stdout);
                     out.writeAll(store.line(item.line)) catch writeFailed(&stdout);
                     out.writeByte('\n') catch writeFailed(&stdout);
                 }
@@ -780,7 +782,7 @@ const LineFilter = struct {
             while (lines.next()) |line| {
                 if (self.color) {
                     const span = lines.exactSpan() orelse locator.find(line) orelse continue;
-                    try self.query.writeLine(line, span, self.out, true);
+                    try Output.writeLine(self.query, line, span, self.out, true);
                 } else {
                     if (!lines.confirmed() and !matcher.matches(line)) continue;
                     try self.out.writeAll(data[lines.start..lines.end]);
@@ -788,7 +790,7 @@ const LineFilter = struct {
                 found = true;
             }
             if (!found) return;
-        } else if (!try self.selector.fixed.print(data, self.query.literal_text.?, self.out, .{
+        } else if (!try Output.printLines(&self.selector.fixed, data, self.query.literal_text.?, self.out, .{
             .color = self.color,
             .ignore_case = self.query.ignore_case,
         })) return;
@@ -1061,7 +1063,6 @@ test {
     _ = threads;
     _ = @import("input.zig");
     _ = @import("Prompt.zig");
-    _ = @import("Regex.zig");
     _ = @import("width.zig");
 }
 

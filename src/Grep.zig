@@ -261,7 +261,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
     if (source == .tree) {
         var tree = source.tree;
         tree.max_threads = count;
-        const prefiltered = if (@TypeOf(sink) == *Filter)
+        const prefiltered = if (Pool.filtering)
             sink.query.hasLiteralFilter()
         else
             @TypeOf(sink) == *Grep and sink.print_query != null;
@@ -287,8 +287,10 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
 fn Readers(comptime Sink: type) type {
     return struct {
         const Pool = @This();
-        const scoring = @hasDecl(@typeInfo(Sink).pointer.child, "scoreFile");
-        const State = if (scoring) @typeInfo(Sink).pointer.child.State else if (Sink == *Filter) Filter.State else void;
+        const Consumer = @typeInfo(Sink).pointer.child;
+        const scoring = @hasDecl(Consumer, "scoreFile");
+        const filtering = Consumer != Grep and !scoring;
+        const State = if (scoring or filtering) Consumer.State else void;
 
         gpa: Allocator,
         io: Io,
@@ -316,7 +318,7 @@ fn Readers(comptime Sink: type) type {
                 worker.index = .{};
                 worker.large_files = 0;
                 worker.rejected = 0;
-                if (Sink == *Filter) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
+                if (filtering) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
 
@@ -325,7 +327,7 @@ fn Readers(comptime Sink: type) type {
             }
 
             pub fn destroy(worker: *Worker, gpa: Allocator) void {
-                if (Sink == *Filter) worker.state.output.deinit();
+                if (filtering) worker.state.output.deinit();
                 worker.index.deinit(gpa);
                 worker.buffer.deinit(gpa);
                 gpa.destroy(worker);
@@ -470,7 +472,7 @@ fn Readers(comptime Sink: type) type {
                 piece.saved = try p.collect(&worker.state, text.normalize(&buffer, cr));
             }
 
-            fn collect(p: *Pieces, state: *Filter.State, data: []const u8) !?[]Hit {
+            fn collect(p: *Pieces, state: *State, data: []const u8) !?[]Hit {
                 const sink = p.pool.sink;
                 var lines = state.candidates(sink.query, data);
                 var hits: [16]Hit = undefined;
@@ -478,7 +480,7 @@ fn Readers(comptime Sink: type) type {
                 var left = p.allowance;
                 while (lines.nextNumbered()) |line| {
                     if (n == hits.len or @sizeOf(Hit) + line.len > left) return null;
-                    const span = lines.exactSpan() orelse state.find(sink.query, line, sink.color) orelse continue;
+                    const span = lines.exactSpan() orelse state.find(sink.query, line, sink.full_span) orelse continue;
                     hits[n] = .{ .number = lines.number, .span = span, .line = line };
                     n += 1;
                     left -= @sizeOf(Hit) + line.len;
@@ -634,10 +636,10 @@ fn Readers(comptime Sink: type) type {
             }
             worker.rejected = 0;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
-            if (Sink != *Filter and !score and !cacheable) return;
-            if (os == .macos and (Sink == *Filter or Sink == *Grep))
+            if (!filtering and !score and !cacheable) return;
+            if (os == .macos and (filtering or Sink == *Grep))
                 worker.large_files = if (stat.size >= 128 << 10) worker.large_files + 1 else 0;
-            if (Sink == *Filter and pool.source == .tree and pool.source.tree.dir == null) {
+            if (filtering and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
@@ -649,7 +651,7 @@ fn Readers(comptime Sink: type) type {
             buffer.items.len = stat.size;
             const n = file.readPositionalAll(io, buffer.items, 0) catch |err| return pool.readFailed(err);
             if (n != stat.size) return pool.readFailed(error.UnexpectedEndOfFile);
-            if (Sink == *Filter) return pool.sink.consume(state, path, buffer, .file, 0);
+            if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
             const fuzzy = if (Sink == *Grep)
                 pool.sink.print_query
             else if (scoring and !cacheable and pool.sink.query.isRanked())
@@ -665,123 +667,129 @@ fn Readers(comptime Sink: type) type {
     };
 }
 
-pub const Filter = struct {
-    io: Io,
-    out: *Io.Writer,
-    query: *const match.Query,
-    color: bool,
-    mutex: Io.Mutex = .init,
-    printed: bool = false,
-    failed: bool = false,
+pub fn Filter(comptime Output: type) type {
+    return struct {
+        const Self = @This();
+        const buffered = @hasDecl(Output, "format");
+        io: Io,
+        output: Output,
+        query: *const match.Query,
+        full_span: bool,
+        mutex: Io.Mutex = .init,
+        printed: bool = false,
+        failed: bool = false,
 
-    const flush_size = 4 << 20;
+        const flush_size = 4 << 20;
 
-    const State = struct {
-        output: Io.Writer.Allocating,
-        locator: ?match.Regex.Locator,
-        selector: match.Regex.Filter.Selector,
-        locked: bool,
-        previous: ?*Io.Event,
+        const State = struct {
+            output: Io.Writer.Allocating,
+            locator: ?match.Regex.Locator,
+            selector: match.Regex.Filter.Selector,
+            locked: bool,
+            previous: ?*Io.Event,
 
-        fn init(state: *State, gpa: Allocator, query: *const match.Query) void {
-            state.output = .init(gpa);
-            state.selector = .{};
-            state.locked = false;
-            state.previous = null;
-            const re = query.regex orelse {
-                state.locator = null;
-                return;
+            fn init(state: *State, gpa: Allocator, query: *const match.Query) void {
+                state.output = .init(gpa);
+                state.selector = .{};
+                state.locked = false;
+                state.previous = null;
+                const re = query.regex orelse {
+                    state.locator = null;
+                    return;
+                };
+                state.locator = @as(match.Regex.Locator, undefined);
+                state.locator.?.init(re);
+            }
+
+            fn waitTurn(state: *State, io: Io) void {
+                if (state.previous) |event| event.waitUncancelable(io);
+                state.previous = null;
+            }
+
+            fn find(state: *State, query: *const match.Query, line: []const u8, full_span: bool) ?match.Regex.Match {
+                const locator = if (state.locator) |*l| l else return query.findRange(line);
+                if (full_span) return locator.find(line);
+                const start = locator.start(line) orelse return null;
+                return .{ .start = start, .end = start };
+            }
+
+            fn candidates(state: *State, query: *const match.Query, data: []const u8) match.Regex.Filter.Lines {
+                if (state.locator) |*locator| return match.Regex.candidateLines(&locator.matcher, &state.selector, data);
+                return .{ .data = data, .fixed = state.selector.fixed.lines(data, query.literal_text orelse "", query.ignore_case) };
+            }
+        };
+
+        fn consume(
+            s: *Self,
+            state: *State,
+            path: []const u8,
+            buffer: *std.ArrayList(u8),
+            comptime input: enum { file, validated_piece },
+            preceding_lines: usize,
+        ) !void {
+            const bytes = buffer.items;
+            var lines = state.candidates(s.query, text.normalize(buffer, false));
+            lines.number = preceding_lines;
+            var next: ?[]const u8 = null;
+            if (input == .file and (lines.fixed != null or lines.probe != null or lines.literals != null)) {
+                next = lines.nextNumbered() orelse return;
+            }
+            const cr = switch (input) {
+                .file => (text.inspect(bytes, false) orelse return).cr,
+                .validated_piece => std.mem.findScalar(u8, bytes, '\r') != null,
             };
-            state.locator = @as(match.Regex.Locator, undefined);
-            state.locator.?.init(re);
+            const trim_cr_until = if (cr and lines.matcher == null) bytes.len else 0;
+            if (cr and lines.matcher != null) {
+                buffer.items.len = bytes.len;
+                lines = state.candidates(s.query, text.normalize(buffer, true));
+                lines.number = preceding_lines;
+            }
+            if (next == null) next = lines.nextNumbered();
+            defer s.unlock(state);
+            while (next) |raw| : (next = lines.nextNumbered()) {
+                const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
+                const exact = lines.exactSpan();
+                const span = if (exact != null and exact.?.end <= line.len)
+                    exact.?
+                else
+                    state.find(s.query, line, s.full_span) orelse continue;
+                try s.write(state, path, lines.number, line, span);
+            }
+            try s.flush(state);
         }
 
-        fn waitTurn(state: *State, io: Io) void {
-            if (state.previous) |event| event.waitUncancelable(io);
-            state.previous = null;
+        fn unlock(s: *Self, state: *State) void {
+            if (!state.locked) return;
+            state.locked = false;
+            s.mutex.unlock(s.io);
         }
 
-        fn find(state: *State, query: *const match.Query, line: []const u8, color: bool) ?match.Regex.Match {
-            const locator = if (state.locator) |*l| l else return query.findRange(line);
-            if (color) return locator.find(line);
-            const start = locator.start(line) orelse return null;
-            return .{ .start = start, .end = start };
+        fn write(s: *Self, state: *State, path: []const u8, number: usize, line: []const u8, span: match.Regex.Match) !void {
+            if (!buffered) {
+                s.lock(state);
+                return s.output.emit(path, number, line, span);
+            }
+            const out = &state.output.writer;
+            s.output.format(out, s.query, path, number, line, span) catch return error.OutOfMemory;
+            if (out.end >= flush_size) try s.flush(state);
         }
 
-        fn candidates(state: *State, query: *const match.Query, data: []const u8) match.Regex.Filter.Lines {
-            if (state.locator) |*locator| return match.Regex.candidateLines(&locator.matcher, &state.selector, data);
-            return .{ .data = data, .fixed = state.selector.fixed.lines(data, query.literal_text orelse "", query.ignore_case) };
+        fn lock(s: *Self, state: *State) void {
+            if (!state.locked) {
+                state.waitTurn(s.io);
+                s.mutex.lockUncancelable(s.io);
+                state.locked = true;
+            }
+        }
+
+        fn flush(s: *Self, state: *State) !void {
+            if (!buffered or state.output.writer.end == 0) return;
+            s.lock(state);
+            if (s.failed) return error.WriteFailed;
+            errdefer s.failed = true;
+            try s.output.out.writeAll(state.output.written());
+            s.printed = true;
+            state.output.clearRetainingCapacity();
         }
     };
-
-    fn consume(
-        s: *Filter,
-        state: *State,
-        path: []const u8,
-        buffer: *std.ArrayList(u8),
-        comptime input: enum { file, validated_piece },
-        preceding_lines: usize,
-    ) !void {
-        const bytes = buffer.items;
-        var lines = state.candidates(s.query, text.normalize(buffer, false));
-        lines.number = preceding_lines;
-        var next: ?[]const u8 = null;
-        if (input == .file and (lines.fixed != null or lines.probe != null or lines.literals != null)) {
-            next = lines.nextNumbered() orelse return;
-        }
-        const cr = switch (input) {
-            .file => (text.inspect(bytes, false) orelse return).cr,
-            .validated_piece => std.mem.findScalar(u8, bytes, '\r') != null,
-        };
-        const trim_cr_until = if (cr and lines.matcher == null) bytes.len else 0;
-        if (cr and lines.matcher != null) {
-            buffer.items.len = bytes.len;
-            lines = state.candidates(s.query, text.normalize(buffer, true));
-            lines.number = preceding_lines;
-        }
-        if (next == null) next = lines.nextNumbered();
-        defer s.unlock(state);
-        while (next) |raw| : (next = lines.nextNumbered()) {
-            const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
-            const exact = lines.exactSpan();
-            const span = if (exact != null and exact.?.end <= line.len)
-                exact.?
-            else
-                state.find(s.query, line, s.color) orelse continue;
-            try s.write(state, path, lines.number, line, span);
-        }
-        try s.flush(state);
-    }
-
-    fn unlock(s: *Filter, state: *State) void {
-        if (!state.locked) return;
-        state.locked = false;
-        s.mutex.unlock(s.io);
-    }
-
-    fn write(s: *Filter, state: *State, path: []const u8, number: usize, line: []const u8, span: match.Regex.Match) !void {
-        const out = &state.output.writer;
-        out.print("{s}:{d}:{d}:", .{ path, number, span.start + 1 }) catch return error.OutOfMemory;
-        s.query.writeLine(line, span, out, s.color) catch return error.OutOfMemory;
-        if (out.end >= flush_size) try s.flush(state);
-    }
-
-    fn flush(s: *Filter, state: *State) !void {
-        if (state.output.writer.end == 0) return;
-        if (!state.locked) {
-            state.waitTurn(s.io);
-            s.mutex.lockUncancelable(s.io);
-            state.locked = true;
-        }
-        if (s.failed) return error.WriteFailed;
-        errdefer s.failed = true;
-        try s.out.writeAll(state.output.written());
-        s.printed = true;
-        state.output.clearRetainingCapacity();
-    }
-};
-
-pub fn writeLocation(g: *Grep, index: Store.LineIndex, column: u32, out: *Io.Writer) !void {
-    const loc = g.location(index);
-    try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, column });
 }

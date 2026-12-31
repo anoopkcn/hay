@@ -9,7 +9,7 @@ len: usize = 0,
 /// A byte offset into the text, always at the start of a character.
 cursor: usize = 0,
 
-pub const max_len = 1024;
+pub const max_len = @import("hay").max_query_len;
 
 pub fn init(initial: []const u8) error{ PromptTooLong, InvalidUtf8 }!Prompt {
     if (initial.len > max_len) return error.PromptTooLong;

@@ -12,7 +12,7 @@ const Set = States.Set;
 const State = States.State;
 const Context = States.Context;
 
-const max_len = @import("Prompt.zig").max_len;
+const max_len = @import("limits.zig").max_query_len;
 const max_nodes = 3 * max_len + 2;
 const max_depth = 64;
 
