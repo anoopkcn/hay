@@ -216,6 +216,7 @@ pub const Selector = struct {
 pub const Lines = struct {
     data: []const u8,
     probe: ?*const Probe = null,
+    alternatives: ?*const literal.Alternatives = null,
     matcher: ?*Regex.Matcher = null,
     fold: bool = false,
     start: usize = 0,
@@ -235,14 +236,19 @@ pub const Lines = struct {
             if (it.end == it.data.len) return null;
         }
         const rest = it.data[it.end..];
-        const at = if (it.probe) |p| p.find(rest, it.fold) orelse return null else 0;
+        const at = if (it.alternatives) |a|
+            a.findFirst(rest) orelse return null
+        else if (it.probe) |p|
+            p.find(rest, it.fold) orelse return null
+        else
+            0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);
         it.end += std.mem.findScalarPos(u8, rest, at, '\n').? + 1;
         return it.data[it.start .. it.end - 1];
     }
 
     pub fn confirmed(it: *const Lines) bool {
-        return it.matcher != null;
+        return it.matcher != null or it.alternatives != null;
     }
 
     pub fn nextNumbered(it: *Lines) ?[]const u8 {

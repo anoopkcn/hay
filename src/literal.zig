@@ -202,6 +202,95 @@ pub const Choices = struct {
     }
 };
 
+pub const Alternatives = struct {
+    const word_size = @sizeOf(u64);
+    const Group = struct {
+        value: [word_size]u8 = @splat(0),
+        mask: [word_size]u8 = @splat(0),
+        len: usize = 0,
+        variable: ?usize = null,
+        allowed: std.StaticBitSet(256) = .empty,
+
+        fn add(g: *Group, text: []const u8) bool {
+            if (g.len == 0) {
+                g.len = text.len;
+                @memcpy(g.value[0..text.len], text);
+                @memset(g.mask[0..text.len], 0xff);
+                return true;
+            }
+            if (text.len != g.len or text[0] != g.value[0]) return false;
+            for (text[1..], 1..) |byte, i| {
+                if (g.variable != i) {
+                    if (byte == g.value[i]) continue;
+                    if (g.variable != null) return false;
+                    g.variable = i;
+                    g.allowed.set(g.value[i]);
+                    g.mask[i] = 0;
+                    g.value[i] = 0;
+                }
+                g.allowed.set(byte);
+            }
+            return true;
+        }
+
+        fn accepts(g: *const Group, word: u64, bytes: []const u8) bool {
+            if (bytes.len < g.len or word & @as(u64, @bitCast(g.mask)) != @as(u64, @bitCast(g.value))) return false;
+            return if (g.variable) |i| g.allowed.isSet(bytes[i]) else true;
+        }
+    };
+
+    groups: [2]Group = @splat(.{}),
+    firsts: [2]u8 = undefined,
+    checks: [1][2]Choices.Check = undefined,
+
+    pub fn init(texts: []const []const u8) ?Alternatives {
+        var a: Alternatives = .{};
+        for (texts) |text| {
+            if (text.len < 3 or text.len > word_size) return null;
+            const i = @intFromBool(text[0] != texts[0][0]);
+            if (!a.groups[i].add(text)) return null;
+        }
+        if (a.groups[1].len == 0 or a.groups[0].len == a.groups[1].len) return null;
+        for (&a.groups, 0..) |*g, i| {
+            const last = g.len - 1;
+            const offset = if (g.variable == last) last - 1 else last;
+            a.firsts[i] = g.value[0];
+            a.checks[0][i] = .{ .byte = g.value[offset], .offset = @intCast(offset) };
+        }
+        return a;
+    }
+
+    fn accepts(a: *const Alternatives, bytes: []const u8) bool {
+        const word: u64 = if (bytes.len >= word_size) @bitCast(bytes[0..word_size].*) else tail: {
+            var padded: [word_size]u8 = @splat(0);
+            @memcpy(padded[0..bytes.len], bytes);
+            break :tail @bitCast(padded);
+        };
+        return a.groups[0].accepts(word, bytes) or a.groups[1].accepts(word, bytes);
+    }
+
+    pub fn crowded(a: *const Alternatives, bytes: []const u8) bool {
+        const sample_size = 1024;
+        if (bytes.len < sample_size) return false;
+        var hits: usize = 0;
+        var pos: usize = 0;
+        while (pos + width + word_size - 1 <= sample_size) : (pos += width) {
+            const mask: @Int(.unsigned, width) = @bitCast(candidates(bytes.ptr + pos, a, false));
+            hits += @popCount(mask);
+            if (hits > sample_size / 32) return true;
+        }
+        return false;
+    }
+
+    pub fn findFirst(a: *const Alternatives, bytes: []const u8) ?usize {
+        if (search(bytes, a, false)) |at| return at;
+        for (bytes.len -| (word_size - 1)..bytes.len) |at| {
+            if (a.accepts(bytes[at..])) return at;
+        }
+        return null;
+    }
+};
+
 pub fn highlightLine(line: []const u8, text: []const u8, out: *Io.Writer, at: usize, ignore_case: bool) !void {
     var highlight: Highlight = .{ .out = out, .line = line };
     var pos = at;
@@ -258,8 +347,12 @@ inline fn find(bytes: []const u8, text: []const u8, comptime ignore_case: bool) 
     }, ignore_case);
 }
 
+fn hasChecks(comptime T: type) bool {
+    return T == *const Alternatives or @hasField(T, "checks");
+}
+
 inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: bool) @Vector(width, bool) {
-    if (@hasField(@TypeOf(needle), "checks")) {
+    if (comptime hasChecks(@TypeOf(needle))) {
         var hits: @Vector(width, bool) = @splat(false);
         inline for (needle.firsts, 0..) |byte, i| {
             var group = matchesByte(at[0..width].*, byte, ignore_case);
@@ -276,9 +369,9 @@ inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: boo
 }
 
 fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize {
-    const text = needle.text;
-    if (text.len > bytes.len) return null;
-    const starts = bytes.len - text.len + 1;
+    const len = if (@TypeOf(needle) == *const Alternatives) Alternatives.word_size else needle.text.len;
+    if (len > bytes.len) return null;
+    const starts = bytes.len - len + 1;
     var pos: usize = 0;
     while (pos + 4 * width <= starts) : (pos += 4 * width) {
         const at = bytes.ptr + pos;
@@ -302,12 +395,12 @@ fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize
         if (!@reduce(.Or, hits)) return null;
         return verify(bytes, pos, hits, needle, ignore_case);
     }
-    if (@hasField(@TypeOf(needle), "checks")) {
+    if (comptime hasChecks(@TypeOf(needle))) {
         for (0..starts) |i| if (confirms(bytes[i..], needle, ignore_case)) return i;
         return null;
     }
     while (pos < starts) : (pos += 1) {
-        const last = bytes[pos + text.len - 1];
+        const last = bytes[pos + len - 1];
         for (needle.last_bytes) |byte| {
             if (equal(&.{last}, &.{byte}, ignore_case)) break;
         } else continue;
@@ -329,8 +422,9 @@ inline fn verify(bytes: []const u8, pos: usize, hits: anytype, needle: anytype, 
 }
 
 inline fn confirms(bytes: []const u8, needle: anytype, comptime ignore_case: bool) bool {
+    if (@TypeOf(needle) == *const Alternatives) return needle.accepts(bytes);
     const text = needle.text;
-    if (!@hasField(@TypeOf(needle), "checks") and needle.others.len == 0) {
+    if (!hasChecks(@TypeOf(needle)) and needle.others.len == 0) {
         return text.len < 3 or equal(bytes[1 .. text.len - 1], text[1 .. text.len - 1], ignore_case);
     }
     if (equal(bytes[0..text.len], text, ignore_case)) return true;
@@ -423,6 +517,25 @@ test "searching for several texts agrees with checking every position" {
             const sample: [16]@TypeOf(data) = @splat(data);
             choices.selectBytes(std.mem.asBytes(&sample), ignore_case);
             try std.testing.expectEqual(expected, choices.find(bytes, ignore_case));
+        }
+    }
+}
+
+test "complete alternatives match across vector boundaries and at the end of short inputs" {
+    const texts = [_][]const u8{ "x=8", "b0cdefg\x00", "x=9", "b1cdefg\x00", "b2cdefg\x00" };
+    const alternatives = Alternatives.init(&texts).?;
+    var data: [5 * width + 8]u8 = @splat('.');
+    for (0..5 * width) |start| {
+        for (texts) |text| {
+            const end = start + text.len;
+            @memcpy(data[start..end], text);
+            try std.testing.expectEqual(start, alternatives.findFirst(&data));
+            try std.testing.expectEqual(start, alternatives.findFirst(data[0..end]));
+            try std.testing.expectEqual(null, alternatives.findFirst(data[0 .. end - 1]));
+            const variable: usize = if (text.len == 3) 2 else 1;
+            data[start + variable] = 0xff;
+            try std.testing.expectEqual(null, alternatives.findFirst(&data));
+            @memset(data[start..end], '.');
         }
     }
 }

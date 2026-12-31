@@ -76,6 +76,7 @@ fixed: enum { no, substring, suffix } = .no,
 classes: [256]u8 = undefined,
 class_count: u8 = 0,
 filter: Filter = .{},
+alternatives: ?literal.Alternatives = null,
 canceled: ?*const std.atomic.Value(bool) = null,
 
 pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
@@ -89,6 +90,7 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     re.start = expr.start;
     re.filter = .init(&expr.found.required, re.fold);
     re.nodes[expr.exit].next = try parser.emit(.accept, 0);
+    if (expr.found.texts) |*texts| re.alternatives = re.exactAlternatives(texts);
 
     var node = re.nodes[re.start];
     re.anchored = node.op == .beginning;
@@ -104,6 +106,17 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
         else => .no,
     };
     if (re.len <= States.max_nodes) re.classify();
+}
+
+fn exactAlternatives(re: *const Regex, texts: *const Filter.Texts) ?literal.Alternatives {
+    if (re.fold or !re.ascii_only or texts.count < 2) return null;
+    for (re.nodes[0..re.len]) |node| switch (node.op) {
+        .char, .class, .jump, .split, .accept => {},
+        else => return null,
+    };
+    var strings: [Filter.Probe.max_count][]const u8 = undefined;
+    for (texts.items[0..texts.count], 0..) |*text, i| strings[i] = text.bytes[0..text.len];
+    return .init(strings[0..texts.count]);
 }
 
 fn classify(re: *Regex) void {
@@ -442,8 +455,13 @@ pub const Matcher = struct {
 pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []const u8) Filter.Lines {
     const re = matcher.dfa.re;
     const probe = selector.choose(&re.filter, data, re.fold);
-    const several = probe == null and Lanes.begin(&matcher.progress, data.len);
-    return .{ .data = data, .probe = probe, .matcher = if (several) matcher else null, .fold = re.fold };
+    var lines: Filter.Lines = .{ .data = data, .probe = probe, .fold = re.fold };
+    if (probe == null) {
+        if (Lanes.begin(&matcher.progress, data.len)) lines.matcher = matcher;
+    } else if (re.alternatives) |*alternatives| {
+        if (!alternatives.crowded(data)) lines.alternatives = alternatives;
+    }
+    return lines;
 }
 
 pub const Locator = struct {
@@ -1182,6 +1200,44 @@ test "the prefilter switches back to the last byte when a shared prefix becomes 
     const second = selector.choose(&re.filter, std.mem.asBytes(&common_start), false).?;
     try std.testing.expectEqual(0, second.check_count);
     try std.testing.expectEqual(7, second.find("ms=890 ms=897", false));
+}
+
+test "complete alternatives confirm lines until their byte pairs become common" {
+    var re: Regex = .{};
+    try re.compile("x=[89]|ms=[12]7", false);
+    var matcher: Matcher = undefined;
+    matcher.init(&re);
+    var selector: Filter.Selector = .{};
+    const data = "ms=31\ntrace=17\nms=37\nx=7\nms=27\ntrace=27 x=9\nskip\n";
+    var lines = candidateLines(&matcher, &selector, data);
+    try std.testing.expect(lines.confirmed());
+    try std.testing.expectEqualStrings("ms=27", lines.nextNumbered().?);
+    try std.testing.expectEqual(5, lines.number);
+    try std.testing.expectEqualStrings("trace=27 x=9", lines.nextNumbered().?);
+    try std.testing.expectEqual(6, lines.number);
+    try std.testing.expect(lines.next() == null);
+
+    const repeats: [200][6]u8 = @splat("m0007\n".*);
+    const crowded = std.mem.asBytes(&repeats) ++ "trace=17\nms=17\n";
+    var fallback = candidateLines(&matcher, &selector, crowded);
+    try std.testing.expect(!fallback.confirmed());
+    try std.testing.expectEqualStrings("trace=17", fallback.next().?);
+    try std.testing.expectEqualStrings("ms=17", fallback.next().?);
+    try std.testing.expect(fallback.next() == null);
+    try std.testing.expect(candidateLines(&matcher, &selector, data).confirmed());
+}
+
+test "only complete case-sensitive alternatives can bypass the matcher" {
+    var re: Regex = .{};
+    for ([_][]const u8{
+        "abc|xyz",       "abc|abcd",  "abc|wxyz|mnop", "abc|wxyz|wxab", "ab|wxyz",   "abc|wxyz12345",
+        "abc|wxyz$",     "a^bc|wxyz", "abc|\\bwxyz",   "abc|wxy.z",     "ab+c|wxyz", "abc|wxyz|",
+        "abc|(?i:wxyz)",
+        "abc|wxyé",
+    }) |pattern| {
+        try re.compile(pattern, false);
+        try std.testing.expect(re.alternatives == null);
+    }
 }
 
 test "the prefilter joins text across groups, repeats and alternatives" {

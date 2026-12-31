@@ -1188,6 +1188,17 @@ class Cli(unittest.TestCase):
                     self.assertEqual([(h["line"], h["column"]) for h in hits], [(16385, 4), (16388, 1)])
                     self.assertEqual(hits[1]["matches"], list(range(len(second))))
 
+    def test_regex_alternatives_of_different_lengths(self):
+        pattern = r"x=[89]|ms=[12]7"
+        data = (b"trace=17\nms=37\n" * 8192 + b"trace=27 x=8 ms=17\n" +
+                b"m0007\n" * 16384 + b"ms=27\nx=9")
+        out = subprocess.check_output([hay, "-e", pattern], input=data, timeout=5)
+        self.assertEqual(out, b"trace=27 x=8 ms=17\nms=27\nx=9\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "log").write_bytes(data)
+            out = subprocess.check_output([hay, "--in", "log", "-e", pattern], cwd=tmp, timeout=5)
+            self.assertEqual(out, b"log:16385:10:trace=27 x=8 ms=17\nlog:32770:1:ms=27\nlog:32771:1:x=9\n")
+
     def test_print_large_files_without_mixing_their_lines(self):
         with tempfile.TemporaryDirectory() as root:
             counts = {"large.log": 120000, **{f"{i}.log": 9000 for i in range(12)}}
