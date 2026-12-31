@@ -20,7 +20,7 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We benchmarked Hay commit `62ec1bf` on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md).
+We benchmarked the search code in [`v0.15.0`](https://github.com/anoopkcn/hay/releases/tag/v0.15.0) on an Apple M6 Mac and an Intel machine running Linux. The tables show median times over nine warm runs per tool. See the [full benchmarks, inputs and commands](BENCHMARK.md).
 
 ### Regex search in a 50 MB log
 
