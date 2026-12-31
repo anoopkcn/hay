@@ -620,6 +620,7 @@ const LineFilter = struct {
         if (self.query.isEmpty()) {
             try self.out.writeAll(data);
         } else if (self.regex) |matcher| {
+            matcher.progress.batch_matches = !self.color;
             const re = matcher.dfa.re;
             var lines = match.Regex.candidateLines(matcher, &self.selector, data);
             var found = false;

@@ -1324,6 +1324,16 @@ class Cli(unittest.TestCase):
                         self.assertEqual(subprocess.check_output([hay, *args], stdin=source, timeout=10), expected)
                         self.assertEqual(source.tell(), end)
 
+    def test_print_dense_regex_blocks(self):
+        block = b"abc5\n" * 17000
+        data = (block + b"skip\n" + block) * 52
+        with tempfile.TemporaryFile() as source:
+            source.write(data)
+            for extra in ([], ["--threads", "1"]):
+                source.seek(0)
+                out = subprocess.check_output([hay, *extra, "-e", "[a-z]+[0-9]"], stdin=source, timeout=15)
+                self.assertEqual(out, data.replace(b"skip\n", b""))
+
     def test_print_large_stdin_file_stops_with_its_reader(self):
         with tempfile.TemporaryFile() as source:
             source.write(b"main\n" * (4 << 20))

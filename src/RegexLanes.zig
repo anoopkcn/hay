@@ -38,6 +38,7 @@ pub const Progress = struct {
     walked: usize = 0,
     matches: usize = 0,
     locating: bool = false,
+    batch_matches: bool = false,
     version: usize = std.math.maxInt(usize),
     wide: bool = false,
 };
@@ -71,7 +72,19 @@ pub fn next(m: *Regex.Matcher, data: []const u8, from: usize) ?Line {
         if (pos == data.len or p.mode == .single) return null;
         if (m.dfa.re.canceled) |flag| if (flag.load(.monotonic)) return null;
         startBlock(m, data, pos);
+        if (p.batch_matches and p.block == .lanes and m.lanes.allMatched(data)) {
+            p.lane = count;
+            return .{ .start = pos, .end = p.end - 1 };
+        }
     }
+}
+
+fn allMatched(l: *const Lanes, data: []const u8) bool {
+    for (l.found, l.sunk, 0..) |n, sunk, k| {
+        if (sunk or n == 0 or l.ends[k][n - 1] + 1 != l.spanLen(k)) return false;
+        if (n != std.mem.countScalar(u8, data[l.starts[k]..l.starts[k + 1]], '\n')) return false;
+    }
+    return true;
 }
 
 fn nextFound(l: *Lanes, m: *Regex.Matcher, data: []const u8, pos: *usize) ?Line {
