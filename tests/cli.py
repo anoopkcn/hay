@@ -1205,6 +1205,30 @@ class Cli(unittest.TestCase):
                 expected = [f"{name}:{i + 1}:{i % 40 + 10}:{'-' * (i % 40)} level=x ms={i} {'pad' * 8}" for i in range(counts[name])]
                 self.assertTrue(lines == expected, name)
 
+    def test_print_large_explicit_file(self):
+        piece = 256 << 10
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "large.log")
+            data = bytearray(b"hit-0\n")
+            expected = bytearray(b"large.log:1:1:hit-0\n")
+            for i in range(1, 35):
+                data.extend(b"x" * (i * piece - i % 6 - len(data)))
+                data.extend("\U0001f34e\r\n".encode())
+                data.extend(b"\n\xc3\xa9 hit-%d\r\n" % i)
+                expected.extend(b"large.log:%d:4:\xc3\xa9 hit-%d\n" % (3 * i + 1, i))
+            data.extend(b"x" * (3 * piece) + b"\r\nhit-35")
+            expected.extend(b"large.log:105:1:hit-35\n")
+            path.write_bytes(data)
+            for args in (["hit-"], ["-e", r"hit-\d+$"], ["--threads", "1", "-i", "HIT-"],
+                         ["--threads", "3", "-e", r"[a-z]+-\d+$", "-S", str(len(data))]):
+                with self.subTest(args=args):
+                    out = subprocess.check_output([hay, "--in", path.name, *args], cwd=root, timeout=15)
+                    self.assertEqual(out, expected)
+            for extra, suffix in [(["-S", str(len(data) - 1)], b""), ([], b"\0"), ([], b"\xff")]:
+                path.write_bytes(data + suffix)
+                result = subprocess.run([hay, "--in", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+
     def test_thread_limit(self):
         def count_threads(pid):
             if sys.platform == "linux":
@@ -1219,18 +1243,20 @@ class Cli(unittest.TestCase):
             large = Path(root, "large.log")
             large.write_text("".join(f"level=x ms={j} {'pad' * 40}\n" for j in range(80000)))
             for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["--in", "tree", "ms="], ["-e", "--in", "tree", "[a-z]+=[0-9]+ "],
-                         ["-z", "--in", "tree", "lvl"], ["-z", "lvl"], ["--files", "--in", "tree"], ["--files", "-z", "--in", "tree", "log"]):
+                         ["--in", "large.log", "ms="], ["-z", "--in", "tree", "lvl"], ["-z", "lvl"],
+                         ["--files", "--in", "tree"], ["--files", "-z", "--in", "tree", "log"]):
                 with self.subTest(args=args):
                     def search(*extra):
                         with large.open("rb") as stdin:
                             result = subprocess.run([hay, *extra, *args], cwd=root, stdin=stdin, capture_output=True, timeout=30)
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        return sorted(result.stdout.splitlines())
+                        return result.stdout if large.name in args else sorted(result.stdout.splitlines())
 
                     expected = search()
                     for limit in (1, 2, 3):
                         self.assertTrue(search("--threads", str(limit)) == expected, limit)
-            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["--in", "tree", "ms="], ["-e", "--in", "tree", "[a-z]+=[0-9]+ "], ["-z", "--in", "tree", "lvl"], ["-z", "lvl"]):
+            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["--in", "tree", "ms="], ["-e", "--in", "tree", "[a-z]+=[0-9]+ "],
+                         ["--in", "large.log", "ms="], ["-z", "--in", "tree", "lvl"], ["-z", "lvl"]):
                 for limit in (1, 2, 3):
                     with self.subTest(args=args, limit=limit), large.open("rb") as stdin:
                         with subprocess.Popen([hay, f"--threads={limit}", *args], cwd=root, stdin=stdin, stdout=subprocess.PIPE) as child:

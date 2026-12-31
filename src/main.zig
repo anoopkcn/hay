@@ -53,7 +53,7 @@ const usage =
     \\  -r, --height <size>       Set height in rows or percent (40%)
     \\
     \\Performance
-    \\  -S, --max-file-size <n>   Skip files larger than n bytes (1 MiB)
+    \\  -S, --max-file-size <n>   Skip files larger than n bytes
     \\      --threads <n>         Limit search threads
     \\
     \\Sessions
@@ -392,6 +392,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, files, &query, &stdout, color_stdout);
+        if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
         var sink: Grep.Filter = .{ .io = io, .out = out, .query = &query, .color = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config.max_file_size, &sink, null) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),
@@ -475,7 +476,7 @@ const LineFilter = struct {
     printed: bool = false,
 
     const Pieces = struct {
-        const size = 256 * 1024;
+        const size = threads.piece_size;
 
         filter: *const LineFilter,
         io: Io,
@@ -538,10 +539,8 @@ const LineFilter = struct {
     fn filterFile(self: *LineFilter, gpa: Allocator, io: Io) !void {
         const file = Io.File.stdin();
         const len = Store.mappableSize(io, file) orelse return;
-        if (len < 8 << 20) return;
-        const total = threads.count(if (threads.limit == null) 12 else 13);
-        if (total < 2) return;
-        const count = if (threads.limit == null) total else total - 1;
+        const count = threads.fileWorkers(len, .stdin);
+        if (count == 0) return;
         const slots = std.heap.page_allocator.alloc(Pieces.Slot, 4 * count) catch return;
         defer std.heap.page_allocator.free(slots);
         for (slots) |*slot| slot.filled = .unset;

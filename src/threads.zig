@@ -1,6 +1,15 @@
 const std = @import("std");
 
 pub var limit: ?usize = null;
+pub const piece_size = 256 << 10;
+
+pub fn fileWorkers(size: usize, comptime input: enum { stdin, path }) usize {
+    if (size < 8 << 20) return 0;
+    if (input == .path) return count(12);
+    const total = count(if (limit == null) 12 else 13);
+    if (total < 2) return 0;
+    return if (limit == null) total else total - 1;
+}
 
 pub fn count(max: usize) usize {
     const cores = std.Thread.getCpuCount() catch 1;
