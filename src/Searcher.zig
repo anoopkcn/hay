@@ -496,11 +496,12 @@ const Gram = struct {
         return null;
     }
 
-    fn candidates(gram: Gram, chunk: *Chunk, count: u32) ?Words {
+    fn candidates(gram: Gram, chunk: *Chunk, count: u32, build: bool) ?Words {
         if (count < 128) return null;
         const key: u32 = @bitCast(gram.text ++ [_]u8{@intFromBool(gram.fold)});
         const saved = &chunk.gram;
         if (saved.covered != count or saved.key != key) {
+            if (!build) return null;
             const end = chunk.offsets[count] - 1;
             var i: usize = 0;
             saved.len = 0;
@@ -565,17 +566,17 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         }
     }
     const narrow = job.query.content and known_count == count;
-    const indexed = if (job.query.content and !narrow and
-        (job.use_masks or (job.query.literal_text != null and chunk.masked >= count))) chunk.index else null;
+    const masked = job.use_masks or (job.query.literal_text != null and chunk.masked >= count);
+    const indexed = if (job.query.content and !narrow and masked) chunk.index else null;
     const gram = if (!ranked and indexed == null and known_count == 0 and job.gram != null)
-        job.gram.?.candidates(chunk, count)
+        job.gram.?.candidates(chunk, count, !masked)
     else
         null;
     const candidates_by_word: ?Words = if (indexed) |index|
         index.intersect(chunk, job.query.mask)
     else if (gram != null)
         gram
-    else if (!ranked and (known_count == 0 or job.same_query))
+    else if (!ranked and !masked and (known_count == 0 or job.same_query))
         scanCandidates(scan, job, chunk, known_count, count)
     else
         null;
@@ -604,7 +605,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         }
         if (candidates_by_word) |*words| {
             candidates &= words[word];
-        } else if (job.use_masks and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
+        } else if (masked and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
             // One comparison per line rejects those that lack a query
             // character.
             const masks: @Vector(64, u64) = chunk.masks[first..][0..64].*;

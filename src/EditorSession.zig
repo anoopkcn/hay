@@ -128,6 +128,7 @@ const Contents = struct {
     borrowed_paths: ?Store = null,
     stale: bool = false,
     initial: bool = true,
+    next_mask: usize = 0,
 
     fn finish(c: *Contents, io: Io) void {
         c.loader.?.await(io);
@@ -135,6 +136,7 @@ const Contents = struct {
         if (c.borrowed_paths) |*paths| paths.deinit();
         c.borrowed_paths = null;
         c.initial = false;
+        c.next_mask = 0;
         c.grep.progress = null;
     }
 
@@ -156,6 +158,7 @@ out: *Io.Writer,
 events: Io.Queue(Event),
 generation: std.atomic.Value(u64) = .init(0),
 canceled: std.atomic.Value(bool) = .init(false),
+input_closed: std.atomic.Value(bool) = .init(false),
 scanner: ?Io.Future(void) = null,
 replacement: ?Store = null,
 
@@ -294,6 +297,7 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
 }
 
 fn read(s: *EditorSession) void {
+    defer s.input_closed.store(true, .release);
     var buffer: [8192]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(s.io, &buffer);
     const input = &stdin.interface;
@@ -377,7 +381,25 @@ fn loop(s: *EditorSession) !void {
         } else {
             try s.respond(index, cmd, query, done);
         }
-        if (done) current = null;
+        if (done) {
+            if (query.content and query.literal_text != null and !query.isEmpty()) s.warmMasks();
+            current = null;
+        }
+    }
+}
+
+fn warmMasks(s: *EditorSession) void {
+    const contents = &s.contents.?;
+    const chunks = contents.index.store.chunkSlice();
+    while (contents.next_mask < chunks.len) : (contents.next_mask += 1) {
+        const chunk = chunks[contents.next_mask];
+        const n = chunk.count.load(.acquire);
+        while (chunk.masked < n) {
+            if (s.canceled.load(.acquire) or s.input_closed.load(.acquire)) return;
+            const end = @min(n, chunk.masked + 64);
+            if (chunk.offsets[end] - chunk.offsets[chunk.masked] > 65536) break;
+            chunk.ensureMasks(end);
+        }
     }
 }
 
@@ -585,3 +607,29 @@ const Page = struct {
         try out.writeByte(']');
     }
 };
+
+test "idle masks pause for a request and resume without changing matches" {
+    const gpa = std.testing.allocator;
+    var server: EditorSession = undefined;
+    server.contents = .{ .index = undefined, .grep = undefined };
+    server.canceled = .init(true);
+    server.input_closed = .init(false);
+    const store = &server.contents.?.index.store;
+    store.* = try .init(gpa);
+    defer store.deinit();
+    for (0..256) |_| try store.append("hay needle\n");
+    server.warmMasks();
+    try std.testing.expectEqual(0, store.chunks[0].masked);
+    server.canceled.store(false, .release);
+    server.warmMasks();
+    try std.testing.expectEqual(256, store.chunks[0].masked);
+    var session = try Session.init(gpa, std.testing.io, store);
+    defer session.deinit();
+    var program: match.Regex = undefined;
+    const options: match.Options = .{ .content = true, .kind = .literal };
+    for ([_][]const u8{ "needle", "unrelated" }, [_]u64{ 256, 0 }) |text, expected| {
+        const query = try options.parse(text, &program);
+        const found = (try session.search(text, &query, 32, &server.canceled)).?;
+        try std.testing.expectEqual(expected, found.count);
+    }
+}
