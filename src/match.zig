@@ -187,6 +187,16 @@ pub const Term = struct {
         return (t.continuations >> @intCast(i)) & 1 != 0;
     }
 
+    fn nextCharacter(t: *const Term, start: usize) usize {
+        const following = (t.continuations >> 1) >> @intCast(start);
+        return start + 1 + @ctz(~following);
+    }
+
+    fn previousCharacter(t: *const Term, end: usize) usize {
+        const preceding = t.continuations << @intCast(max_term_len - end);
+        return end - 1 - @clz(~preceding);
+    }
+
     pub fn slice(t: *const Term) []const u8 {
         return t.chars[0..t.len];
     }
@@ -355,6 +365,10 @@ const Span = struct {
     first: [max_term_len]u32 = undefined,
     last: [max_term_len]u32 = undefined,
     end: u32 = 0,
+
+    fn unique(self: *const Span, t: *const Term) bool {
+        return t.continuations != 0 and std.mem.eql(u32, self.first[0..t.len], self.last[0..t.len]);
+    }
 };
 
 fn loadBytes(comptime len: usize, bytes: []const u8) @Vector(len, u8) {
@@ -411,17 +425,37 @@ fn locateTerm(t: *const Term, hay: []const u8, span: *Span) bool {
     return i == t.len;
 }
 
+fn lastCharacter(hay: []const u8, needle: []const u8, fold: u8) ?usize {
+    if (hay.len < needle.len) return null;
+    const tail = needle.len - 1;
+    if (std.mem.eql(u8, hay[hay.len - needle.len ..], needle)) return hay.len - needle.len;
+    if (tail == 0) {
+        const end = lastMatchEnd(hay, needle[0], fold);
+        return if (end > 0) end - 1 else null;
+    }
+    var at = hay.len - tail;
+    while (at != 0) {
+        at -|= scan_len;
+        const first = loadBytes(scan_len, hay[at..]);
+        const last = loadBytes(scan_len, hay[at + tail ..]);
+        var hits: ScanMask = @bitCast((first == @as(Scan, @splat(needle[0]))) &
+            (last == @as(Scan, @splat(needle[tail]))));
+        while (hits != 0) {
+            const lane = scan_len - 1 - @as(usize, @clz(hits));
+            const pos = at + lane;
+            if (tail == 1 or std.mem.eql(u8, hay[pos..][1..tail], needle[1..tail])) return pos;
+            hits &= (@as(ScanMask, 1) << @intCast(lane)) - 1;
+        }
+    }
+    return null;
+}
+
 fn locateCharacters(t: *const Term, hay: []const u8, comptime reverse: bool, positions: []u32) bool {
     var at: usize = if (reverse) hay.len else 0;
     var i: usize = if (reverse) t.len else 0;
     while (if (reverse) i > 0 else i < t.len) {
-        var start = if (reverse) i - 1 else i;
-        var end = if (reverse) i else i + 1;
-        if (reverse) {
-            while (t.continues(start)) start -= 1;
-        } else {
-            while (end < t.len and t.continues(end)) end += 1;
-        }
+        const start = if (reverse) t.previousCharacter(i) else i;
+        const end = if (reverse) i else t.nextCharacter(i);
         const n = end - start;
         const needle = t.chars[start..end];
         const pos = if (!reverse) found: {
@@ -429,15 +463,7 @@ fn locateCharacters(t: *const Term, hay: []const u8, comptime reverse: bool, pos
             if (t.eql(start, hay[at]) and std.mem.eql(u8, hay[at..][1..n], needle[1..])) break :found at;
             const skip = literal.first(hay[at + 1 ..], needle, t.fold[start] != 0) orelse return false;
             break :found at + 1 + skip;
-        } else if (n > 1)
-            std.mem.findLast(u8, hay[0..at], needle) orelse return false
-        else found: {
-            while (at > 0) {
-                at -= 1;
-                if (t.eql(start, hay[at])) break :found at;
-            }
-            return false;
-        };
+        } else lastCharacter(hay[0..at], needle, t.fold[start]) orelse return false;
         for (0..n) |offset| positions[start + offset] = @intCast(pos + offset);
         i = if (reverse) start else end;
         at = if (reverse) pos else pos + n;
@@ -737,6 +763,13 @@ pub const PrefixScores = struct {
 /// decay scan keeps with the gap penalty already applied.
 ///
 /// Asserts that the term has at least two characters.
+fn vectorScore(t: *const Term, span: *const Span, name_start: usize, s: *Scratch, dest: ?*PrefixScores) ?Scored {
+    return if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8))
+        scoreDp(u8, t, span, name_start, s, dest)
+    else
+        scoreDp(u16, t, span, name_start, s, dest);
+}
+
 fn scoreDp(
     comptime T: type,
     t: *const Term,
@@ -750,17 +783,17 @@ fn scoreDp(
     const start = span.first[0];
     const w = span.end - start;
     const last = t.len - 1;
-    _ = scoreRow(T, .first, t.chars[0], 0, w, 0, &rows[0], &rows[1], &s.folded, &s.bonus, null);
+    _ = scoreRow(T, .first, t.chars[0], false, 0, w, 0, &rows[0], &rows[1], &s.folded, &s.bonus, null);
     for (1..last) |i| {
         const from = span.first[i] - start;
         const cur, const prev = .{ &rows[i & 1], &rows[~i & 1] };
-        _ = scoreRow(T, .middle, t.chars[i], from, w, 0, cur, prev, &s.folded, &s.bonus, null) orelse return null;
+        _ = scoreRow(T, .middle, t.chars[i], t.continues(i), from, w, 0, cur, prev, &s.folded, &s.bonus, null) orelse return null;
     }
     const from = span.first[last] - start;
     const split = name_start -| start;
     const cur, const prev = .{ &rows[last & 1], &rows[~last & 1] };
-    if (dest) |d| return scoreRow(T, .save_last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus, d);
-    return scoreRow(T, .last, t.chars[last], from, w, split, cur, prev, &s.folded, &s.bonus, null);
+    if (dest) |d| return scoreRow(T, .save_last, t.chars[last], t.continues(last), from, w, split, cur, prev, &s.folded, &s.bonus, d);
+    return scoreRow(T, .last, t.chars[last], t.continues(last), from, w, split, cur, prev, &s.folded, &s.bonus, null);
 }
 
 const RowKind = enum { first, middle, last, save_last };
@@ -777,6 +810,7 @@ fn scoreRow(
     comptime T: type,
     comptime kind: RowKind,
     char: u8,
+    continuation: bool,
     from: usize,
     w: usize,
     split: usize,
@@ -830,10 +864,10 @@ fn scoreRow(
             const run_bonus = @select(T, fresh, bonus, inherited);
             // Lanes past the window hold stale values, so the sums wrap.
             const consec = @select(T, up != zero, up +% matched +% run_bonus, zero);
-            const gapped = (gap_source -| @as(V, @splat(gap_start))) +% matched +% bonus;
+            const gapped = if (continuation) zero else (gap_source -| @as(V, @splat(gap_start))) +% matched +% bonus;
             score = @select(T, eq, @max(consec, gapped), zero);
             const carried = @select(T, fresh, bonus, up_run);
-            if (kind == .middle or kind == .save_last) {
+            if (!continuation and (kind == .middle or kind == .save_last)) {
                 const competing = ((consec >= gapped) & (carried < bonus)) | ((consec < gapped) & (carried > bonus));
                 if (@reduce(.Or, eq & (up != zero) & competing)) {
                     if (kind == .middle) return null;
@@ -1004,6 +1038,9 @@ fn scoreTerm(
         return .{ .score = maxTermScore(t.len, max_bonus), .in_name = span.first[t.len - 1] >= name_start };
     }
     if (!end_known) findEnd(t, hay, span);
+    if (span.unique(t)) {
+        return .{ .score = scorePositions(hay, span.first[0..t.len]), .in_name = span.end > name_start };
+    }
     if (winningRunStart(t, hay, span)) |start| {
         return .{
             .score = scoreFrom(hay, start, span.first[1..t.len]),
@@ -1022,13 +1059,7 @@ fn scoreTerm(
     if (count_passes) s.scoring_passes += 1;
     if (previous.usable()) return previous.extend(prefix.?, t, hay, span, name_start);
     fillWindow(t, hay, span.first[0], span.end, s);
-    if (t.continuations == 0) {
-        const score = if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8))
-            scoreDp(u8, t, span, name_start, s, prefix)
-        else
-            scoreDp(u16, t, span, name_start, s, prefix);
-        if (score) |result| return result;
-    }
+    if (vectorScore(t, span, name_start, s, prefix)) |result| return result;
     return scoreRuns(t, span, name_start, s, null);
 }
 
@@ -1364,6 +1395,10 @@ fn locatedPositions(
     }
     findEnd(t, hay, span);
     if (mode != .reference) {
+        if (span.unique(t)) {
+            @memcpy(out, span.first[0..out.len]);
+            return scorePositions(hay, span.first[0..t.len]);
+        }
         if (winningRunStart(t, hay, span)) |start| {
             for (out, 0..) |*pos, i| pos.* = @intCast(start + i);
             return scoreFrom(hay, start, span.first[1..t.len]);
@@ -1374,6 +1409,12 @@ fn locatedPositions(
         return scorePositions(hay, positions);
     }
     fillWindow(t, hay, span.first[0], span.end, s);
+    if (mode == .first and t.continuations != 0 and span.first[0] == span.last[0]) {
+        if (vectorScore(t, span, 0, s, null)) |value| {
+            out[0] = span.first[0];
+            return value.score;
+        }
+    }
     return scoreRuns(t, span, 0, s, out).score;
 }
 
@@ -1936,6 +1977,41 @@ test "both scoring paths agree with exhaustive alignments" {
         try testing.expectEqual(n, m.positions(&q, &line, &pos));
         try testing.expectEqualSlices(u32, reference[0..n], pos[0..n]);
         try testing.expectEqual(reference[0], m.firstPosition(&q, &line));
+    }
+}
+
+test "Unicode scores and columns agree with scalar alignment" {
+    var prng: std.Random.DefaultPrng = .init(47231);
+    const rng = prng.random();
+    const pieces = [_][]const u8{ "é", "ê", "a", "A", "界", "畑", "😀", "😁", "_", "1", "/" };
+    var matcher: Matcher = .{};
+    var positions: [max_term_len]u32 = undefined;
+    for (0..2000) |_| {
+        var buffer: [384]u8 = undefined;
+        var text: [max_term_len]u8 = undefined;
+        var len: usize = 0;
+        var n: usize = 0;
+        for (0..rng.intRangeAtMost(usize, 8, 96)) |i| {
+            const piece = pieces[rng.uintLessThan(usize, pieces.len)];
+            @memcpy(buffer[len..][0..piece.len], piece);
+            len += piece.len;
+            if ((i == 1 or rng.uintLessThan(u8, 6) == 0) and n + piece.len <= text.len) {
+                @memcpy(text[n..][0..piece.len], piece);
+                n += piece.len;
+            }
+        }
+        const line = buffer[0..len];
+        var q = Query.parse(text[0..n]);
+        const expected = matcher.scoreReference(&q, line).?;
+        try testing.expectEqual(expected, matcher.score(&q, line).?);
+        _ = matcher.boundLocated(&q, line, lineMask(line));
+        try testing.expectEqual(expected, matcher.scoreLocated(&q, line, true));
+        q.content = true;
+        const base = termPositions(&q.terms[0], line, false, &matcher.scratch, positions[0..n], .reference).?;
+        var column: u32 = undefined;
+        try testing.expect(matcher.locate(&q, line));
+        try testing.expectEqual(base, matcher.scoreAndColumn(&q, line, &column));
+        try testing.expectEqual(positions[0], column);
     }
 }
 
