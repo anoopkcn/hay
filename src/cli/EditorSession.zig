@@ -408,10 +408,12 @@ fn loop(s: *EditorSession) !void {
 
 fn warmMasks(s: *EditorSession) void {
     const contents = &s.contents.?;
-    const chunks = contents.index.store.chunkSlice();
+    const store = &contents.index.store;
+    const chunks = store.chunkSlice();
     while (contents.next_mask < chunks.len) : (contents.next_mask += 1) {
         const chunk = chunks[contents.next_mask];
         const n = chunk.count.load(.acquire);
+        chunk.allocateMasks(store.gpa) catch return;
         while (chunk.masked < n) {
             if (s.canceled.load(.acquire) or s.input_closed.load(.acquire)) return;
             const end = @min(n, chunk.masked + 64);

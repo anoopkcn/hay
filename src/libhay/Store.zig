@@ -12,6 +12,7 @@ const Io = std.Io;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const literal = @import("literal.zig");
 const match = @import("match.zig");
 const threads = @import("threads.zig");
 
@@ -72,7 +73,7 @@ pub const Chunk = struct {
     /// How many lines have their mask computed. Search threads own this and
     /// `masks`, so that the reader thread does not pay for them.
     masked: u32 = 0,
-    masks: [max_lines]u64,
+    masks: ?*[max_lines]u64 = null,
     first_line: u64 = 0,
     retired: [max_lines / 64]u64 = @splat(0),
     index: ?*Index = null,
@@ -90,6 +91,7 @@ pub const Chunk = struct {
         pub fn intersect(index: *Index, chunk: *const Chunk, wanted: u64) [max_lines / 64]u64 {
             var result: [max_lines / 64]u64 = @splat(~@as(u64, 0));
             var remaining = wanted;
+            const masks = chunk.masks.?;
             while (remaining != 0) {
                 const available = remaining & index.ready;
                 const choices = if (available == 0) remaining else available;
@@ -99,7 +101,7 @@ pub const Chunk = struct {
                 if (index.ready & bit == 0) {
                     const mask: @Vector(64, u64) = @splat(bit);
                     for (words, 0..) |*word, i| {
-                        const values: @Vector(64, u64) = chunk.masks[i * 64 ..][0..64].*;
+                        const values: @Vector(64, u64) = masks[i * 64 ..][0..64].*;
                         word.* = @bitCast((values & mask) == mask);
                     }
                     index.ready |= bit;
@@ -124,7 +126,7 @@ pub const Chunk = struct {
     /// `slab`.
     fn create(gpa: Allocator, slab: [*]const u8, first_start: usize) Allocator.Error!*Chunk {
         const c = try gpa.create(Chunk);
-        c.* = .{ .slab = slab, .offsets = undefined, .masks = undefined };
+        c.* = .{ .slab = slab, .offsets = undefined };
         c.offsets[0] = @intCast(first_start);
         return c;
     }
@@ -148,14 +150,19 @@ pub const Chunk = struct {
         return c.offsets[count] - c.offsets[0];
     }
 
+    pub fn allocateMasks(c: *Chunk, gpa: Allocator) Allocator.Error!void {
+        if (c.masks == null) c.masks = try gpa.create([max_lines]u64);
+    }
+
     /// Computes the masks of the first `count` lines that lack one, and zeroes
     /// the rest of the last word of 64, since a search reads masks a word at
     /// a time. Assumes that no other thread uses the chunk's masks meanwhile.
     /// A search ensures that by giving each chunk to one worker.
     pub fn ensureMasks(c: *Chunk, count: u32) void {
         if (c.masked >= count) return;
-        for (c.masks[c.masked..count], c.masked..) |*mask, i| mask.* = match.lineMask(c.line(i));
-        @memset(c.masks[count..std.mem.alignForward(u32, count, 64)], 0);
+        const masks = c.masks.?;
+        for (masks[c.masked..count], c.masked..) |*mask, i| mask.* = match.lineMask(c.line(i));
+        @memset(masks[count..std.mem.alignForward(u32, count, 64)], 0);
         c.masked = count;
     }
 };
@@ -168,6 +175,7 @@ pub fn init(gpa: Allocator) Allocator.Error!Store {
 pub fn deinit(s: *Store) void {
     for (s.chunks[0..s.chunk_count.raw]) |c| {
         if (c.index) |index| s.gpa.destroy(index);
+        if (c.masks) |masks| s.gpa.destroy(masks);
         s.gpa.destroy(c);
     }
     for (s.slabs.items) |slab| page_allocator.free(slab);
@@ -335,8 +343,7 @@ const Newlines = struct {
             const block: Block = it.bytes[it.at..][0..block_len].*;
             const hits = block == @as(Block, @splat('\n'));
             it.at += block_len;
-            if (builtin.cpu.arch == .aarch64 and !@reduce(.Or, hits)) continue;
-            it.mask = @bitCast(hits);
+            it.mask = literal.mask64(hits);
         }
         const index = it.at - block_len + @ctz(it.mask);
         it.mask &= it.mask - 1;
@@ -673,12 +680,13 @@ test "lines are split and indexed" {
     try testing.expectEqualStrings("last", s.line(lineAt(0, 4)));
     // 18 characters and 5 newlines, the last of which the input lacked.
     try testing.expectEqual(18 + 5, s.chunks[0].byteCount(5));
+    try s.chunks[0].allocateMasks(testing.allocator);
     s.chunks[0].ensureMasks(4);
-    try testing.expectEqual(match.lineMask("gamma"), s.chunks[0].masks[3]);
+    try testing.expectEqual(match.lineMask("gamma"), s.chunks[0].masks.?[3]);
     s.chunks[0].ensureMasks(5);
-    try testing.expectEqual(match.lineMask("last"), s.chunks[0].masks[4]);
-    try testing.expectEqual(0, s.chunks[0].masks[5]);
-    try testing.expectEqual(0, s.chunks[0].masks[63]);
+    try testing.expectEqual(match.lineMask("last"), s.chunks[0].masks.?[4]);
+    try testing.expectEqual(0, s.chunks[0].masks.?[5]);
+    try testing.expectEqual(0, s.chunks[0].masks.?[63]);
 }
 
 test "the grep index intersects character masks like a scan of all lines" {
@@ -687,13 +695,14 @@ test "the grep index intersects character masks like a scan of all lines" {
     const data: [Chunk.max_lines]u8 = @splat('\n');
     _ = try s.appendFile(&data);
     const chunk = s.chunks[0];
+    try chunk.allocateMasks(testing.allocator);
     var random: std.Random.DefaultPrng = .init(91);
     var index: Chunk.Index = .{};
-    for (&chunk.masks) |*mask| mask.* = random.random().int(u64);
+    for (chunk.masks.?) |*mask| mask.* = random.random().int(u64);
     for (0..66) |n| {
         const wanted = if (n < 64) @as(u64, 1) << @intCast(n) else if (n == 64) @as(u64, 0) else @as(u64, 0x8000000000400002);
         const words = index.intersect(chunk, wanted);
-        for (chunk.masks, 0..) |mask, i| {
+        for (chunk.masks.?, 0..) |mask, i| {
             const found = words[i / 64] >> @intCast(i % 64) & 1 != 0;
             try testing.expectEqual(mask & wanted == wanted, found);
         }

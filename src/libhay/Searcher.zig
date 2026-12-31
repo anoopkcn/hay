@@ -140,6 +140,27 @@ pub const MatchSet = struct {
     }
 };
 
+const HitRange = struct {
+    min_score: u16 = std.math.maxInt(u16),
+    max_score: u16 = 0,
+    min_brev: u16 = std.math.maxInt(u16),
+    max_brev: u16 = 0,
+
+    inline fn add(r: *HitRange, hit: Hit) void {
+        r.min_score = @min(r.min_score, hit.score);
+        r.max_score = @max(r.max_score, hit.score);
+        r.min_brev = @min(r.min_brev, hit.brevity);
+        r.max_brev = @max(r.max_brev, hit.brevity);
+    }
+
+    fn merge(r: *HitRange, other: HitRange) void {
+        r.min_score = @min(r.min_score, other.min_score);
+        r.max_score = @max(r.max_score, other.max_score);
+        r.min_brev = @min(r.min_brev, other.min_brev);
+        r.max_brev = @max(r.max_brev, other.max_brev);
+    }
+};
+
 const Worker = struct {
     matcher: match.Matcher = .{},
     /// Hits found since the worker last moved its own to the job's. It does
@@ -147,6 +168,7 @@ const Worker = struct {
     batch: [Chunk.max_lines]Hit = undefined,
     batch_len: usize = 0,
     count: u64 = 0,
+    range: HitRange = .{},
     /// How the tighter bound did on the last lines it was tried on, and how
     /// many lines go without it because it ruled out too few of them.
     bound: struct {
@@ -298,6 +320,7 @@ pub fn search(
         s.chunk_starts.items[i] = total_lines;
         const n = chunk.count.load(.acquire);
         total_lines += n;
+        if (use_masks) try chunk.allocateMasks(s.store.gpa);
         if (query.content and use_masks and n == Chunk.max_lines and chunk.index == null) {
             chunk.index = try s.store.gpa.create(Chunk.Index);
             chunk.index.?.ready = 0;
@@ -359,6 +382,7 @@ pub fn search(
     for (workers) |*w| {
         w.batch_len = 0;
         w.count = 0;
+        w.range = .{};
         w.bound = .{};
     }
 
@@ -377,7 +401,7 @@ pub fn search(
     if (!query.isRanked()) {
         s.collect(out, limit, if (keep_hits) start else 0, if (keep_hits) saved_covered else 0);
     } else if (ordered and out.count != 0) {
-        try s.sortOrdered(out.matched[0..out.chunk_count], @intCast(out.count), query.history);
+        try s.sortOrdered(workers, out.matched[0..out.chunk_count], @intCast(out.count), query.history);
         rollback = false;
         return s.result.items;
     } else {
@@ -399,7 +423,9 @@ fn rankChunk(w: *Worker, chunk: *const Chunk, c: usize, q: *const match.Query) v
         const score = w.matcher.score(q, line) orelse continue;
         const bonus = if (q.history) recencyBonus(chunk.first_line + pos) else 0;
         const index: Store.LineIndex = .{ .chunk = @intCast(c), .pos = @intCast(pos) };
-        w.batch[w.batch_len] = .init(score + bonus, if (q.history) 0 else line.len, index);
+        const hit: Hit = .init(score + bonus, if (q.history) 0 else line.len, index);
+        w.range.add(hit);
+        w.batch[w.batch_len] = hit;
         w.batch_len += 1;
     }
 }
@@ -410,6 +436,7 @@ pub fn rankPipe(s: *Searcher, store: *Store, file: Io.File, q: *const match.Quer
     s.best.clearRetainingCapacity();
     s.chunk_starts.clearRetainingCapacity();
     const workers = s.workers[1..];
+    for (workers) |*w| w.range = .{};
     var pending: [pipe_workers - 1]?Io.Future(void) = @splat(null);
     defer for (&pending) |*task| {
         if (task.*) |*t| t.await(s.io);
@@ -443,7 +470,7 @@ pub fn rankPipe(s: *Searcher, store: *Store, file: Io.File, q: *const match.Quer
     const total = s.best.items.len;
     if (total == 0) return s.best.items;
     try s.chunk_starts.append(s.gpa, 0);
-    try s.sortOrdered(&.{@intCast(total)}, total, q.history);
+    try s.sortOrdered(workers, &.{@intCast(total)}, total, q.history);
     return s.result.items;
 }
 
@@ -649,7 +676,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         } else if (masked and candidates != 0 and (!narrow or @popCount(candidates) > 4)) {
             // One comparison per line rejects those that lack a query
             // character.
-            const masks: @Vector(64, u64) = chunk.masks[first..][0..64].*;
+            const masks: @Vector(64, u64) = chunk.masks.?[first..][0..64].*;
             candidates &= @bitCast((masks & wanted) == wanted);
         }
 
@@ -682,7 +709,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
             var bounded = false;
             if (floor != 0) {
                 // Without its mask, a line is taken to have every character.
-                const mask = if (job.use_masks) chunk.masks[pos] else ~@as(u64, 0);
+                const mask = if (job.use_masks) chunk.masks.?[pos] else ~@as(u64, 0);
                 const bound = match.upperBound(job.query, line, mask) + bonus;
                 if (Hit.better(job.store, @bitCast(floor), Hit.init(bound, len, index))) continue;
                 // That bound is the same for most lines, so it rules a line
@@ -722,6 +749,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
                 w.matcher.scoreLocated(job.query, line, bounded);
             const hit: Hit = .init(score + bonus, len, index);
             if (floor != 0 and Hit.better(job.store, @bitCast(floor), hit)) continue;
+            if (job.ordered) w.range.add(hit);
             batch[w.batch_len] = hit;
             w.batch_len += 1;
         }
@@ -749,9 +777,6 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
     }
 }
 
-/// How many values a hit's score has, and its brevity.
-const value_count = 1 << 16;
-
 comptime {
     assert(@bitSizeOf(@FieldType(Hit, "score")) == 16);
     assert(@bitSizeOf(@FieldType(Hit, "brevity")) == 16);
@@ -770,8 +795,16 @@ fn startsFromCounts(counts: []u32) void {
     }
 }
 
-fn sortOrdered(s: *Searcher, matched: []const u32, total: usize, history: bool) Allocator.Error!void {
-    // The hits of the search before are not needed any more.
+fn ensureCounts(s: *Searcher, needed: usize) Allocator.Error![]u32 {
+    if (s.counts.len < needed) {
+        s.gpa.free(s.counts);
+        s.counts = &.{};
+        s.counts = try s.gpa.alloc(u32, needed);
+    }
+    return s.counts[0..needed];
+}
+
+fn sortOrdered(s: *Searcher, workers: []const Worker, matched: []const u32, total: usize, history: bool) Allocator.Error!void {
     try s.result.resize(s.gpa, total);
     const first_pass = s.result.items;
     if (total <= 1024) {
@@ -784,37 +817,63 @@ fn sortOrdered(s: *Searcher, matched: []const u32, total: usize, history: bool) 
         std.mem.sortUnstable(Hit, first_pass, s.store, Hit.better);
         return;
     }
-    if (s.counts.len == 0) s.counts = try s.gpa.alloc(u32, 2 * value_count);
+    var range: HitRange = .{};
+    for (workers) |*w| range.merge(w.range);
+    const score_span = @as(usize, range.max_score) - range.min_score + 1;
+    const brev_span = @as(usize, range.max_brev) - range.min_brev + 1;
+    const combined_limit = 16384;
+    if (!history and range.min_brev > 0 and score_span * brev_span <= combined_limit) {
+        const counts = try s.ensureCounts(score_span * brev_span);
+        @memset(counts, 0);
+        for (matched, 0..) |n, c| {
+            const place = s.best.items.ptr[s.chunk_starts.items[c]..];
+            for (place[0..n]) |hit| {
+                counts[@as(usize, hit.score - range.min_score) * brev_span + (hit.brevity - range.min_brev)] += 1;
+            }
+        }
+        startsFromCounts(counts);
+        for (matched, 0..) |n, c| {
+            const place = s.best.items.ptr[s.chunk_starts.items[c]..];
+            for (place[0..n]) |hit| {
+                const at = &counts[@as(usize, hit.score - range.min_score) * brev_span + (hit.brevity - range.min_brev)];
+                first_pass[at.*] = hit;
+                at.* += 1;
+            }
+        }
+        return;
+    }
+
+    const needed = if (history) score_span else score_span + brev_span;
+    const buf = try s.ensureCounts(needed);
     const by_score = s.best.allocatedSlice()[0..total];
-    const scores = s.counts[0..value_count];
-    const brevities = s.counts[value_count..];
+    const scores = buf[0..score_span];
+    const brevities = if (history) buf[0..0] else buf[score_span..needed];
     @memset(scores, 0);
     if (!history) @memset(brevities, 0);
 
     for (matched, 0..) |n, c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
         for (place[0..n]) |hit| {
-            scores[hit.score] += 1;
-            if (!history) brevities[hit.brevity] += 1;
+            scores[hit.score - range.min_score] += 1;
+            if (!history) brevities[hit.brevity - range.min_brev] += 1;
         }
     }
     startsFromCounts(scores);
     if (!history) startsFromCounts(brevities);
-    const first_long = if (history) total else brevities[0];
+    const first_long = if (history or range.min_brev > 0) total else brevities[0];
     for (matched, 0..) |n, c| {
         const place = s.best.items.ptr[s.chunk_starts.items[c]..];
         for (place[0..n]) |hit| {
-            const at = if (history) &scores[hit.score] else &brevities[hit.brevity];
+            const at = if (history) &scores[hit.score - range.min_score] else &brevities[hit.brevity - range.min_brev];
             first_pass[at.*] = hit;
             at.* += 1;
         }
     }
     if (history) return;
-    std.mem.sortUnstable(Hit, first_pass[first_long..], s.store, Hit.better);
-    // The chunks' places are free now, and the sorted hits go to their front.
+    if (first_long < total) std.mem.sortUnstable(Hit, first_pass[first_long..], s.store, Hit.better);
     for (first_pass) |hit| {
-        by_score[scores[hit.score]] = hit;
-        scores[hit.score] += 1;
+        by_score[scores[hit.score - range.min_score]] = hit;
+        scores[hit.score - range.min_score] += 1;
     }
     s.best.items.len = total;
     std.mem.swap(std.ArrayList(Hit), &s.best, &s.result);
@@ -1258,7 +1317,7 @@ test "a published empty chunk cannot carry stale matches into the first search" 
     defer bed.deinit();
     const buf = try bed.store.writable();
     const c = try testing.allocator.create(Chunk);
-    c.* = .{ .slab = buf.ptr, .offsets = undefined, .masks = undefined };
+    c.* = .{ .slab = buf.ptr, .offsets = undefined };
     c.offsets[0] = 0;
     bed.store.chunks[0] = c;
     bed.store.open = c;
