@@ -200,6 +200,8 @@ hay -z 'zig std mem' | head
 
 A session reads its queries from stdin, so omit the query and `--picker`. Plain path sessions default to literal matching. Use `-z` for fuzzy matching, `-e` for a regular expression and `-i` to ignore ASCII case.
 
+In a JSON grep session, Hay caches file contents up to the `--grep-memory` budget. It rereads files outside that budget from disk when searching them, even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
+
 ### File sessions with a fixed list
 
 Start `hay --in ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.

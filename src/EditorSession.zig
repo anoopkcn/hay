@@ -408,7 +408,7 @@ fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const 
     }
     if (buffer.writer.end == 0 or s.canceled.load(.acquire)) return;
     try s.reply(cmd.id, done, buffer.writer.buffered());
-    if (done and buffer.writer.end <= 1 << 20) {
+    if (done and buffer.writer.end <= 1 << 20 and (!query.content or s.contents.?.grep.overflow.count() == 0)) {
         const slot = &index.recent[index.next];
         slot.free(s.gpa);
         slot.query = try s.gpa.dupe(u8, text);

@@ -745,6 +745,22 @@ class Cli(unittest.TestCase):
                         if child.poll() is None:
                             child.kill()
 
+    def test_grep_rereads_files_outside_the_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            path.write_text("before\n")
+            with self.session("-sj", "-m", "0", cwd=tmp) as child:
+                def search(seq, query, limit=128):
+                    page = self.session_pages(child, seq, query, mode="grep", literal=True, limit=limit)[-1]
+                    return [hit["text"] for hit in page["results"]]
+
+                self.assertEqual(search(1, "before"), ["before"])
+                self.assertEqual(search(2, "after"), [])
+                path.write_text("after\n")
+                self.assertEqual(search(3, "after", limit=1), ["after"])
+                self.assertEqual(search(4, "before"), [])
+                self.assertEqual(search(5, "after"), ["after"])
+
     def test_grep_skips_files_replaced_by_named_pipes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "data"
