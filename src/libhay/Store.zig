@@ -80,6 +80,7 @@ pub const Chunk = struct {
     index: ?*Index = null,
     gram_index: ?*Grams = null,
     grams_ready: bool = false,
+    structures: Grams.Structures = .{},
     gram_scans: u8 = 0,
     gram: struct {
         key: u32 = 0,

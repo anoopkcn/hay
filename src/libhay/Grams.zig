@@ -2,6 +2,7 @@ const Grams = @This();
 const std = @import("std");
 const Query = @import("match.zig").Query;
 const Chunk = @import("Store.zig").Chunk;
+const Filter = @import("RegexFilter.zig");
 
 pub const block_lines = 64;
 pub const all: u64 = std.math.maxInt(u64);
@@ -76,10 +77,39 @@ pub fn useful(query: *const Query) bool {
     return re.filter.count != 0 and re.filter.probes[0].len >= 2;
 }
 
+fn selective(blocks: u64) bool {
+    return @popCount(blocks) <= 48;
+}
+
 pub fn select(table: *const Grams, query: *const Query) u64 {
     const blocks = required(table, query);
-    return if (@popCount(blocks) > 48) all else blocks;
+    return if (selective(blocks)) blocks else all;
 }
+
+pub const Structures = struct {
+    const Entry = struct { shape: Filter.Structure, blocks: u64 };
+    entries: [4]Entry = undefined,
+    len: u8 = 0,
+    next: u2 = 0,
+
+    pub fn select(cache: *const Structures, filter: *const Filter) u64 {
+        var blocks = all;
+        for (filter.structures()) |option| {
+            const shape = option orelse continue;
+            for (cache.entries[0..cache.len]) |*entry| {
+                if (std.meta.eql(entry.shape, shape)) blocks &= entry.blocks;
+            }
+        }
+        return blocks;
+    }
+
+    pub fn remember(cache: *Structures, shape: Filter.Structure, blocks: u64) void {
+        if (!selective(blocks)) return;
+        cache.entries[cache.next] = .{ .shape = shape, .blocks = blocks };
+        cache.next +%= 1;
+        cache.len = @min(cache.len + 1, cache.entries.len);
+    }
+};
 
 pub fn required(table: anytype, query: *const Query) u64 {
     if (query.literal_text) |text| return candidates(table, text, query.ignore_case);
@@ -102,6 +132,25 @@ pub fn nextRun(remaining: *u64, count: usize) ?struct { usize, usize } {
     const end = first + @ctz(~(remaining.* >> @intCast(first)));
     remaining.* &= if (end == 64) 0 else all << @intCast(end);
     return .{ first * block_lines, @min(count, end * block_lines) };
+}
+
+test "a dense scan leaves the four saved structures intact" {
+    var cache: Structures = .{};
+    var filter: Filter = .{ .spaced = .{ .first_bytes = .{'a'}, .last_bytes = .{'b'}, .distance = 2, .fold = false } };
+    for (2..6) |distance| {
+        var spaced = filter.spaced.?;
+        spaced.distance = @intCast(distance);
+        cache.remember(.{ .spaced = spaced }, distance);
+    }
+    const run: @import("ClassRun.zig") = .{ .kind = .digit, .len = 3 };
+    cache.remember(.{ .class_run = run }, all);
+    try std.testing.expectEqual(2, cache.select(&filter));
+    cache.remember(.{ .class_run = run }, 0);
+    try std.testing.expectEqual(all, cache.select(&filter));
+    filter.spaced.?.distance = 3;
+    try std.testing.expectEqual(3, cache.select(&filter));
+    filter.class_run = run;
+    try std.testing.expectEqual(0, cache.select(&filter));
 }
 
 test "the last pair of a block and all case variants survive the shared lookup" {

@@ -175,7 +175,8 @@ fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
 const bytes_per_line = @sizeOf(u32) + 2 * @sizeOf(u64);
 
 fn cacheCost(data: []const u8, count: u64) usize {
-    return data.len + bytes_per_line * count;
+    const structures = std.math.divCeil(usize, count * @sizeOf(Store.Grams.Structures), Store.Chunk.max_lines) catch unreachable;
+    return data.len + bytes_per_line * count + structures;
 }
 
 fn retire(g: *Grep, file: *File) void {

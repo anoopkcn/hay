@@ -604,7 +604,7 @@ const Candidates = struct {
     exact: bool = false,
 };
 
-fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usize, count: u32, blocks: u64) ?Candidates {
+fn scanCandidates(scan: *Scan, job: *const Job, chunk: *Chunk, first: usize, count: u32, blocks: u64) ?Candidates {
     if (first == count) return null;
     var sample = blocks;
     const from_line, const to_line = Grams.nextRun(&sample, count) orelse return null;
@@ -635,6 +635,12 @@ fn scanCandidates(scan: *Scan, job: *const Job, chunk: *const Chunk, first: usiz
             i += 1;
         }
     }
+    if (first == 0 and count == Chunk.max_lines and blocks == Grams.all) {
+        if (probe) |p| if (p.* == .structure) {
+            const rows: @Vector(64, u64) = words;
+            chunk.structures.remember(p.structure, @bitCast(rows != @as(@Vector(64, u64), @splat(0))));
+        };
+    }
     return .{ .words = words, .exact = probe == null };
 }
 
@@ -658,7 +664,10 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
     }
     const narrow = job.query.content and known_count == count;
     const grams = if (!ranked and known_count == 0) chunk.ensureGrams() else null;
-    const blocks = if (grams) |table| table.select(job.query) else Grams.all;
+    var blocks = if (grams) |table| table.select(job.query) else Grams.all;
+    if (!ranked and known_count == 0 and count == Chunk.max_lines) {
+        if (job.query.regex) |re| blocks &= chunk.structures.select(&re.filter);
+    }
     if (blocks == 0) {
         job.out.bits[c] = @splat(0);
         job.out.matched[c] = 0;
@@ -1420,6 +1429,81 @@ test "history sorting keeps equal scores in input order across chunks" {
     try testing.expectEqual(0, (try bed.run("missing", null, &set, 10000)).len);
     const plain = try bed.run("abc", null, &set, 10000);
     try testing.expectEqual(1, plain[0].line().pos);
+}
+
+test "a structural index learns candidate blocks before exact verification" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    for (0..Chunk.max_lines + 2) |i| try bed.store.append(switch (i) {
+        63, 4095 => "2026-01-03\n",
+        64, 4096 => "X-12-34\n",
+        else => "field-value\n",
+    });
+    const options: match.Options = .{ .content = true, .kind = .regex };
+    var program: match.Regex = undefined;
+    const date = try options.parse("\\d{2}-\\d{2}-\\d{2}", &program);
+    const run = program.filter.short_run.?;
+    _ = try bed.searcher.search(&date, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(2, set.count);
+    const chunks = bed.store.chunkSlice();
+    try testing.expectEqual(3 | (@as(u64, 1) << 63), chunks[0].structures.select(&program.filter));
+    try testing.expectEqual(Grams.all, chunks[1].structures.select(&program.filter));
+    bed.store.retire(63, 1);
+    try bed.store.append("2025-12-31\n");
+    const suffix = try options.parse("-\\d{2}-\\d{2}", &program);
+    try testing.expectEqualDeep(run, program.filter.short_run.?);
+    _ = try bed.searcher.search(&suffix, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(4, set.count);
+    const time = try options.parse(":\\d{2}:", &program);
+    _ = try bed.searcher.search(&time, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(0, set.count);
+    try testing.expectEqual(Grams.all, chunks[1].structures.select(&program.filter));
+}
+
+test "spaced probes learn only from complete scans and keep folding and distance separate" {
+    var bed: TestBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    var set: MatchSet = .{};
+    defer set.deinit(testing.allocator);
+    for (0..Chunk.max_lines) |i| try bed.store.append(switch (i) {
+        0 => "a12b marker\n",
+        1...63 => "a----b marker\n",
+        64 => "A12B\n",
+        128 => "a123b\n",
+        192 => "aXXb\n",
+        else => "a----b\n",
+    });
+    const chunk = bed.store.chunkSlice()[0];
+    chunk.reserveGrams(testing.allocator, Chunk.max_lines);
+    var program: match.Regex = undefined;
+    const options: match.Options = .{ .content = true, .kind = .regex };
+    const narrow = try options.parse("a[0-9]{2}b.*marker", &program);
+    try testing.expectEqual(1, chunk.ensureGrams().?.select(&narrow));
+    _ = try bed.searcher.search(&narrow, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(1, set.count);
+    try testing.expectEqual(Grams.all, chunk.structures.select(&program.filter));
+
+    const digits = try options.parse("a[0-9]{2}b", &program);
+    _ = try bed.searcher.search(&digits, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(1, set.count);
+    try testing.expectEqual(0b1001, chunk.structures.select(&program.filter));
+    const letters = try options.parse("a[A-Z]{2}b", &program);
+    try testing.expectEqual(0b1001, chunk.structures.select(&program.filter));
+    _ = try bed.searcher.search(&letters, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(1, set.count);
+
+    const folded = try options.parse("(?i)a[0-9]{2}b", &program);
+    try testing.expectEqual(Grams.all, chunk.structures.select(&program.filter));
+    _ = try bed.searcher.search(&folded, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(2, set.count);
+    const wider = try options.parse("a[0-9]{3}b", &program);
+    try testing.expectEqual(Grams.all, chunk.structures.select(&program.filter));
+    _ = try bed.searcher.search(&wider, null, &set, 20, false, &bed.canceled);
+    try testing.expectEqual(1, set.count);
 }
 
 test "cached fragments match individual lines across alternatives, case changes, appends and retired rows" {
