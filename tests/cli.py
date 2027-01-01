@@ -932,6 +932,8 @@ class Cli(unittest.TestCase):
             page = json.loads(line)
             if seq is not None:
                 self.assertEqual(page["id"], seq)
+            if not page["done"]:
+                self.assertNotIn("total", page)
             yield page
             if seq is not None and page["done"]:
                 self.assertFalse(pending)
@@ -980,6 +982,74 @@ class Cli(unittest.TestCase):
                 self.assertEqual([r["path"] for r in send(5, "grep", "other", refresh=True)], ["gamma"])
                 self.assertEqual(send(6, "files", ""), ["gamma"])
                 self.assertEqual(send(7, "grep", "changed"), [])
+
+    def test_session_pages_cover_every_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(20):
+                (root / f"part{i}").write_text("".join(f"{'pad ' * (n % 7)}needle {i} {n}\n" for n in range(20)))
+            for i in range(280):
+                (root / f"needle{i}").touch()
+            with self.session("-g", ".", "-sj", cwd=root) as child:
+                seq = 0
+
+                def send(query, **options):
+                    nonlocal seq
+                    seq += 1
+                    return self.session_pages(child, seq, query, **options)[-1]
+
+                def key(row):
+                    return row if isinstance(row, str) else (row["path"], row["line"])
+
+                for mode, query, kind, count in (
+                    ("files", "", {}, 300), ("files", "needle", {"literal": True}, 280),
+                    ("files", "ndl", {}, 280), ("files", "needle[0-9]$", {"regex": True}, 10),
+                    ("grep", "needle", {"literal": True}, 400), ("grep", "ndl", {}, 400),
+                    ("grep", "needle 1[0-9] ", {"regex": True}, 200),
+                ):
+                    with self.subTest(mode=mode, query=query):
+                        options = dict(kind, mode=mode)
+                        rows = []
+                        while len(rows) < count:
+                            page = send(query, offset=len(rows), **options)
+                            self.assertEqual(page["total"], count)
+                            self.assertEqual(len(page["results"]), min(128, count - len(rows)))
+                            rows += map(key, page["results"])
+                        self.assertEqual(len(set(rows)), count)
+                        end = send(query, offset=count, **options)
+                        self.assertEqual((end["results"], end["total"]), ([], count))
+                        small = send(query, offset=3, limit=5, **options)["results"]
+                        self.assertEqual([key(row) for row in small], rows[3:8])
+                        first = send(query, **options)["results"]
+                        self.assertEqual([key(row) for row in first], rows[:128])
+                self.assertEqual(send("absent", mode="grep", literal=True)["total"], 0)
+                self.assertEqual(send("", mode="grep")["total"], 0)
+                self.assertIn("offset", send("needle", offset=-1)["error"])
+                self.assertEqual(send("needle", offset=2**63 - 1)["results"], [])
+
+    def test_session_grep_paging_requires_a_full_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "small").write_text("needle\n" * 300)
+            extra = root / "extra"
+            extra.write_text("row\n" * 50000 + "uncached\n")
+            for memory in (0, 1):
+                with self.subTest(memory=memory), self.session("-sj", "-m", str(memory), cwd=root) as child:
+                    def send(seq, query, **options):
+                        return self.session_pages(child, seq, query, mode="grep", literal=True, **options)
+
+                    pages = send(1, "needle", offset=128)
+                    self.assertEqual(len(pages), 1)
+                    self.assertIn("offset", pages[0]["error"])
+                    for seq, (query, count) in enumerate((("needle", 128), ("uncached", 1), ("", 0)), 2):
+                        page = send(seq, query, offset=0)[-1]
+                        self.assertNotIn("total", page)
+                        self.assertEqual(len(page["results"]), count)
+                    self.assertIn("offset", send(5, "", offset=1)[-1]["error"])
+                    if memory:
+                        extra.unlink()
+                        page = send(6, "needle", offset=256, refresh=True)[-1]
+                        self.assertEqual((len(page["results"]), page["total"]), (44, 300))
 
     def test_session_mode_errors_keep_the_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1051,13 +1121,13 @@ class Cli(unittest.TestCase):
             with subprocess.Popen([hay, "-sj", "-g", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                 try:
                     first = self.session_pages(child, 1, "alpha")
-                    self.assertEqual(first, [dict(id=1, done=True, results=[old.name])])
+                    self.assertEqual(first, [dict(id=1, done=True, total=1, results=[old.name])])
                     old.rename(root / "alpha-two")
                     (root / ".gitignore").write_text("alpha-two\n")
                     self.assertEqual(self.session_pages(child, 2, "alpha")[0]["results"], [old.name])
                     self.assertEqual(self.session_pages(child, 3, "alpha", refresh=True), [
                         dict(id=3, done=False, results=[old.name]),
-                        dict(id=3, done=True, results=["alpha-hidden"]),
+                        dict(id=3, done=True, total=1, results=["alpha-hidden"]),
                     ])
                     self.assertEqual(self.session_pages(child, 4, "alpha")[0]["results"], ["alpha-hidden"])
                     self.assertIn("error", self.session_pages(child, 5, "a", limit=0)[0])
@@ -1083,7 +1153,7 @@ class Cli(unittest.TestCase):
             requests.append(dict(id=200, query="src mr"))
             output = subprocess.check_output([hay, "--session", "--json", "--hidden", "-g", "src"], cwd=root,
                                              input=b"".join(json.dumps(r).encode() + b"\n" for r in requests), timeout=5)
-            self.assertEqual(json.loads(output.splitlines()[-1]), dict(id=200, done=True, results=["src/.more"]))
+            self.assertEqual(json.loads(output.splitlines()[-1]), dict(id=200, done=True, total=1, results=["src/.more"]))
 
     def test_grep_session(self):
         for memory in (0, 1, 2):
