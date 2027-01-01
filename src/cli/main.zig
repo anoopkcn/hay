@@ -546,6 +546,7 @@ fn onLostInput(_: posix.SIG) callconv(.c) void {
 
 const LineFilter = struct {
     const read_size = 64 * 1024;
+    const file_read_size = 256 * 1024;
 
     thread_limit: ?usize = null,
 
@@ -796,8 +797,9 @@ const LineFilter = struct {
         var input: std.ArrayList(u8) = .empty;
         defer input.deinit(gpa);
         while (true) {
-            try input.ensureUnusedCapacity(gpa, read_size);
-            const buffer = input.unusedCapacitySlice()[0..read_size];
+            const wanted: usize = if (size != null) file_read_size else read_size;
+            try input.ensureUnusedCapacity(gpa, wanted);
+            const buffer = input.unusedCapacitySlice()[0..wanted];
             const n = Io.File.stdin().readStreaming(io, &.{buffer}) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => |e| return e,
