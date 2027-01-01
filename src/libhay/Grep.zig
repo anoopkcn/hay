@@ -18,6 +18,7 @@ pub const Options = struct {
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
     oversized: ?*std.atomic.Value(usize) = null,
+    any_encoding: bool = false,
 
     pub fn setLimits(options: *Options, max_file_size: ?u32, memory_mib: ?u32) void {
         if (max_file_size) |size| options.max_file_size = size;
@@ -280,6 +281,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .cache = if (@TypeOf(sink) == *Grep) sink else if (Pool.scoring) sink.cache else null,
         .max_size = max_size,
         .oversized = options.oversized,
+        .any_encoding = options.any_encoding,
         .source = source,
         .canceled = canceled,
     };
@@ -323,6 +325,7 @@ fn Readers(comptime Sink: type) type {
         cache: ?*Grep,
         max_size: usize,
         oversized: ?*std.atomic.Value(usize),
+        any_encoding: bool,
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
@@ -482,24 +485,21 @@ fn Readers(comptime Sink: type) type {
                 const lookback = if (p.allowance > 0) @min(start, 512) else 0;
                 const input = try worker.readRange(p.pool, p.file, start - lookback, @min(start + len + 3, p.len));
                 const bytes = input[lookback..];
-                const first = if (i == 0) 0 else continuations(bytes);
-                const last = len + continuations(bytes[len..]);
-                const info = if (first > 3) null else text.inspect(bytes[first..last], true);
-                if (info == null) {
+                const info = p.pool.inspectPiece(bytes, len, i == 0) orelse {
                     p.stopped.store(true, .monotonic);
                     return;
-                }
+                };
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
                 if (end == 0) return;
                 const piece = &p.items[i];
                 piece.end = start + end;
-                piece.lines = info.?.lines;
+                piece.lines = info.lines;
                 if (p.allowance == 0) return;
                 const head = literal.afterLastNewline(input[0..lookback]);
                 if (start != 0 and head == 0) return;
                 var buffer = std.ArrayList(u8).initBuffer(input.ptr[head..worker.buffer.capacity]);
                 buffer.items.len = lookback + end - head;
-                const cr = info.?.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
+                const cr = info.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
                 piece.saved = try p.collect(&worker.state, &buffer, cr);
             }
 
@@ -561,7 +561,7 @@ fn Readers(comptime Sink: type) type {
                     return sink.flush(&worker.state);
                 }
                 _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
-                try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines);
+                try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines, p.pool.any_encoding);
             }
         };
 
@@ -602,10 +602,6 @@ fn Readers(comptime Sink: type) type {
                     const end = @min(job.buf.len, start + chunk_size);
                     const piece = job.buf[start..end];
                     const first = if (i == 0) 0 else Pieces.continuations(piece);
-                    if (first > 3) {
-                        job.invalid.store(true, .monotonic);
-                        continue;
-                    }
                     var last = piece.len;
                     if (end < job.buf.len and last > first and piece[last - 1] >= 0x80) {
                         var back: usize = 0;
@@ -615,7 +611,8 @@ fn Readers(comptime Sink: type) type {
                         }
                         if (last > first and piece[last - 1] >= 0xc0) last -= 1;
                     }
-                    const info = text.inspect(piece[first..last], true) orelse {
+                    const valid = if (first > 3) null else text.inspect(piece[first..last], true);
+                    const info = valid orelse job.pool.inspectBytes(piece, true) orelse {
                         job.invalid.store(true, .monotonic);
                         continue;
                     };
@@ -691,9 +688,7 @@ fn Readers(comptime Sink: type) type {
                 var lines: u64 = seams[0].lines;
                 for (1..count) |i| {
                     const seam = buf[seams[i - 1].last..seams[i].first];
-                    if (seam.len != 0) {
-                        if (std.mem.findScalar(u8, seam, 0) != null or !std.unicode.utf8ValidateSlice(seam)) return null;
-                    }
+                    if (!pool.any_encoding and !std.unicode.utf8ValidateSlice(seam)) return null;
                     lines += seams[i].lines;
                 }
                 const cr = job.has_cr.load(.monotonic);
@@ -760,18 +755,15 @@ fn Readers(comptime Sink: type) type {
                 const lookback = @min(start, 512);
                 const input = try worker.readRange(p.pool, p.file, start - lookback, @min(start + len + 3, p.len));
                 const bytes = input[lookback..];
-                const first = if (i == 0) 0 else Pieces.continuations(bytes);
-                const last = len + Pieces.continuations(bytes[len..]);
-                const info = if (first > 3) null else text.inspect(bytes[first..last], true);
-                if (info == null) {
+                const info = p.pool.inspectPiece(bytes, len, i == 0) orelse {
                     p.invalid.store(true, .monotonic);
                     return;
-                }
+                };
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
                 if (end == 0) return;
                 const piece = &p.items[i];
                 piece.end = start + end;
-                piece.lines = info.?.lines;
+                piece.lines = info.lines;
                 if (i > p.stop_search.load(.monotonic)) return;
                 const head = literal.afterLastNewline(input[0..lookback]);
                 if (start != 0 and head == 0) {
@@ -781,7 +773,7 @@ fn Readers(comptime Sink: type) type {
                 var buffer = std.ArrayList(u8).initBuffer(input.ptr[head..worker.buffer.capacity]);
                 buffer.items.len = lookback + end - head;
                 const raw_len = buffer.items.len;
-                const cr = info.?.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
+                const cr = info.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
                 const sink = p.pool.sink;
                 const state = &worker.state;
                 var lines: match.Regex.Filter.Lines = if (sink.query.literal_text) |lit|
@@ -958,6 +950,17 @@ fn Readers(comptime Sink: type) type {
             return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
         }
 
+        fn inspectBytes(pool: *const Pool, bytes: []const u8, comptime numbered: bool) ?text.Info {
+            return if (pool.any_encoding) text.inspectBytes(bytes, numbered) else null;
+        }
+
+        fn inspectPiece(pool: *const Pool, bytes: []const u8, len: usize, first_piece: bool) ?text.Info {
+            const first = if (first_piece) 0 else Pieces.continuations(bytes);
+            const last = len + Pieces.continuations(bytes[len..]);
+            const valid = if (first > 3) null else text.inspect(bytes[first..last], true);
+            return valid orelse pool.inspectBytes(bytes[0..len], true);
+        }
+
         fn isBinary(bytes: []const u8) bool {
             return std.mem.findScalar(u8, bytes, 0) != null;
         }
@@ -1044,9 +1047,9 @@ fn Readers(comptime Sink: type) type {
             }
             readExact(io, file, buffer.items[probed..], probed) catch |err| return pool.readFailed(err);
             if (os == .linux and filtering) worker.files_for_expansion +|= 1;
-            if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
+            if (filtering) return pool.sink.consume(state, path, buffer, .file, 0, pool.any_encoding);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
-            const info = text.inspect(buffer.items, false) orelse return;
+            const info = text.inspect(buffer.items, false) orelse pool.inspectBytes(buffer.items, false) orelse return;
             const data = text.normalize(buffer, info.cr);
             if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;
             if (scoring and score) try pool.sink.scoreFile(state, path, data);
@@ -1116,6 +1119,7 @@ pub fn Filter(comptime Output: type) type {
             buffer: *std.ArrayList(u8),
             comptime input: enum { file, validated_piece },
             preceding_lines: usize,
+            any_encoding: bool,
         ) !void {
             const bytes = buffer.items;
             var lines = state.candidates(s.query, text.normalize(buffer, false));
@@ -1125,7 +1129,10 @@ pub fn Filter(comptime Output: type) type {
                 next = lines.nextNumbered() orelse return;
             }
             const cr = switch (input) {
-                .file => (text.inspect(bytes, false) orelse return).cr,
+                .file => file: {
+                    const info = text.inspect(bytes, false) orelse if (any_encoding) text.inspectBytes(bytes, false) else null;
+                    break :file (info orelse return).cr;
+                },
                 .validated_piece => std.mem.findScalar(u8, bytes, '\r') != null,
             };
             const trim_cr_until = if (cr and lines.matcher == null) bytes.len else 0;

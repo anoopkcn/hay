@@ -137,6 +137,8 @@ If Hay cannot read a file you select with `--in`, it reports the error and exits
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.
 
+Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. Hay treats a file with a NUL byte as binary and skips it, which includes most UTF-16 text. JSON sessions only search files that are valid UTF-8.
+
 In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules. Use `-I` to skip those rules and `.gitignore` files.
 
 Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.

@@ -111,6 +111,14 @@ pub fn inspect(bytes: []const u8, comptime numbered: bool) ?Info {
     return info;
 }
 
+pub fn inspectBytes(bytes: []const u8, comptime numbered: bool) ?Info {
+    if (std.mem.findScalar(u8, bytes, 0) != null) return null;
+    return .{
+        .cr = std.mem.findScalar(u8, bytes, '\r') != null,
+        .lines = if (numbered) std.mem.countScalar(u8, bytes, '\n') else 0,
+    };
+}
+
 pub fn normalize(buffer: *std.ArrayList(u8), cr: bool) []const u8 {
     if (cr) {
         const bytes = buffer.items;

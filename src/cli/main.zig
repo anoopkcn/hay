@@ -411,6 +411,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
     const text = options.query orelse "";
     var program: match.Regex = undefined;
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
+    config.any_encoding = true;
     if (options.command == .print and options.max_file_size == null) config.oversized = &skipped.oversized;
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout, skipped);

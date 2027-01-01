@@ -334,8 +334,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "text").write_bytes(b"skip\r\nneedle\r\nneedle\r\r\nother\nneedle\r")
-            for name, bad in [("binary", b"\0"), ("truncated", b"\xc3")]:
-                (root / name).write_bytes(b"needle\r\n" + b"other\n" * 10000 + bad)
+            (root / "binary").write_bytes(b"needle\r\n" + b"other\n" * 10000 + b"\0")
             rows = [b"text:2:1:needle", b"text:3:1:needle\r", b"text:5:1:needle\r"]
             for args, expected in [
                 (["needle"], rows),
@@ -348,6 +347,43 @@ class Cli(unittest.TestCase):
                 with self.subTest(args=args):
                     output = subprocess.check_output([hay, "--in", ".", *args], cwd=root, timeout=5)
                     self.assertEqual(output, b"\n".join(expected) + b"\n")
+
+    def test_search_files_that_are_not_valid_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "latin1").write_bytes(b"caf\xe9 needle\r\nna\xefve\r\n")
+            (root / "binary").write_bytes(b"\xe9 needle\n\0")
+            (root / "utf16").write_bytes("needle\n".encode("utf-16"))
+            for target in (".", "latin1"):
+                for args in (["needle"], ["-i", "NEEDLE"], ["-e", r"^caf.\sneedle$"], ["-e", r"^\S{4}\s\w+$"], ["-z", "cfndl"]):
+                    with self.subTest(target=target, args=args):
+                        result = subprocess.run([hay, "--in", target, *args], cwd=root, capture_output=True, timeout=5)
+                        column = b"6" if args[-1].lower() == "needle" else b"1"
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (0, b"latin1:1:" + column + b":caf\xe9 needle\n", b""))
+            with self.session("--in", ".", "-sj", cwd=root) as child:
+                self.assertEqual(self.session_pages(child, 1, "needle", mode="grep")[-1]["results"], [])
+
+    def test_search_large_files_that_are_not_valid_utf8(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "large")
+            for newline in (b"\n", b"\r\n"):
+                data = bytearray()
+                expected = []
+                for i in range(1, 25):
+                    data.extend(b"\x80" * (i * (256 << 10) - len(data) + 9) + newline)
+                    data.extend(b"\xe9 needle %d" % i + newline)
+                    expected.append(b"large:%d:%%d:\xe9 needle %d" % (2 * i, i))
+                path.write_bytes(data)
+                for args, column in [(["needle"], 3), (["-e", r"^\S needle \d+$"], 1), (["-e", r"n\w+ \d"], 3),
+                                     (["--threads", "1", "needle"], 3), (["-z", "-S", "10000000", "needle"], 3)]:
+                    with self.subTest(newline=newline, args=args):
+                        out = subprocess.check_output([hay, "--in", "large", *args], cwd=root, timeout=15)
+                        self.assertCountEqual(out.splitlines(), [row % column for row in expected])
+                path.write_bytes(data + b"\0")
+                for args in (["needle"], ["-z", "-S", "10000000", "needle"]):
+                    result = subprocess.run([hay, "--in", "large", *args], cwd=root, capture_output=True, timeout=15)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
 
     def test_report_unreadable_files_and_folders(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,7 +443,6 @@ class Cli(unittest.TestCase):
             (root / "rdcfg").write_text("name only")
             (root / "link").symlink_to(path)
             (root / "binary").write_bytes(b"rdcfg\n\0")
-            (root / "invalid").write_bytes(b"rdcfg\n\xff")
 
             def grep(*args, code=0):
                 result = subprocess.run([hay, "--in", ".", *args], cwd=root, input=b"rdcfg\n", capture_output=True, timeout=5)
@@ -487,6 +522,13 @@ class Cli(unittest.TestCase):
             self.start("-pz", "rdcfg", terminal_stdin=True, cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"target:2  ")
             self.accept(b"", b"target:2:3:  readConfig(value)\n")
+
+    def test_grep_picker_keeps_text_that_is_not_valid_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "latin1").write_bytes(b"first\ncaf\xe9 needle\n")
+            self.start("-p", "needle", terminal_stdin=True, cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b"latin1:2  ")
+            self.accept(b"", b"latin1:2:6:caf\xe9 needle\n")
 
     def test_file_picker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -751,7 +793,7 @@ class Cli(unittest.TestCase):
             (root / "two").write_text("α\nβ\nother\nnew query")
             (root / "bad").write_bytes("αβ other\n".encode() + b"\xff")
             out = subprocess.check_output([hay, "-z", "--in", ".", "αβ other"], cwd=root, timeout=5)
-            self.assertEqual(out.decode(), "one:3:1:other αxβ\n")
+            self.assertEqual(out.decode(), "bad:1:1:αβ other\none:3:1:other αxβ\n")
             for budget in ("0", "1"):
                 with self.session("-szj", "-m", budget, cwd=root) as child:
                     hits = self.session_pages(child, 1, "αβ other", mode="grep")[-1]["results"]
@@ -776,9 +818,10 @@ class Cli(unittest.TestCase):
                     self.assertEqual(self.session_pages(child, 1, "absent", mode="grep")[-1]["results"], [])
                     hits = self.session_pages(child, 2, "aé xyz", mode="grep")[-1]["results"]
                     self.assertEqual([(h["line"], h["text"]) for h in hits], [(3, "aXé xyz")])
-            path.write_bytes(data + b"\xff")
-            result = subprocess.run([hay, *args, "early"], cwd=tmp, capture_output=True, timeout=10)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+            for suffix, expected in [(b"\0", (1, b"", b"")), (b"\xff", (0, b"large:1:1:early\n", b""))]:
+                path.write_bytes(data + suffix)
+                result = subprocess.run([hay, *args, "early"], cwd=tmp, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
 
     def test_fuzzy_preview_clips_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1556,7 +1599,7 @@ class Cli(unittest.TestCase):
                 with self.subTest(args=args):
                     out = subprocess.check_output([hay, "--in", path.name, *args], cwd=root, timeout=15)
                     self.assertEqual(out, expected)
-            for extra, suffix in [(["-S", str(len(data) - 1)], b""), ([], b"\0"), ([], b"\xff")]:
+            for extra, suffix in [(["-S", str(len(data) - 1)], b""), ([], b"\0")]:
                 path.write_bytes(data + suffix)
                 result = subprocess.run([hay, "--in", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
