@@ -349,6 +349,23 @@ class Cli(unittest.TestCase):
                     output = subprocess.check_output([hay, "--in", ".", *args], cwd=root, timeout=5)
                     self.assertEqual(output, b"\n".join(expected) + b"\n")
 
+    def test_binary_checks_keep_long_text_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sizes = ((1 << 16) - 1, 1 << 16, 1 << 20)
+            head = b"x" * ((1 << 14) - 4) + b"\nneedle\n"
+            for size in sizes:
+                data = head.ljust(size, b"y")
+                (root / f"text{size}").write_bytes(data)
+                for at in (0, (1 << 14) - 1, 1 << 14, size - 1):
+                    (root / f"binary{size}-{at}").write_bytes(data[:at] + b"\0" + data[at + 1:])
+            expected = [f"text{size}:2:1:needle" for size in sizes]
+            for args in (["needle"], ["-e", "^need[a-z]e$"], ["-z", "needle"]):
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, "--in", ".", *args], cwd=root, capture_output=True, text=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertCountEqual(result.stdout.splitlines(), expected)
+
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -390,6 +407,7 @@ class Cli(unittest.TestCase):
             large = b"needle\n" + b"x" * (1 << 20)
             for name in ("ignored", ".hidden", "src/large0"):
                 (root / name).write_bytes(large)
+            (root / "binary").write_bytes(b"\0" + large)
             one = b"hay: skipped 1 file larger than 1 MiB. Use -S to raise the limit.\n"
             many = b"hay: skipped 9 files larger than 1 MiB. Use -S to raise the limit.\n"
 

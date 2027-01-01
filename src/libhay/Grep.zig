@@ -11,6 +11,7 @@ const threads = @import("threads.zig");
 
 const os = @import("builtin").os.tag;
 const max_readers: usize = if (os == .macos) 12 else 8;
+const probe_size = 16 << 10;
 
 pub const Options = struct {
     thread_limit: ?usize = null,
@@ -949,10 +950,18 @@ fn Readers(comptime Sink: type) type {
         }
 
         fn eligible(pool: *const Pool, stat: Io.File.Stat) bool {
-            if (stat.kind != .file or stat.size == 0) return false;
-            if (stat.size <= pool.max_size) return true;
-            if (pool.oversized) |count| _ = count.fetchAdd(1, .monotonic);
-            return false;
+            return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
+        }
+
+        fn isBinary(bytes: []const u8) bool {
+            return std.mem.findScalar(u8, bytes, 0) != null;
+        }
+
+        fn countOversized(pool: *Pool, worker: *Worker, file: Io.File, stat: Io.File.Stat) !void {
+            const count = pool.oversized orelse return;
+            if (stat.kind != .file or stat.size <= pool.max_size) return;
+            const head = worker.readRange(pool, file, 0, @min(stat.size, probe_size)) catch |err| return pool.readFailed(err);
+            if (!isBinary(head)) _ = count.fetchAdd(1, .monotonic);
         }
 
         fn read(pool: *Pool, path: []const u8, dir: Io.Dir, name: []const u8, worker: *Worker) !void {
@@ -964,7 +973,7 @@ fn Readers(comptime Sink: type) type {
                 cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)
             else
                 false;
-            if (check_cache or (os == .linux and worker.rejected >= 4)) {
+            if (check_cache or (os == .linux and worker.rejected >= 4 and pool.oversized == null)) {
                 const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return pool.readFailed(err);
                 if (!pool.eligible(stat)) return;
                 if (pool.cache) |cache| {
@@ -984,7 +993,7 @@ fn Readers(comptime Sink: type) type {
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (!pool.eligible(stat)) {
                 if (os == .linux) worker.rejected += 1;
-                return;
+                return pool.countOversized(worker, file, stat);
             }
             worker.rejected = 0;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
@@ -1023,7 +1032,12 @@ fn Readers(comptime Sink: type) type {
                 if (scoring and score) try pool.sink.scoreFile(state, path, data);
                 return;
             }
-            readExact(io, file, buffer.items, 0) catch |err| return pool.readFailed(err);
+            const probed: usize = if (stat.size >= 4 * probe_size) probe_size else 0;
+            if (probed != 0) {
+                readExact(io, file, buffer.items[0..probed], 0) catch |err| return pool.readFailed(err);
+                if (isBinary(buffer.items[0..probed])) return;
+            }
+            readExact(io, file, buffer.items[probed..], probed) catch |err| return pool.readFailed(err);
             if (os == .linux and filtering) worker.files_for_expansion +|= 1;
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
