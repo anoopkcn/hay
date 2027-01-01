@@ -906,7 +906,7 @@ fn Readers(comptime Sink: type) type {
             var names = std.mem.tokenizeScalar(u8, batch, '\n');
             while (names.next()) |path| {
                 if (pool.stopped()) return;
-                if (!std.unicode.utf8ValidateSlice(path)) continue;
+                if (!pool.any_encoding and !std.unicode.utf8ValidateSlice(path)) continue;
                 const name = if (dir != null)
                     std.fs.path.basename(path)
                 else if (tree.dir != null)

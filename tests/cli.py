@@ -365,6 +365,27 @@ class Cli(unittest.TestCase):
             with self.session("-g", ".", "-sj", cwd=root) as child:
                 self.assertEqual(self.session_pages(child, 1, "needle", mode="grep")[-1]["results"], [])
 
+    def test_search_files_whose_names_are_not_valid_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            name = b"d\xe9/caf\xe9.txt"
+            path = os.path.join(os.fsencode(tmp), name)
+            try:
+                os.mkdir(os.path.dirname(path))
+            except OSError:
+                self.skipTest("this file system only accepts UTF-8 names")
+            with open(path, "wb") as file:
+                file.write(b"needle\n")
+            for target in (".", "*.txt", b"d\xe9", b"d\xe9/*", name):
+                for args in (["needle"], ["-e", "^needle$"], ["-z", "ndl"]):
+                    with self.subTest(target=target, args=args):
+                        result = subprocess.run([hay, *args, "-g", target], cwd=tmp, capture_output=True, timeout=5)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, name + b":1:1:needle\n", b""))
+            with self.session("-g", ".", "-sj", cwd=tmp) as child:
+                self.assertEqual(self.session_pages(child, 1, "needle", mode="grep")[-1]["results"], [])
+            self.start("-g", ".", "-pi", "needle", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.wait_for(b".txt:1  ")
+            self.accept(b"", name + b":1:1:needle\n")
+
     def test_search_large_files_that_are_not_valid_utf8(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "large")

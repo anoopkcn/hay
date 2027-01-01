@@ -154,7 +154,7 @@ If Hay cannot read a single file you select with `-g`, it reports the error and 
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.
 
-Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. Hay treats a file with a NUL byte as binary and skips it, which includes most UTF-16 text. JSON sessions only search files that are valid UTF-8.
+Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. Hay treats a file with a NUL byte as binary and skips it, which includes most UTF-16 text. File names do not have to be valid UTF-8 either when you search file contents. JSON sessions only search files whose names and contents are valid UTF-8.
 
 When searching a directory, Hay skips the files excluded by `.gitignore` files, the repository's `.git/info/exclude`, your global Git ignore file and `.ignore` files. Use `-I` to turn all of these rules off. In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules.
 
