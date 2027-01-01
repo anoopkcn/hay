@@ -107,6 +107,7 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
         else => .no,
     };
     if (re.prefix_len != 0 and node.op == .split) re.ordered = Ordered.compile(re);
+    if (re.prefix_len != 0 and node.op == .class and re.ascii_only) re.filter.spaced = re.spacedPair();
     if (re.len <= States.max_nodes) re.classify();
 }
 
@@ -120,6 +121,24 @@ fn appendLiteral(re: *Regex, at: *u16, offset: u16) u16 {
         at.* = node.next;
     }
     return end;
+}
+
+fn spacedPair(re: *const Regex) ?literal.Spaced {
+    var node = re.nodes[re.after_prefix];
+    var distance = re.prefix_len;
+    while (node.op == .class) : (node = re.nodes[node.next]) {
+        if (node.consumes(re, 128)) return null;
+        distance += 1;
+    }
+    if (node.op != .char) return null;
+    var last: u8 = undefined;
+    while (node.op == .char) : (node = re.nodes[node.next]) {
+        if (node.arg >= 128) return null;
+        last = @intCast(node.arg);
+        distance += 1;
+    }
+    if (distance > Filter.Selector.sample_size) return null;
+    return .{ .first_bytes = .{re.prefix[0]}, .last_bytes = .{last}, .distance = distance - 1, .fold = re.fold };
 }
 
 const Ordered = struct {
@@ -163,7 +182,7 @@ fn exactAlternatives(re: *const Regex, texts: *const Filter.Texts) ?literal.Alte
         .char, .class, .jump, .split, .accept => {},
         else => return null,
     };
-    var strings: [Filter.Probe.max_count][]const u8 = undefined;
+    var strings: [literal.Choices.max_count][]const u8 = undefined;
     for (texts.items[0..texts.count], 0..) |*text, i| strings[i] = text.bytes[0..text.len];
     return .init(strings[0..texts.count]);
 }
@@ -362,7 +381,7 @@ const Parser = struct {
         switch (node.op) {
             .char => if (!texts.addCharacter(node.arg)) return .{},
             .class => for (p.re.ranges[node.arg..p.re.range_count]) |range| {
-                if (range.class != null or range.high - range.low >= Filter.Probe.max_count) return .{};
+                if (range.class != null or range.high - range.low >= literal.Choices.max_count) return .{};
                 for (range.low..range.high + 1) |c| if (!texts.addCharacter(@intCast(c))) return .{};
             },
             .any, .any_except_cr, .negated_class => return .{},
@@ -525,8 +544,9 @@ pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []con
     if (re.literals) |*set| return .{ .data = data, .literals = set };
     const probe = selector.choose(&re.filter, data, re.fold);
     var lines: Filter.Lines = .{ .data = data, .probe = probe, .selector = selector, .fold = re.fold };
-    if (probe) |p| lines.at_prefix = p.count == 1 and re.prefix_len != 0 and re.fixed == .no and !re.anchored and
-        std.mem.eql(u8, p.texts[0][0..p.len], re.prefix[0..re.prefix_len]);
+    if (probe) |p| if (p.single()) |text| {
+        lines.at_prefix = re.fixed == .no and !re.anchored and std.mem.eql(u8, text, re.prefix[0..re.prefix_len]);
+    };
     if (probe == null) {
         if (Lanes.begin(&matcher.progress, data.len)) lines.matcher = matcher;
     } else if (re.alternatives) |*alternatives| {
@@ -1255,6 +1275,57 @@ test "expanded patterns stay within the compiler and matcher buffers" {
     try std.testing.expect(re.find("ab") != null);
 }
 
+test "spaced probes verify a mandatory ASCII class gap at every vector offset" {
+    var re: Regex = .{};
+    const wrong: [512][13]u8 = @splat("foo000000bar\n".*);
+    for ([_]bool{ false, true }) |fold| {
+        try re.compile("foo[0-9]{4}bar", fold);
+        const pair = re.filter.spaced.?;
+        try std.testing.expectEqual(9, pair.distance);
+        var selector: Filter.Selector = .{};
+        const probe = selector.choose(&re.filter, std.mem.asBytes(&wrong), fold).?;
+        try std.testing.expect(probe.structure == .spaced);
+        const wanted = if (fold) "Foo1234baR" else "foo1234bar";
+        var data: [256]u8 = undefined;
+        for (0..data.len - wanted.len + 1) |start| {
+            @memset(&data, '.');
+            @memcpy(data[start..][0..wanted.len], wanted);
+            try std.testing.expectEqual(start, probe.find(&data, fold));
+            try std.testing.expectEqual(start, probe.find(data[0 .. start + wanted.len], fold));
+            try std.testing.expectEqual(null, probe.find(data[0 .. start + wanted.len - 1], fold));
+        }
+        var matcher: Matcher = undefined;
+        matcher.init(&re);
+        var lines = candidateLines(&matcher, &selector, "fooXXXXbar\nfoo000000bar\nfoo1234bar\n");
+        const missed = lines.nextNumbered().?;
+        try std.testing.expect(!lines.accepts(&matcher, missed));
+        const hit = lines.nextNumbered().?;
+        try std.testing.expect(lines.accepts(&matcher, hit));
+        try std.testing.expectEqual(3, lines.number);
+    }
+}
+
+test "spaced probes require fixed byte widths and mandatory literals" {
+    var re: Regex = .{};
+    for ([_][]const u8{
+        "foo\\D{4}bar",
+        "foo[\\W_]{2}bar",
+        "foo\\d{1024}bar",
+        "foo[^0-9]{4}bar",
+        "foo.{4}bar",
+        "foo[0-9]{3,4}bar",
+        "foo[0-9]+bar",
+        "foo[0-9]{4}(bar)?",
+        "foo[é]{4}bar",
+        "foo[0-9]{4}bar|baz",
+    }) |pattern| {
+        try re.compile(pattern, false);
+        try std.testing.expectEqual(null, re.filter.spaced);
+    }
+    try re.compile("ERROR-[[:digit:]]{4}-timeout", false);
+    try std.testing.expectEqual(17, re.filter.spaced.?.distance);
+}
+
 test "ordered literal searches preserve wildcard gaps and the first match span" {
     var re: Regex = .{};
     var matcher: Matcher = undefined;
@@ -1347,11 +1418,11 @@ test "the prefilter switches back to the last byte when a shared prefix becomes 
     var selector: Filter.Selector = .{};
     const common_end: [128 * 1024][8]u8 = @splat("ms=109 \n".*);
     const first = selector.choose(&re.filter, std.mem.asBytes(&common_end), false).?;
-    try std.testing.expectEqual(2, first.check_count);
+    try std.testing.expectEqual(2, first.choices.check_count);
     try std.testing.expectEqual(7, first.find("ms=109 ms=898", false));
     const common_start: [512][8]u8 = @splat("ms=890 \n".*);
     const second = selector.choose(&re.filter, std.mem.asBytes(&common_start), false).?;
-    try std.testing.expectEqual(0, second.check_count);
+    try std.testing.expectEqual(0, second.choices.check_count);
     try std.testing.expectEqual(7, second.find("ms=890 ms=897", false));
 }
 
@@ -1981,7 +2052,7 @@ test "class probes respect branches, optional groups, variable lengths and dense
     try std.testing.expectEqual(null, selector.choose(&re.filter, std.mem.asBytes(&common), false));
     const rare: [65536]u8 = @splat('\n');
     const chosen = selector.choose(&re.filter, &rare, false).?;
-    try std.testing.expect(chosen.class_run != null);
+    try std.testing.expect(chosen.structure == .class_run);
     try std.testing.expectEqual(2, chosen.find("..ABC", false));
 }
 

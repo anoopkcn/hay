@@ -6,18 +6,19 @@ const Regex = @import("Regex.zig");
 
 const ClassRun = @import("ClassRun.zig");
 const max_probes = 4;
-pub const Probe = literal.Choices;
+const Choices = literal.Choices;
 
-probes: [2 * max_probes]Probe = undefined,
+probes: [2 * max_probes]Choices = undefined,
 count: usize = 0,
 class_run: ?ClassRun = null,
+spaced: ?literal.Spaced = null,
 
 pub fn init(required: *const Required, fold: bool) RegexFilter {
     var f: RegexFilter = .{ .class_run = required.class_run };
     for (required.sets[0..required.count]) |*set| {
         const len = set.shortest();
-        var beginnings: Probe = .{ .len = len };
-        var endings: Probe = .{ .len = len };
+        var beginnings: Choices = .{ .len = len };
+        var endings: Choices = .{ .len = len };
         var same = true;
         for (set.items[0..set.count]) |*text| {
             beginnings.add(text.slice()[0..len], fold);
@@ -36,7 +37,7 @@ pub fn init(required: *const Required, fold: bool) RegexFilter {
 
 pub const Texts = struct {
     const Text = struct {
-        bytes: [Probe.max_len]u8 = undefined,
+        bytes: [Choices.max_len]u8 = undefined,
         len: usize = 0,
 
         fn slice(t: *const Text) []const u8 {
@@ -47,12 +48,12 @@ pub const Texts = struct {
     pub const none: Texts = .{ .count = 0 };
     pub const nothing: Texts = .{};
 
-    items: [Probe.max_count]Text = @splat(.{}),
+    items: [Choices.max_count]Text = @splat(.{}),
     count: usize = 1,
 
     pub fn add(t: *Texts, text: []const u8) bool {
         for (t.items[0..t.count]) |*item| if (std.mem.eql(u8, item.slice(), text)) return true;
-        if (t.count == t.items.len or text.len > Probe.max_len) return false;
+        if (t.count == t.items.len or text.len > Choices.max_len) return false;
         t.items[t.count].len = text.len;
         @memcpy(t.items[t.count].bytes[0..text.len], text);
         t.count += 1;
@@ -69,7 +70,7 @@ pub const Texts = struct {
     fn joined(left: *const Texts, right: *const Texts) ?Texts {
         var result: Texts = .none;
         for (left.items[0..left.count]) |*a| for (right.items[0..right.count]) |*b| {
-            var bytes: [2 * Probe.max_len]u8 = undefined;
+            var bytes: [2 * Choices.max_len]u8 = undefined;
             @memcpy(bytes[0..a.len], a.slice());
             @memcpy(bytes[a.len..][0..b.len], b.slice());
             if (!result.add(bytes[0 .. a.len + b.len])) return null;
@@ -84,7 +85,7 @@ pub const Texts = struct {
     }
 
     fn shortest(t: *const Texts) usize {
-        var len: usize = Probe.max_len;
+        var len: usize = Choices.max_len;
         for (t.items[0..t.count]) |*text| len = @min(len, text.len);
         return len;
     }
@@ -151,11 +152,11 @@ pub const Run = struct {
             r.texts = r.texts.joined(&optional) orelse return r.end();
             return;
         }
-        for (0..@min(min, Probe.max_len)) |_| r.texts = r.texts.joined(texts) orelse next: {
+        for (0..@min(min, Choices.max_len)) |_| r.texts = r.texts.joined(texts) orelse next: {
             r.end();
             break :next texts.*;
         };
-        if (min == max and min <= Probe.max_len) return;
+        if (min == max and min <= Choices.max_len) return;
         r.end();
         r.texts = texts.*;
     }
@@ -173,8 +174,43 @@ pub const Run = struct {
     }
 };
 
+pub const Structure = union(enum) {
+    spaced: literal.Spaced,
+    class_run: ClassRun,
+
+    fn find(shape: Structure, data: []const u8) ?usize {
+        return switch (shape) {
+            inline else => |value| value.find(data),
+        };
+    }
+};
+
+pub fn structures(f: *const RegexFilter) [2]?Structure {
+    return .{
+        if (f.spaced) |pair| .{ .spaced = pair } else null,
+        if (f.class_run) |run| .{ .class_run = run } else null,
+    };
+}
+
+pub const Probe = union(enum) {
+    choices: Choices,
+    structure: Structure,
+
+    pub fn single(p: *const Probe) ?[]const u8 {
+        if (p.* != .choices or p.choices.count != 1) return null;
+        return p.choices.texts[0][0..p.choices.len];
+    }
+
+    pub fn find(p: *const Probe, data: []const u8, fold: bool) ?usize {
+        return switch (p.*) {
+            .choices => |*choices| choices.find(data, fold),
+            .structure => |shape| shape.find(data),
+        };
+    }
+};
+
 pub const Selector = struct {
-    const sample_size = 1024;
+    pub const sample_size = 1024;
     const samples = 8;
     const sample_interval = 1024 * 1024;
 
@@ -188,17 +224,17 @@ pub const Selector = struct {
     adaptive: bool = false,
 
     pub fn find(s: *Selector, probe: *const Probe, data: []const u8, fold: bool) ?usize {
-        if (s.adaptive and probe == &s.selected) return s.fixed.scan(data, probe.texts[0][0..probe.len], fold);
+        if (s.adaptive and probe == &s.selected) return s.fixed.scan(data, probe.single().?, fold);
         return probe.find(data, fold);
     }
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
-        if (f.count == 0 and f.class_run == null) return null;
+        if (f.count == 0 and f.class_run == null and f.spaced == null) return null;
         if (s.remaining == 0 or (!s.enabled and data.len >= s.reject_interval)) {
             const sample = data[0..@min(data.len, sample_interval)];
             if (rarest(f, sample, fold)) |chosen| {
                 s.selected = chosen;
-                if (chosen.count != 1) s.selected.selectBytes(sample, fold);
+                if (chosen == .choices and chosen.choices.count != 1) s.selected.choices.selectBytes(sample, fold);
                 s.enabled = true;
                 s.rejected = false;
                 s.remaining = sample_interval;
@@ -213,7 +249,7 @@ pub const Selector = struct {
         s.remaining -|= data.len;
         if (!s.enabled) return null;
         const p = &s.selected;
-        s.adaptive = p.count == 1 and s.fixed.begin(data, p.texts[0][0..p.len]) != null;
+        s.adaptive = if (p.single()) |text| s.fixed.begin(data, text) != null else false;
         return p;
     }
 
@@ -221,17 +257,26 @@ pub const Selector = struct {
         const total = sampledLines(data, null, fold, std.math.maxInt(usize));
         var fewest = total - total / 4 + 1;
         var selected: ?Probe = null;
-        for (f.probes[0..f.count]) |*probe| {
-            const lines = sampledLines(data, probe, fold, fewest);
+        for (f.probes[0..f.count]) |*texts| {
+            const probe: Probe = .{ .choices = texts.* };
+            const lines = sampledLines(data, &probe, fold, fewest);
             if (lines >= fewest) continue;
-            if (lines == 0) return probe.*;
-            selected = probe.*;
+            if (lines == 0) return probe;
+            selected = probe;
             fewest = lines;
         }
-        if (f.class_run) |run| {
-            const option: Probe = .{ .len = 0, .class_run = run };
-            const limit = @min(fewest, 1 + total / 32);
-            if (sampledLines(data, &option, fold, limit) < limit) return option;
+        for (f.structures()) |option| {
+            const shape = option orelse continue;
+            const probe: Probe = .{ .structure = shape };
+            const limit = @min(fewest, 1 + switch (shape) {
+                .spaced => total / 4,
+                .class_run => total / 32,
+            });
+            const lines = sampledLines(data, &probe, fold, limit);
+            if (lines >= limit) continue;
+            if (lines == 0) return probe;
+            selected = probe;
+            fewest = lines;
         }
         return selected;
     }
@@ -242,8 +287,13 @@ pub const Selector = struct {
         var start: usize = 0;
         while (start < data.len) : (start += stride) {
             var rest = data[start..@min(start + sample_size, data.len)];
-            while (rest.len != 0 and lines < limit) {
-                const at = if (probe) |p| p.find(rest, fold) orelse break else 0;
+            const p = probe orelse {
+                lines += std.mem.countScalar(u8, rest, '\n') + @as(usize, @intFromBool(rest[rest.len - 1] != '\n'));
+                continue;
+            };
+            while (rest.len != 0) {
+                const at = p.find(rest, fold) orelse break;
+                if (lines + 1 >= limit) return limit;
                 lines += 1;
                 const end = std.mem.findScalarPos(u8, rest, at, '\n') orelse break;
                 rest = rest[end + 1 ..];

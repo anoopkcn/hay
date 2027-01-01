@@ -411,6 +411,19 @@ const TwoWay = struct {
     }
 };
 
+pub const Spaced = struct {
+    first_bytes: [1]u8,
+    last_bytes: [1]u8,
+    distance: u16,
+    fold: bool,
+
+    pub fn find(pair: Spaced, bytes: []const u8) ?usize {
+        return switch (pair.fold) {
+            inline else => |fold| search(bytes, pair, fold),
+        };
+    }
+};
+
 pub const Choices = struct {
     pub const max_count = 8;
     pub const max_len = 16;
@@ -426,7 +439,6 @@ pub const Choices = struct {
     checks: [max_checks - 1][2]Check = undefined,
     check_count: u8 = 0,
     anchor: u8 = 0,
-    class_run: ?@import("ClassRun.zig") = null,
 
     const Sample = struct {
         hits: [max_len]u64 = @splat(0),
@@ -586,7 +598,6 @@ pub const Choices = struct {
     }
 
     pub inline fn find(c: *const Choices, bytes: []const u8, ignore_case: bool) ?usize {
-        if (c.class_run) |run| return run.find(bytes);
         if (c.check_count != 0) return c.findSelected(bytes, ignore_case);
         return c.findEnds(bytes, ignore_case);
     }
@@ -773,6 +784,14 @@ fn hasChecks(comptime T: type) bool {
     return T == *const Alternatives or @hasField(T, "checks");
 }
 
+inline fn span(needle: anytype) usize {
+    return switch (@TypeOf(needle)) {
+        *const Alternatives => Alternatives.word_size,
+        Spaced => @as(usize, needle.distance) + 1,
+        else => needle.text.len,
+    };
+}
+
 inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: bool) @Vector(width, bool) {
     if (comptime hasChecks(@TypeOf(needle))) {
         var hits: @Vector(width, bool) = @splat(false);
@@ -788,11 +807,11 @@ inline fn candidates(at: [*]const u8, needle: anytype, comptime ignore_case: boo
         return hits;
     }
     return matchesAny(at, needle.first_bytes, ignore_case) &
-        matchesAny(at + needle.text.len - 1, needle.last_bytes, ignore_case);
+        matchesAny(at + span(needle) - 1, needle.last_bytes, ignore_case);
 }
 
 fn search(bytes: []const u8, needle: anytype, comptime ignore_case: bool) ?usize {
-    const len = if (@TypeOf(needle) == *const Alternatives) Alternatives.word_size else needle.text.len;
+    const len = span(needle);
     if (len > bytes.len) return null;
     const starts = bytes.len - len + 1;
     var checked: usize = 0;
@@ -900,6 +919,7 @@ inline fn verify(bytes: []const u8, pos: usize, hits: anytype, needle: anytype, 
 }
 
 inline fn confirms(bytes: []const u8, needle: anytype, comptime ignore_case: bool) bool {
+    if (@TypeOf(needle) == Spaced) return true;
     if (@TypeOf(needle) == *const Alternatives) return needle.accepts(bytes);
     const text = needle.text;
     if (!hasChecks(@TypeOf(needle)) and needle.others.len == 0) {
