@@ -32,6 +32,10 @@ inline fn outside(prev: Block, current: Block, lead: u8, low: u8, high: u8) @Vec
 }
 
 pub fn inspect(bytes: []const u8, comptime numbered: bool) ?Info {
+    return scan(bytes, numbered, true);
+}
+
+fn scan(bytes: []const u8, comptime numbered: bool, comptime utf8: bool) ?Info {
     var info: Info = .{};
     var prev: Block = @splat(0);
     var at: usize = 0;
@@ -64,7 +68,7 @@ pub fn inspect(bytes: []const u8, comptime numbered: bool) ?Info {
                 nl_acc += (c0 + c1) + (c2 + c3);
             }
             const any_high = (b0 | b1) | (b2 | b3);
-            if (check_next or @reduce(.Or, any_high >= high_vec)) {
+            if (utf8 and (check_next or @reduce(.Or, any_high >= high_vec))) {
                 if (check_next or @reduce(.Or, b0 >= high_vec)) {
                     if (@reduce(.Or, invalidMask(prev, b0))) return null;
                     check_next = b0[width - 1] >= 0x80;
@@ -93,7 +97,7 @@ pub fn inspect(bytes: []const u8, comptime numbered: bool) ?Info {
         if (@reduce(.Or, block == @as(Block, @splat(0)))) return null;
         cr_acc |= block == cr_vec;
         if (numbered) info.lines += @reduce(.Add, @as(@Vector(width, u16), @intFromBool(block == nl_vec)));
-        if (check_next or @reduce(.Or, block >= high_vec)) {
+        if (utf8 and (check_next or @reduce(.Or, block >= high_vec))) {
             if (@reduce(.Or, invalidMask(prev, block))) return null;
             check_next = block[width - 1] >= 0x80;
         }
@@ -105,18 +109,15 @@ pub fn inspect(bytes: []const u8, comptime numbered: bool) ?Info {
         at -= 1;
         while (bytes[at] & 0xc0 == 0x80) at -= 1;
     }
-    if (!std.unicode.utf8ValidateSlice(bytes[at..]) or std.mem.findScalar(u8, tail, 0) != null) return null;
+    if (utf8 and !std.unicode.utf8ValidateSlice(bytes[at..])) return null;
+    if (std.mem.findScalar(u8, tail, 0) != null) return null;
     info.cr = info.cr or std.mem.findScalar(u8, tail, '\r') != null;
     if (numbered) info.lines += std.mem.countScalar(u8, tail, '\n');
     return info;
 }
 
 pub fn inspectBytes(bytes: []const u8, comptime numbered: bool) ?Info {
-    if (std.mem.findScalar(u8, bytes, 0) != null) return null;
-    return .{
-        .cr = std.mem.findScalar(u8, bytes, '\r') != null,
-        .lines = if (numbered) std.mem.countScalar(u8, bytes, '\n') else 0,
-    };
+    return scan(bytes, numbered, false);
 }
 
 pub fn normalize(buffer: *std.ArrayList(u8), cr: bool) []const u8 {
@@ -194,6 +195,7 @@ test "text validation agrees with UTF-8 at vector boundaries" {
                 const input = bytes[0 .. at + len];
                 const expected = std.mem.findScalar(u8, input, 0) == null and std.unicode.utf8ValidateSlice(input);
                 try std.testing.expectEqual(expected, inspect(input, true) != null);
+                try std.testing.expectEqual(std.mem.findScalar(u8, input, 0) == null, inspectBytes(input, true) != null);
             }
             try std.testing.expectEqual(seq[0] != 0 and std.unicode.utf8ValidateSlice(seq), inspect(&bytes, false) != null);
         }
@@ -221,6 +223,10 @@ test "inspect handles 64-byte batches, high newline counts, and multi-byte seams
     const with_cr = inspect(&big, true).?;
     try std.testing.expect(with_cr.cr);
     try std.testing.expectEqual(big.len - 1, with_cr.lines);
+    big[0] = 0xff;
+    const raw = inspectBytes(&big, true).?;
+    try std.testing.expect(raw.cr);
+    try std.testing.expectEqual(big.len - 2, raw.lines);
 
     @memset(&big, 'a');
     for ([_]usize{ 4 * width - 1, 4 * width - 2, 4 * width - 3, width - 1, width - 2 }) |at| {
