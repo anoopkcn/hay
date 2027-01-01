@@ -361,7 +361,6 @@ class Cli(unittest.TestCase):
             (root / "link").symlink_to(path)
             (root / "binary").write_bytes(b"rdcfg\n\0")
             (root / "invalid").write_bytes(b"rdcfg\n\xff")
-            (root / "large").write_bytes(b"rdcfg" + b"x" * (1 << 20))
 
             def grep(*args, code=0):
                 result = subprocess.run([hay, "--in", ".", *args], cwd=root, input=b"rdcfg\n", capture_output=True, timeout=5)
@@ -380,6 +379,39 @@ class Cli(unittest.TestCase):
                                   [exact, ".hidden:1:1:rdcfg", "ignore:1:1:rdcfg"])
             self.assertCountEqual(grep(""), [f"{path}:1:1:head", f"{path}:2:1:é readConfig(x)",
                                                   exact, "rdcfg:1:1:name only"])
+
+    def test_report_files_over_the_default_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "small").write_bytes(b"needle\n")
+            (root / "fits").write_bytes(b"x" * (1 << 20))
+            (root / ".gitignore").write_text("ignored\n")
+            large = b"needle\n" + b"x" * (1 << 20)
+            for name in ("ignored", ".hidden", "src/large0"):
+                (root / name).write_bytes(large)
+            one = b"hay: skipped 1 file larger than 1 MiB. Use -S to raise the limit.\n"
+            many = b"hay: skipped 9 files larger than 1 MiB. Use -S to raise the limit.\n"
+
+            def check(*args, code, stderr):
+                with self.subTest(args=args):
+                    result = subprocess.run([hay, *args], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stderr), (code, stderr))
+                    return result.stdout
+
+            for mode in ([], ["-e"], ["-z"]):
+                self.assertEqual(check(*mode, "needle", "--in", ".", code=0, stderr=one), b"src/small:1:1:needle\n")
+                check(*mode, "absent", "--in", ".", code=1, stderr=one)
+                check(*mode, "needle", "--in", ".", "-S", "1048576", code=0, stderr=b"")
+                output = check(*mode, "needle", "--in", ".", "-S", "2097152", code=0, stderr=b"")
+                self.assertEqual(len(output.splitlines()), 2)
+            check("-z", "needle", "--in", "src/large0", code=1, stderr=one)
+            check("needle", "--in", "src/large0", code=0, stderr=b"")
+            check("-f", "large", "--in", ".", code=0, stderr=b"")
+            for i in range(1, 9):
+                (root / "src" / f"large{i}").write_bytes(large)
+            for threads in ("1", "4"):
+                check("needle", "--in", ".", "--threads", threads, code=0, stderr=many)
 
     @unittest.skipUnless(shutil.which("rg"), "grep benchmark requires ripgrep")
     def test_grep_benchmark_colons(self):

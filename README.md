@@ -131,6 +131,8 @@ On macOS, Hay starts with up to six workers when printing directory matches for 
 
 On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 10% and used 26% more CPU time.
 
+When you search file contents in a directory, or use `-z` on a single file, Hay skips files larger than 1 MiB by default. When you print matches, Hay reports the number of skipped files on standard error after the results. The count includes binary files and leaves out ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
+
 If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips unreadable files and continues searching the others.
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.

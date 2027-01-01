@@ -392,6 +392,8 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     const text = options.query orelse "";
     var program: match.Regex = undefined;
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
+    var oversized: std.atomic.Value(usize) = .init(0);
+    if (options.command == .print and options.max_file_size == null) config.oversized = &oversized;
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout);
         if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
@@ -401,6 +403,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
             else => |e| return e,
         };
         out.flush() catch writeFailed(&stdout);
+        reportOversized(oversized.raw, config.max_file_size);
         std.process.exit(if (sink.printed) 0 else exit_no_match);
     }
     var store = try engine.createStore();
@@ -447,7 +450,15 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         else => |e| return e,
     };
     out.flush() catch writeFailed(&stdout);
+    reportOversized(oversized.raw, config.max_file_size);
     std.process.exit(if (printed > 0) 0 else exit_no_match);
+}
+
+fn reportOversized(count: usize, limit: usize) void {
+    if (count == 0) return;
+    std.debug.print("hay: skipped {d} file{s} larger than {d} MiB. Use -S to raise the limit.\n", .{
+        count, if (count == 1) "" else "s", limit >> 20,
+    });
 }
 
 fn watchMappedInput() void {

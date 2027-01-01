@@ -16,6 +16,7 @@ pub const Options = struct {
     thread_limit: ?usize = null,
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
+    oversized: ?*std.atomic.Value(usize) = null,
 
     pub fn setLimits(options: *Options, max_file_size: ?u32, memory_mib: ?u32) void {
         if (max_file_size) |size| options.max_file_size = size;
@@ -277,6 +278,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .sink = sink,
         .cache = if (@TypeOf(sink) == *Grep) sink else if (Pool.scoring) sink.cache else null,
         .max_size = max_size,
+        .oversized = options.oversized,
         .source = source,
         .canceled = canceled,
     };
@@ -291,7 +293,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         const initial_limit = if (os == .macos and prefiltered and options.thread_limit == null) 6 else max_readers;
         tree.max_threads = @min(count, initial_limit);
         tree.spare_threads = count - tree.max_threads;
-        if (os == .macos and max_size <= 64 << 10) tree.max_file_size = max_size;
+        if (os == .macos and max_size <= 64 << 10 and options.oversized == null) tree.max_file_size = max_size;
         return tree.walk(gpa, io, &pool);
     }
     const workers = switch (source) {
@@ -319,6 +321,7 @@ fn Readers(comptime Sink: type) type {
         sink: Sink,
         cache: ?*Grep,
         max_size: usize,
+        oversized: ?*std.atomic.Value(usize),
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
@@ -945,7 +948,10 @@ fn Readers(comptime Sink: type) type {
         }
 
         fn eligible(pool: *const Pool, stat: Io.File.Stat) bool {
-            return stat.kind == .file and stat.size != 0 and stat.size <= pool.max_size;
+            if (stat.kind != .file or stat.size == 0) return false;
+            if (stat.size <= pool.max_size) return true;
+            if (pool.oversized) |count| _ = count.fetchAdd(1, .monotonic);
+            return false;
         }
 
         fn read(pool: *Pool, path: []const u8, dir: Io.Dir, name: []const u8, worker: *Worker) !void {
