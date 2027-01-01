@@ -34,16 +34,7 @@ pub const Location = struct {
     line: u64,
 };
 
-const Stamp = struct {
-    size: u64,
-    modified: i96,
-    changed: i96,
-    inode: Io.File.INode,
-
-    fn from(stat: Io.File.Stat) Stamp {
-        return .{ .size = stat.size, .modified = stat.mtime.nanoseconds, .changed = stat.ctime.nanoseconds, .inode = stat.inode };
-    }
-};
+const Stamp = Discovery.Stamp;
 
 const File = struct {
     path: []const u8,
@@ -150,9 +141,10 @@ fn attach(g: *Grep, file: *Uncached, stamp: Stamp, summary: Summary) void {
     file.summary = summary;
 }
 
-fn ruledOut(g: *const Grep, path: []const u8, file: *const Uncached, query: *const match.Query) bool {
+fn ruledOut(g: *const Grep, path: []const u8, file: *const Uncached, query: *const match.Query, checked: bool) bool {
     const summary = file.summary orelse return false;
     if (!summary.rulesOut(query)) return false;
+    if (checked) return true;
     const stat = Io.Dir.cwd().statFile(g.io, path, .{ .follow_symlinks = false }) catch return false;
     return std.meta.eql(file.stamp, Stamp.from(stat));
 }
@@ -276,6 +268,10 @@ pub fn load(g: *Grep, source: Source) !void {
 }
 
 pub fn refresh(g: *Grep, source: Source) !bool {
+    return g.refreshWithStamps(source, &.{});
+}
+
+pub fn refreshWithStamps(g: *Grep, source: Source, stamps: []const ?Stamp) !bool {
     const gpa = g.store.gpa;
     const before = g.files.items.len;
     const garbage = g.garbage;
@@ -285,7 +281,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
     for (g.files.items) |*file| file.seen = false;
     g.refreshing = true;
     defer g.refreshing = false;
-    try g.load(source);
+    try scanWithStamps(gpa, g.io, source, g.options, g, null, stamps);
     var changed = g.overflow_changed or before != g.files.items.len or garbage != g.garbage;
     var remaining = g.overflow.count();
     while (remaining > 0) {
@@ -351,6 +347,10 @@ pub const Source = union(enum) {
 };
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
+    return scanWithStamps(gpa, io, source, options, sink, canceled, &.{});
+}
+
+fn scanWithStamps(gpa: Allocator, io: Io, source: Source, options: Options, sink: anytype, canceled: ?*const std.atomic.Value(bool), stamps: []const ?Stamp) !void {
     const max_size = options.max_file_size;
     const Pool = Readers(@TypeOf(sink));
     var pool: Pool = .{
@@ -363,6 +363,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .any_encoding = options.any_encoding,
         .destination = Destination.init(io, options.destination),
         .source = source,
+        .stamps = stamps,
         .canceled = canceled,
     };
     const reader_limit = if (os == .linux and Pool.filtering and source == .tree) 12 else max_readers;
@@ -393,6 +394,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
     if (pool.cache) |cache| {
         var files: usize = 0;
         for (source.snapshot) |chunk| files += chunk.count.load(.acquire);
+        if (stamps.len != files) pool.stamps = &.{};
         cache.reserved = @max(cache.reserved, @min(options.memory / 2, files * summary_reserve + Summary.max_size));
     }
     pool.unstarted = .init(workers - 1);
@@ -420,6 +422,7 @@ fn Readers(comptime Sink: type) type {
         any_encoding: bool,
         destination: ?Destination,
         source: Source,
+        stamps: []const ?Stamp,
         next: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
         group: Io.Group = .init,
@@ -1104,7 +1107,8 @@ fn Readers(comptime Sink: type) type {
                     if (pool.stopped() or i >= g.overflow.count()) return null;
                     const path = g.overflow.keys()[i];
                     worker.uncached = &g.overflow.values()[i];
-                    if (!scoring or !g.ruledOut(path, worker.uncached.?, pool.sink.query)) return path;
+                    const checked = @hasField(Consumer, "checked_contents") and pool.sink.checked_contents;
+                    if (!scoring or !g.ruledOut(path, worker.uncached.?, pool.sink.query, checked)) return path;
                 },
                 .snapshot => |chunks| {
                     const stride = Store.Chunk.max_lines;
@@ -1113,8 +1117,16 @@ fn Readers(comptime Sink: type) type {
                         const i = n / stride;
                         if (i >= chunks.len) return null;
                         const chunk = chunks[i];
-                        if (n % stride < chunk.count.load(.acquire)) return chunk.line(n % stride);
-                        _ = pool.next.fetchMax((i + 1) * stride, .monotonic);
+                        const pos = n % stride;
+                        if (pos >= chunk.count.load(.acquire)) {
+                            _ = pool.next.fetchMax((i + 1) * stride, .monotonic);
+                            continue;
+                        }
+                        const path = chunk.line(pos);
+                        if (Sink != *Grep or pool.stamps.len == 0) return path;
+                        const stamp = pool.stamps[chunk.first_line + pos] orelse return path;
+                        if (stamp.size == 0 or stamp.size > pool.max_size) continue;
+                        if (!pool.sink.keep(path, stamp)) return path;
                     }
                 },
             }
@@ -1147,9 +1159,10 @@ fn Readers(comptime Sink: type) type {
         fn run(pool: *Pool) void {
             const worker = Worker.create(pool) catch |err| return pool.fail(err);
             defer worker.destroy(pool.gpa);
+            if (pool.source == .uncached) pool.startReader() catch {};
             while (!pool.stopped()) {
-                pool.startReader() catch {};
                 const path = pool.nextPath(worker) orelse return;
+                pool.startReader() catch {};
                 pool.read(path, Io.Dir.cwd(), path, worker) catch |err| return pool.fail(err);
             }
         }

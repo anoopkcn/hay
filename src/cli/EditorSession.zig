@@ -30,6 +30,7 @@ const Command = struct {
     len: usize = 0,
     limit: usize = Session.page_size,
     refresh: bool = false,
+    checked_contents: bool = false,
     matching: match.Options = .{},
     grep_options: Grep.Options = .{},
     message: ?[]const u8 = null,
@@ -176,6 +177,8 @@ canceled: std.atomic.Value(bool) = .init(false),
 input_closed: std.atomic.Value(bool) = .init(false),
 scanner: ?Io.Future(void) = null,
 replacement: ?Store = null,
+stamps: std.ArrayList(?Discovery.Stamp) = .empty,
+stamp_generation: ?u64 = null,
 
 pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: Grep.Options, matching: match.Options, out: *Io.Writer) !void {
     var buffer: [32]Event = undefined;
@@ -191,6 +194,7 @@ pub fn serve(gpa: Allocator, io: Io, source: Discovery, grep_options: Grep.Optio
     try server.files.init(gpa, io, source.options.thread_limit);
     defer server.files.deinit();
     defer if (server.contents) |*c| c.deinit(io);
+    defer server.stamps.deinit(gpa);
     try server.startScan(source, &server.files.store);
     defer if (server.replacement) |*next| next.deinit();
     defer if (server.scanner) |*scanner| scanner.await(io);
@@ -219,8 +223,14 @@ fn startScan(s: *EditorSession, source: Discovery, target: *Store) !void {
     s.scanner = try s.io.concurrent(scan, .{ s, source, target });
 }
 
+fn shouldCollectStamps(s: *const EditorSession, cmd: *const Command) bool {
+    if (@import("builtin").os.tag != .macos or s.root.dir == null or !cmd.matching.content) return false;
+    const c = if (s.contents) |*c| c else return false;
+    return c.loader == null and cmd.grep_options.memory != 0 and std.meta.eql(c.grep.options, cmd.grep_options);
+}
+
 fn scan(s: *EditorSession, source: Discovery, target: *Store) void {
-    var paths: Utf8Paths = .{ .store = target };
+    var paths: Utf8Paths = .{ .store = target, .stamps = if (s.stamp_generation != null) &s.stamps else null };
     source.walk(s.gpa, s.io, &paths) catch |err| return s.post(.{ .failed = err });
     target.finish() catch |err| return s.post(.{ .failed = err });
     s.post(.paths_ready);
@@ -230,6 +240,7 @@ fn finishScan(s: *EditorSession) void {
     s.scanner.?.await(s.io);
     s.scanner = null;
     const next = s.replacement orelse return;
+    if (s.stamp_generation != s.generation.load(.acquire)) s.stamps.clearAndFree(s.gpa);
     s.files.invalidate();
     var previous = s.files.store;
     s.files.store = next;
@@ -262,17 +273,18 @@ fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const
     c.first_hits = try s.gpa.dupe(Page.Item, page.items[0..page.len]);
 }
 
-fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: Command) void {
+fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: Command, stamps: []const ?Discovery.Stamp) void {
+    defer s.gpa.free(stamps);
     if (c.initial) {
         s.loadInitial(c, source, &cmd) catch |err| return s.post(.{ .failed = err });
         s.post(.{ .contents_ready = false });
     } else {
-        const changed = c.grep.refresh(source) catch |err| return s.post(.{ .failed = err });
+        const changed = c.grep.refreshWithStamps(source, stamps) catch |err| return s.post(.{ .failed = err });
         s.post(.{ .contents_ready = changed });
     }
 }
 
-fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
+fn prepare(s: *EditorSession, cmd: *Command) !?*Index {
     if (!cmd.matching.content) {
         if (s.scanner != null and s.replacement == null) return null;
         return &s.files;
@@ -303,7 +315,10 @@ fn prepare(s: *EditorSession, cmd: *const Command) !?*Index {
     const c = &s.contents.?;
     c.stale = false;
     if (cmd.grep_options.memory == 0) return &c.index;
-    c.loader = try s.io.concurrent(loadContents, .{ s, c, s.contentSource(), cmd.* });
+    cmd.checked_contents = !c.initial;
+    const stamps = if (s.stamp_generation == cmd.generation) try s.stamps.toOwnedSlice(s.gpa) else &.{};
+    errdefer s.gpa.free(stamps);
+    c.loader = try s.io.concurrent(loadContents, .{ s, c, s.contentSource(), cmd.*, stamps });
     return null;
 }
 
@@ -369,6 +384,8 @@ fn loop(s: *EditorSession) !void {
         if (refresh and s.scanner == null) {
             s.replacement = try .init(s.gpa);
             s.replacement.?.thread_limit = s.root.options.thread_limit;
+            s.stamps.clearRetainingCapacity();
+            s.stamp_generation = if (s.shouldCollectStamps(cmd)) cmd.generation else null;
             try s.startScan(try s.root.reopen(s.io), &s.replacement.?);
             refresh = false;
         }
@@ -551,6 +568,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
             try writePage(&page, matcher, &partial.writer);
             try s.reply(cmd.id, false, partial.writer.buffered());
         }
+        page.checked_contents = cmd.checked_contents;
         const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .uncached = grep };
         try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
     }

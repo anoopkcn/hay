@@ -5,13 +5,25 @@ const Allocator = std.mem.Allocator;
 const Ignore = @import("Ignore.zig");
 const threads = @import("threads.zig");
 const DarwinEntries = @import("DarwinEntries.zig");
+const macos = @import("builtin").os.tag == .macos;
 
 dir: ?Io.Dir,
 prefix: []const u8,
 options: Options,
-max_threads: usize = if (@import("builtin").os.tag == .macos) 6 else 12,
+max_threads: usize = if (macos) 6 else 12,
 max_file_size: ?usize = null,
 spare_threads: usize = 0,
+
+pub const Stamp = struct {
+    size: u64,
+    modified: i96,
+    changed: i96,
+    inode: Io.File.INode,
+
+    pub fn from(stat: Io.File.Stat) Stamp {
+        return .{ .size = stat.size, .modified = stat.mtime.nanoseconds, .changed = stat.ctime.nanoseconds, .inode = stat.inode };
+    }
+};
 
 pub const Target = struct {
     path: []const u8,
@@ -157,8 +169,12 @@ const Queue = struct {
 };
 
 const Worker = struct {
+    const batch_size = 512;
+    const read_size = 128;
+
     names: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(struct { end: usize, directory: bool }) = .empty,
+    stamps: []?Stamp = &.{},
     path: std.ArrayList(u8) = .empty,
     output: std.ArrayList(u8) = .empty,
     matches: std.ArrayList(u8) = .empty,
@@ -166,22 +182,24 @@ const Worker = struct {
     fn deinit(w: *Worker, gpa: Allocator) void {
         w.names.deinit(gpa);
         w.entries.deinit(gpa);
+        gpa.free(w.stamps);
         w.path.deinit(gpa);
         w.output.deinit(gpa);
         w.matches.deinit(gpa);
     }
 
     fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, bulk: *DarwinEntries, options: Options) !Ignore.Rules.Files {
-        var entries: [128]Io.Dir.Entry = undefined;
+        var entries: [read_size]Io.Dir.Entry = undefined;
         w.names.clearRetainingCapacity();
         w.entries.clearRetainingCapacity();
         var found: Ignore.Rules.Files = .{ .repository = false, .gitignore = false, .ignore = false };
-        while (reader.state != .finished and w.entries.items.len < 512) {
-            const n = if (@import("builtin").os.tag == .macos)
-                try bulk.read(io, reader, &entries)
+        while (reader.state != .finished and w.entries.items.len < batch_size) {
+            const start = w.entries.items.len;
+            const n = if (macos)
+                try bulk.read(io, reader, &entries, if (w.stamps.len > 0) w.stamps[start..] else null)
             else
                 try reader.read(io, &entries);
-            for (entries[0..n]) |entry| {
+            for (entries[0..n], start..) |entry, i| {
                 const name = entry.name;
                 if (name[0] == '.') {
                     if (std.mem.eql(u8, name, ".git")) found.repository = true;
@@ -196,6 +214,7 @@ const Worker = struct {
                     entry.kind;
                 if (kind != .directory and kind != .file) continue;
                 try w.names.appendSlice(gpa, name);
+                if (macos and w.stamps.len > 0) w.stamps[w.entries.items.len] = w.stamps[i];
                 try w.entries.append(gpa, .{ .end = w.names.items.len, .directory = kind == .directory });
             }
         }
@@ -208,6 +227,7 @@ fn Workers(comptime Sink: type) type {
         const Pool = @This();
         const Output = @typeInfo(Sink).pointer.child;
         const reads_files = @hasDecl(Output, "readPaths");
+        const can_stamp = macos and @hasDecl(Output, "appendStamped");
         const Local = struct {
             id: usize,
             busy: bool = false,
@@ -359,6 +379,8 @@ fn Workers(comptime Sink: type) type {
         fn scan(pool: *Pool, local: *Local, dir: Io.Dir, job: Job) !void {
             const w = &local.listing;
             const options = pool.source.options;
+            if (can_stamp and pool.sink.stamps != null and w.stamps.len == 0)
+                w.stamps = try pool.gpa.alloc(?Stamp, Worker.batch_size + Worker.read_size);
             const base = job.path.len + 1;
             w.path.clearRetainingCapacity();
             try w.path.appendSlice(pool.gpa, job.path);
@@ -376,7 +398,8 @@ fn Workers(comptime Sink: type) type {
                     first = false;
                 }
                 var start: usize = 0;
-                for (w.entries.items) |entry| {
+                var count: usize = 0;
+                for (w.entries.items, 0..) |entry, i| {
                     const name = w.names.items[start..entry.end];
                     start = entry.end;
                     w.path.items.len = base;
@@ -395,9 +418,16 @@ fn Workers(comptime Sink: type) type {
                     if (prefix.len > 0 and prefix[prefix.len - 1] != '/') try w.output.append(pool.gpa, '/');
                     try w.output.appendSlice(pool.gpa, path[pool.root_len..]);
                     try w.output.append(pool.gpa, '\n');
-                    if (w.output.items.len >= 32768) try pool.flush(local, dir);
+                    if (can_stamp and w.stamps.len != 0) {
+                        w.stamps[count] = w.stamps[i];
+                        count += 1;
+                    }
+                    if (w.output.items.len >= 32768) {
+                        try pool.flush(local, dir, count);
+                        count = 0;
+                    }
                 }
-                try pool.flush(local, dir);
+                try pool.flush(local, dir, count);
             }
         }
 
@@ -416,7 +446,7 @@ fn Workers(comptime Sink: type) type {
             try pool.readFiles(local, dir, rest);
         }
 
-        fn flush(pool: *Pool, local: *Local, dir: Io.Dir) !void {
+        fn flush(pool: *Pool, local: *Local, dir: Io.Dir, count: usize) !void {
             const w = &local.listing;
             if (w.output.items.len == 0) return;
             defer w.output.clearRetainingCapacity();
@@ -427,7 +457,12 @@ fn Workers(comptime Sink: type) type {
             pool.output_mutex.lockUncancelable(pool.io);
             defer pool.output_mutex.unlock(pool.io);
             if (pool.output_error) |err| return err;
-            const result = if (filter and ready) pool.sink.writeBatch(w.matches.items) else pool.sink.append(w.output.items);
+            const result = if (can_stamp and count != 0)
+                pool.sink.appendStamped(w.output.items, w.stamps[0..count])
+            else if (filter and ready)
+                pool.sink.writeBatch(w.matches.items)
+            else
+                pool.sink.append(w.output.items);
             result catch |err| {
                 pool.output_error = err;
                 return err;

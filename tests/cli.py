@@ -1216,6 +1216,37 @@ class Cli(unittest.TestCase):
                 path.unlink()
                 self.assertEqual(search("swapped", literal=True), [])
 
+    def test_refresh_checks_apply_only_to_the_current_grep_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cached = root / "small"
+            overflow = root / "large"
+            cached.write_text("before\n")
+            overflow.write_text("before\n" + "row\n" * 300000)
+            time.sleep(1.1)
+            with self.session("-sj", "-m", "1", "-S", "2000000", cwd=tmp) as child:
+                def search(refresh=False):
+                    page = self.session_pages(child, 1, "needle", mode="grep", literal=True, refresh=refresh)[-1]
+                    return sorted(hit["path"] for hit in page["results"])
+
+                def edit(path):
+                    before = path.stat()
+                    with path.open("r+") as file:
+                        file.write("needle")
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+                self.assertEqual(search(), [])
+                edit(cached)
+                self.assertEqual(search(refresh=True), ["small"])
+                edit(overflow)
+                self.assertEqual(search(), ["large", "small"])
+                overflow.rename(root / "renamed")
+                cached.unlink()
+                self.assertEqual(search(refresh=True), ["renamed"])
+                (root / "renamed").write_text("")
+                self.assertEqual(search(refresh=True), [])
+                self.assertEqual(self.session_pages(child, 1, "", mode="files")[-1]["results"], ["renamed"])
+
     def test_session_keeps_chunk_boundaries_searchable_as_the_tree_outgrows_the_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

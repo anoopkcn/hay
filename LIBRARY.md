@@ -79,6 +79,8 @@ File visitors return the number delivered. Index visitors return the total match
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
 
+For a directory snapshot, `Grep.refreshWithStamps` accepts one optional `Discovery.Stamp` per path in snapshot order. Use metadata from the same directory walk and keep it alive until the call returns. Hay checks missing entries individually and ignores the entire list if the counts differ. Like `Grep.refresh`, the call updates the cache and returns whether it changed. If the refresh fails, propagate the error. Set `Page.checked_contents` only when searching uncached files in the same request as a successful refresh. Later requests need fresh checks.
+
 If you already have the start of a file in memory, `hay.threads.planPathFromSample` uses the file size in bytes, query and optional thread limit to choose a search plan without reading the file again. It uses the first KiB to estimate match density and skips that estimate for shorter samples. Zero workers means to search the file as a whole. When `collect` is true, the library can save sparse matches during validation.
 
 For direct access to a `Store.Chunk`, `reserveGrams` and `ensureGrams` use the original 32 KiB table. To choose a size, pass the store allocator, the published line count and either `.full` or `.compact` (16 KiB) to `reserveBlockIndex`. Changing sizes frees the previous table and invalidates borrowed pointers. Reserve or build a table only while you have exclusive access to the chunk. A full chunk of up to 1 MiB is eligible unless it already has a fuzzy index.
