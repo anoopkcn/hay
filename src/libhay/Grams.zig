@@ -39,13 +39,13 @@ pub fn build(table: *Grams, chunk: *const Chunk, count: usize) void {
     }
 }
 
-fn lookup(table: *const Grams, raw: u32, comptime n: usize) u64 {
+pub fn lookup(table: *const Grams, raw: u32, comptime n: usize) u64 {
     if (n == 3) return table.bits[triple(raw)];
     const entries: @Vector(ways, u64) = table.bits[pair(raw)..][0..ways].*;
     return @reduce(.Or, entries);
 }
 
-fn mask(table: *const Grams, text: []const u8, comptime n: usize, fold: bool) u64 {
+fn mask(table: anytype, text: []const u8, comptime n: usize, fold: bool) u64 {
     const raw = std.mem.readInt(@Int(.unsigned, 8 * n), text[0..n], .little);
     var result = table.lookup(raw, n);
     if (!fold) return result;
@@ -58,14 +58,14 @@ fn mask(table: *const Grams, text: []const u8, comptime n: usize, fold: bool) u6
     return result;
 }
 
-fn candidates(table: *const Grams, text: []const u8, fold: bool) u64 {
+fn candidates(table: anytype, text: []const u8, fold: bool) u64 {
     if (text.len < 2) return all;
-    if (text.len == 2) return table.mask(text, 2, fold);
+    if (text.len == 2) return mask(table, text, 2, fold);
     var found = all;
     const stride = 1 + (text.len - 3) / 16;
     var at: usize = 0;
     while (at + 3 <= text.len and found != 0) : (at += stride) {
-        found &= table.mask(text[at..], 3, fold);
+        found &= mask(table, text[at..], 3, fold);
     }
     return found;
 }
@@ -77,18 +77,18 @@ pub fn useful(query: *const Query) bool {
 }
 
 pub fn select(table: *const Grams, query: *const Query) u64 {
-    const blocks = table.required(query);
+    const blocks = required(table, query);
     return if (@popCount(blocks) > 48) all else blocks;
 }
 
-fn required(table: *const Grams, query: *const Query) u64 {
-    if (query.literal_text) |text| return table.candidates(text, query.ignore_case);
+pub fn required(table: anytype, query: *const Query) u64 {
+    if (query.literal_text) |text| return candidates(table, text, query.ignore_case);
     const re = query.regex orelse return all;
     var result = all;
     for (re.filter.probes[0..re.filter.count]) |*probe| {
         if (probe.len < 2) continue;
         var choices: u64 = 0;
-        for (probe.texts[0..probe.count]) |*text| choices |= table.candidates(text[0..probe.len], re.fold);
+        for (probe.texts[0..probe.count]) |*text| choices |= candidates(table, text[0..probe.len], re.fold);
         result &= choices;
         if (result == 0) break;
     }
@@ -117,10 +117,10 @@ test "the last pair of a block and all case variants survive the shared lookup" 
     const chunk = store.chunks[0];
     chunk.reserveGrams(std.testing.allocator, Chunk.max_lines);
     const table = chunk.ensureGrams().?;
-    try std.testing.expectEqual(1, table.candidates("qZ", true));
-    try std.testing.expectEqual(2, table.candidates("pQr", false));
+    try std.testing.expectEqual(1, candidates(table, "qZ", true));
+    try std.testing.expectEqual(2, candidates(table, "pQr", false));
     const last: u64 = 1 << 63;
-    try std.testing.expectEqual(last | 2, table.candidates("pqr", true));
+    try std.testing.expectEqual(last | 2, candidates(table, "pqr", true));
     var mask_bits = last | 3;
     try std.testing.expectEqual(.{ 0, 128 }, nextRun(&mask_bits, Chunk.max_lines).?);
     try std.testing.expectEqual(.{ 4032, 4096 }, nextRun(&mask_bits, Chunk.max_lines).?);

@@ -550,7 +550,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
             try writePage(&page, matcher, &partial.writer);
             try s.reply(cmd.id, false, partial.writer.buffered());
         }
-        const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .paths = grep.overflow.keys() };
+        const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .uncached = grep };
         try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
     }
     if (s.canceled.load(.acquire)) return false;

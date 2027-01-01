@@ -273,7 +273,7 @@ Each row shows the median of five sessions. The first three requests used differ
 | idli | Kernel | 0 | 61.18 | 53.82 | 52.98 | 53.53 | 27.0 |
 | idli | Kernel | 256 | 133.46 | 46.60 | 47.65 | 45.12 | 223.2 |
 
-On idli, Linux inotify counted 256 opens on the first request for 256 files at each budget. With 0, 64 and 256 MiB, each later request opened 256, 186 and 0 files respectively. Hay rereads uncached files so edits can appear on the next query.
+On idli, Linux inotify counted 256 opens on the first request for 256 files at each budget. With 0, 64 and 256 MiB, each later request opened 256, 186 and 0 files respectively. That build reread every uncached file so edits could appear on the next query. Hay now keeps a summary of each uncached file in memory and opens only those that may contain a match. The session measurements in this section were made before that change.
 
 ### Typing and refreshing
 

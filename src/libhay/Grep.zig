@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
+const Summary = @import("Summary.zig");
 const match = @import("match.zig");
 const literal = @import("literal.zig");
 const text = @import("text.zig");
@@ -12,6 +13,7 @@ const threads = @import("threads.zig");
 const os = @import("builtin").os.tag;
 const max_readers: usize = if (os == .macos) 12 else 8;
 const probe_size = 16 << 10;
+const summary_reserve = 512;
 
 pub const Options = struct {
     thread_limit: ?usize = null,
@@ -55,6 +57,7 @@ const File = struct {
 const Uncached = struct {
     stamp: Stamp,
     cost: usize,
+    summary: ?Summary = null,
     seen: bool = true,
 };
 
@@ -67,6 +70,9 @@ by_path: std.StringHashMapUnmanaged(usize) = .empty,
 overflow: std.StringArrayHashMapUnmanaged(Uncached) = .empty,
 overflow_changed: bool = false,
 used: std.atomic.Value(usize) = .init(0),
+reserved: usize = 0,
+summarized: std.atomic.Value(usize) = .init(0),
+crowded: std.atomic.Value(bool) = .init(false),
 garbage: usize = 0,
 mutex: Io.Mutex = .init,
 progress: ?struct {
@@ -79,7 +85,10 @@ refreshing: bool = false,
 pub fn deinit(g: *Grep) void {
     const gpa = g.store.gpa;
     for (g.files.items) |file| gpa.free(file.path);
-    for (g.overflow.keys()) |path| gpa.free(path);
+    for (g.overflow.keys(), g.overflow.values()) |path, *file| {
+        g.forget(file);
+        gpa.free(path);
+    }
     g.files.deinit(gpa);
     g.by_path.deinit(gpa);
     g.overflow.deinit(gpa);
@@ -103,11 +112,53 @@ pub fn loadedLocation(g: *const Grep, index: Store.LineIndex) Location {
     return .{ .path = file.path, .line = ordinal - file.first + 1 };
 }
 
+fn room(g: *const Grep) usize {
+    return g.options.memory - g.reserved -| g.used.load(.monotonic);
+}
+
+fn forget(g: *Grep, file: *Uncached) void {
+    const summary = file.summary orelse return;
+    _ = g.summarized.fetchSub(@sizeOf(u64) * summary.bits.len, .monotonic);
+    g.store.gpa.free(summary.bits);
+    file.summary = null;
+}
+
+fn summarize(g: *Grep, scratch: *Summary.Scratch, stamp: Stamp, data: ?[]const u8) !?Summary {
+    const settled = Io.Timestamp.now(g.io, .real).nanoseconds - std.time.ns_per_s;
+    if (stamp.modified > settled or stamp.changed > settled) return null;
+    const bytes = data orelse return .{ .bits = &.{} };
+    if (g.crowded.load(.monotonic)) return null;
+    const bits = Summary.collect(scratch, bytes).bits;
+    const size = @sizeOf(u64) * bits.len;
+    const limit = @min(g.reserved, g.options.memory -| g.used.load(.monotonic));
+    if (g.summarized.fetchAdd(size, .monotonic) + size > limit) {
+        _ = g.summarized.fetchSub(size, .monotonic);
+        g.crowded.store(true, .monotonic);
+        return null;
+    }
+    errdefer _ = g.summarized.fetchSub(size, .monotonic);
+    return .{ .bits = try g.store.gpa.dupe(u64, bits) };
+}
+
+fn attach(g: *Grep, file: *Uncached, stamp: Stamp, summary: Summary) void {
+    g.forget(file);
+    if (!std.meta.eql(file.stamp, stamp)) file.cost = @intCast(stamp.size);
+    file.stamp = stamp;
+    file.summary = summary;
+}
+
+fn ruledOut(g: *const Grep, path: []const u8, file: *const Uncached, query: *const match.Query) bool {
+    const summary = file.summary orelse return false;
+    if (!summary.rulesOut(query)) return false;
+    const stat = Io.Dir.cwd().statFile(g.io, path, .{ .follow_symlinks = false }) catch return false;
+    return std.meta.eql(file.stamp, Stamp.from(stat));
+}
+
 fn keep(g: *Grep, path: []const u8, stamp: Stamp) bool {
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     if (g.overflow.getPtr(path)) |file| {
-        if (file.cost <= g.options.memory -| g.used.raw or !std.meta.eql(file.stamp, stamp)) return false;
+        if (file.cost <= g.room() or !std.meta.eql(file.stamp, stamp)) return false;
         file.seen = true;
         return true;
     }
@@ -140,6 +191,7 @@ fn deferFile(g: *Grep, path: []const u8, stamp: Stamp, cost: usize) !void {
     g.overflow_changed = true;
     const uncached: Uncached = .{ .stamp = stamp, .cost = cost };
     if (g.overflow.getPtr(path)) |file| {
+        g.forget(file);
         file.* = uncached;
         return;
     }
@@ -149,7 +201,7 @@ fn deferFile(g: *Grep, path: []const u8, stamp: Stamp, cost: usize) !void {
 }
 
 fn deferRead(g: *Grep, path: []const u8, stamp: Stamp) !bool {
-    if (stamp.size <= g.options.memory -| g.used.load(.monotonic)) return false;
+    if (stamp.size <= g.room()) return false;
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     try g.deferFile(path, stamp, @intCast(stamp.size));
@@ -177,7 +229,7 @@ fn consumeSource(g: *Grep, path: []const u8, stamp: Stamp, data: []const u8, cou
     g.mutex.lockUncancelable(g.io);
     defer g.mutex.unlock(g.io);
     const cost = cacheCost(data, count);
-    if (cost > g.options.memory -| g.used.raw) {
+    if (cost > g.room()) {
         try g.deferFile(path, stamp, cost);
         return false;
     }
@@ -224,6 +276,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
     const before = g.files.items.len;
     const garbage = g.garbage;
     g.overflow_changed = false;
+    g.crowded.store(false, .monotonic);
     for (g.overflow.values()) |*file| file.seen = false;
     for (g.files.items) |*file| file.seen = false;
     g.refreshing = true;
@@ -235,6 +288,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
         remaining -= 1;
         if (g.overflow.values()[remaining].seen) continue;
         const path = g.overflow.keys()[remaining];
+        g.forget(&g.overflow.values()[remaining]);
         g.overflow.swapRemoveAt(remaining);
         gpa.free(path);
         changed = true;
@@ -244,7 +298,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
         g.retire(file);
         changed = true;
     }
-    if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.garbage > g.options.memory - g.used.raw or g.overflow.count() != 0)) {
+    if (g.garbage != 0 and (g.garbage > g.used.raw / 4 or g.garbage > g.room() or g.overflow.count() != 0)) {
         var store: Store = try .init(gpa);
         store.thread_limit = g.store.thread_limit;
         errdefer store.deinit();
@@ -254,6 +308,8 @@ pub fn refresh(g: *Grep, source: Source) !bool {
             if (file.live) try fresh.add(file.path, file.stamp, file.data, file.count, null);
         }
         fresh.overflow = g.overflow;
+        fresh.reserved = g.reserved;
+        fresh.summarized = g.summarized;
         g.overflow = .empty;
         const dest = g.store;
         g.deinit();
@@ -268,7 +324,7 @@ pub fn refresh(g: *Grep, source: Source) !bool {
 pub const Source = union(enum) {
     tree: Discovery,
     snapshot: []const *Store.Chunk,
-    paths: []const []const u8,
+    uncached: *Grep,
 };
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
@@ -307,9 +363,14 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
     const workers = switch (source) {
         .tree => unreachable,
         .snapshot => |chunks| if (chunks.len == 0) 0 else @min(count, chunks[0].count.load(.acquire)),
-        .paths => |paths| @min(count, paths.len),
+        .uncached => |g| @min(count, g.overflow.count()),
     };
     if (workers == 0) return;
+    if (pool.cache) |cache| {
+        var files: usize = 0;
+        for (source.snapshot) |chunk| files += chunk.count.load(.acquire);
+        cache.reserved = @max(cache.reserved, @min(options.memory / 2, files * summary_reserve + Summary.max_size));
+    }
     pool.unstarted = .init(workers - 1);
     pool.run();
     try pool.group.await(io);
@@ -345,6 +406,8 @@ fn Readers(comptime Sink: type) type {
             buffer: std.ArrayList(u8) = .empty,
             state: State,
             index: Store.FileIndex,
+            scratch: if (scoring) Summary.Scratch else void,
+            uncached: ?*Uncached,
             files_for_expansion: usize,
             rejected: usize,
 
@@ -354,6 +417,7 @@ fn Readers(comptime Sink: type) type {
                 worker.index = .{};
                 worker.files_for_expansion = 0;
                 worker.rejected = 0;
+                worker.uncached = null;
                 if (filtering) worker.state.init(pool.gpa, pool.sink.query) else worker.state = if (scoring) .{} else {};
                 return worker;
             }
@@ -919,6 +983,21 @@ fn Readers(comptime Sink: type) type {
             }
         };
 
+        fn summarize(pool: *Pool, worker: *Worker, path: []const u8, stat: Io.File.Stat, data: ?[]const u8) !void {
+            if (!scoring or pool.stopped()) return;
+            const stamp: Stamp = .from(stat);
+            if (worker.uncached) |file| {
+                if (file.summary != null and std.meta.eql(file.stamp, stamp)) return;
+                const grep = pool.source.uncached;
+                return grep.attach(file, stamp, try grep.summarize(&worker.scratch, stamp, data) orelse return);
+            }
+            const grep = pool.cache orelse return;
+            const summary = try grep.summarize(&worker.scratch, stamp, data) orelse return;
+            grep.mutex.lockUncancelable(pool.io);
+            defer grep.mutex.unlock(pool.io);
+            if (grep.overflow.getPtr(path)) |file| grep.attach(file, stamp, summary);
+        }
+
         fn stopped(pool: *Pool) bool {
             if (scoring and pool.cache == null and pool.sink.full()) return true;
             return if (pool.canceled) |flag| flag.load(.monotonic) else false;
@@ -932,12 +1011,15 @@ fn Readers(comptime Sink: type) type {
             }
         }
 
-        fn nextPath(pool: *Pool) ?[]const u8 {
+        fn nextPath(pool: *Pool, worker: *Worker) ?[]const u8 {
             switch (pool.source) {
                 .tree => unreachable,
-                .paths => |paths| {
+                .uncached => |g| while (true) {
                     const i = pool.next.fetchAdd(1, .monotonic);
-                    return if (i < paths.len) paths[i] else null;
+                    if (pool.stopped() or i >= g.overflow.count()) return null;
+                    const path = g.overflow.keys()[i];
+                    worker.uncached = &g.overflow.values()[i];
+                    if (!scoring or !g.ruledOut(path, worker.uncached.?, pool.sink.query)) return path;
                 },
                 .snapshot => |chunks| {
                     const stride = Store.Chunk.max_lines;
@@ -981,8 +1063,8 @@ fn Readers(comptime Sink: type) type {
             const worker = Worker.create(pool) catch |err| return pool.fail(err);
             defer worker.destroy(pool.gpa);
             while (!pool.stopped()) {
-                const path = pool.nextPath() orelse return;
                 pool.startReader() catch {};
+                const path = pool.nextPath(worker) orelse return;
                 pool.read(path, Io.Dir.cwd(), path, worker) catch |err| return pool.fail(err);
             }
         }
@@ -1085,7 +1167,7 @@ fn Readers(comptime Sink: type) type {
             if (filtering) try pool.sink.flushOverdue();
             const score = scoring and !pool.sink.full() and !pool.sink.canceled.load(.monotonic);
             const check_cache = if (pool.cache) |cache|
-                cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)
+                cache.refreshing or (!score and cache.room() < pool.max_size)
             else
                 false;
             if (check_cache or (os == .linux and worker.rejected >= 4 and pool.oversized == null)) {
@@ -1145,16 +1227,18 @@ fn Readers(comptime Sink: type) type {
             const probed: usize = if (stat.size >= 4 * probe_size) probe_size else 0;
             if (probed != 0) {
                 readExact(io, file, buffer.items[0..probed], 0) catch |err| return pool.readFailed(err);
-                if (isBinary(buffer.items[0..probed])) return;
+                if (isBinary(buffer.items[0..probed])) return pool.summarize(worker, path, stat, null);
             }
             readExact(io, file, buffer.items[probed..], probed) catch |err| return pool.readFailed(err);
             if (os == .linux and filtering) worker.files_for_expansion +|= 1;
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0, pool.any_encoding);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
-            const info = text.inspect(buffer.items, false) orelse pool.inspectBytes(buffer.items, false) orelse return;
+            const info = text.inspect(buffer.items, false) orelse pool.inspectBytes(buffer.items, false) orelse
+                return pool.summarize(worker, path, stat, null);
             const data = text.normalize(buffer, info.cr);
             if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;
             if (scoring and score) try pool.sink.scoreFile(state, path, data);
+            return pool.summarize(worker, path, stat, data);
         }
     };
 }

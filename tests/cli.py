@@ -1117,6 +1117,57 @@ class Cli(unittest.TestCase):
                         self.assertCountEqual([hit["path"] for hit in hits], paths)
                         self.assertCountEqual(opens(), paths if seq == 1 else uncached)
 
+            with self.subTest("ruled out"), self.session("-sjHI", "-S", "2000000", "-m", "1", cwd=tmp) as child:
+                time.sleep(1.1)
+                expected = [("needle", paths), ("needle", ["dense", "large"]), ("absent", []), ("n.*[xyz]{2}absent", [])]
+                for seq, (query, opened) in enumerate(expected, 1):
+                    found = self.session_pages(child, seq, query, mode="grep", regex=True)[-1]["results"]
+                    self.assertCountEqual([hit["path"] for hit in found], paths if query == "needle" else [])
+                    self.assertCountEqual(opens(), opened)
+
+    def test_session_finds_every_edit_of_an_uncached_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            other = Path(tmp, "other")
+            rows = "row\n" * 60000
+            path.write_text(rows + "first\n")
+            other.write_bytes(b"\0" * 1500000)
+            time.sleep(1.1)
+            with self.session("-sj", "-S", "2000000", "-m", "1", cwd=tmp) as child:
+                seq = 0
+
+                def search(query, **options):
+                    nonlocal seq
+                    seq += 1
+                    page = self.session_pages(child, seq, query, mode="grep", **options)[-1]
+                    return [hit["text"] for hit in page["results"]]
+
+                self.assertEqual(search(""), [])
+                for query in ("first", "fresh", "Later", "swapped", "text"):
+                    self.assertEqual(search(query, literal=True), ["first"] if query == "first" else [])
+                self.assertEqual(search("FIRST", literal=True, ignore_case=True), ["first"])
+                self.assertEqual(search("fi[r-s]+t$", regex=True), ["first"])
+                self.assertEqual(search("FIRST", literal=True), [])
+                before = path.stat()
+                with path.open("r+") as file:
+                    file.seek(len(rows))
+                    file.write("fresh")
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, before.st_size)
+                self.assertEqual(search("fresh", literal=True), ["fresh"])
+                self.assertEqual(search("first", literal=True), [])
+                with path.open("a") as file:
+                    file.write("Later\n")
+                self.assertEqual(search("Later", literal=True), ["Later"])
+                replacement = Path(tmp, "replacement")
+                replacement.write_text(rows + "swapped\n")
+                replacement.replace(path)
+                self.assertEqual(search("swapped", literal=True), ["swapped"])
+                other.write_text("row\n" * 60000 + "text\n")
+                self.assertEqual(search("text", literal=True), ["text"])
+                path.unlink()
+                self.assertEqual(search("swapped", literal=True), [])
+
     def test_grep_refresh_reuses_the_replaced_files_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")
