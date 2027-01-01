@@ -123,7 +123,7 @@ hay -fzp --in ~/develop
 
 When you print literal or regex matches with `--in file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread.
 
-When printing literal or regex matches from a directory, Hay sends the first batch of results to standard output as soon as it is ready. Later batches can share a write. Hay flushes the output when a batch arrives at least a millisecond after the previous flush and when the search ends.
+When printing literal or regex matches from a directory, Hay sends the first batch of results to standard output as soon as it is ready. Batches that arrive within a millisecond of each other can share a write. Workers check for waiting results before they read each file, so a match does not have to wait for the next one or for the search to end.
 
 When printing fuzzy matches with `-z --in`, Hay only indexes files that can contain a match. The picker and sessions keep files available for later queries.
 

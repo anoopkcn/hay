@@ -1133,6 +1133,33 @@ test "directory search flushes the first matching batch before the final stdout 
     try std.testing.expectEqual("one:2:1:hit\n".len, out.count);
 }
 
+test "directory search flushes waiting results before it reads another file" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "hit\n" });
+    try tmp.dir.createDir(io, "other", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/two", .data = "miss\n" });
+    var buffer: [256]u8 = undefined;
+    var out: Io.Writer.Discarding = .init(&buffer);
+    const query: match.Query = .{ .literal_text = "hit", .content = true };
+    var sink: Grep.Filter(Output) = .{
+        .io = io,
+        .output = .{ .out = &out.writer, .color = false },
+        .query = &query,
+        .full_span = false,
+        .next_flush = std.math.maxInt(i64) - 1,
+    };
+    const options: Discovery.Options = .{ .no_ignore = true };
+    for ([_][]const u8{ ".", "other" }, [_]usize{ 0, "one:1:1:hit\n".len }) |path, expected| {
+        const tree: Discovery = .{ .dir = try tmp.dir.openDir(io, path, .{ .iterate = true }), .prefix = "", .options = options };
+        try Grep.scan(gpa, io, .{ .tree = tree }, .{ .thread_limit = 1 }, &sink, null);
+        try std.testing.expectEqual(expected, out.count);
+        sink.overdue_at.store(0, .monotonic);
+    }
+}
+
 test "pipe workers flush before EOF and preserve order across slot reuse" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

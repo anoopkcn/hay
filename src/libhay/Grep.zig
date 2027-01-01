@@ -552,6 +552,7 @@ fn Readers(comptime Sink: type) type {
                     worker.state.waitTurn(p.pool.io);
                     piece.done.set(p.pool.io);
                 }
+                try p.pool.sink.flushOverdue();
                 if (piece.saved) |hits| {
                     const sink = p.pool.sink;
                     defer sink.unlock(&worker.state);
@@ -957,6 +958,7 @@ fn Readers(comptime Sink: type) type {
         fn read(pool: *Pool, path: []const u8, dir: Io.Dir, name: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const state = &worker.state;
+            if (filtering) try pool.sink.flushOverdue();
             const score = scoring and !pool.sink.full() and !pool.sink.canceled.load(.monotonic);
             const check_cache = if (pool.cache) |cache|
                 cache.refreshing or (!score and cache.options.memory -| cache.used.load(.monotonic) < pool.max_size)
@@ -1044,9 +1046,11 @@ pub fn Filter(comptime Output: type) type {
         mutex: Io.Mutex = .init,
         printed: bool = false,
         failed: bool = false,
-        next_flush: i96 = 0,
+        next_flush: i64 = 0,
+        overdue_at: std.atomic.Value(i64) = .init(never),
 
         const flush_size = 4 << 20;
+        const never = std.math.maxInt(i64);
 
         const State = struct {
             output: Io.Writer.Allocating,
@@ -1155,13 +1159,35 @@ pub fn Filter(comptime Output: type) type {
             if (s.failed) return error.WriteFailed;
             errdefer s.failed = true;
             try s.output.out.writeAll(state.output.written());
-            const now = Io.Timestamp.now(s.io, .awake).nanoseconds;
-            if (!s.printed or now >= s.next_flush) {
-                try s.output.out.flush();
-                s.next_flush = now + std.time.ns_per_ms;
-            }
+            const now = s.timestamp();
+            if (now >= s.next_flush)
+                try s.flushOutput(now)
+            else
+                s.overdue_at.store(s.next_flush, .monotonic);
             s.printed = true;
             state.output.clearRetainingCapacity();
+        }
+
+        fn flushOverdue(s: *Self) !void {
+            if (!buffered) return;
+            const due = s.overdue_at.load(.monotonic);
+            if (due == never) return;
+            const now = s.timestamp();
+            if (now < due or !s.mutex.tryLock()) return;
+            defer s.mutex.unlock(s.io);
+            if (s.failed) return error.WriteFailed;
+            errdefer s.failed = true;
+            try s.flushOutput(now);
+        }
+
+        fn flushOutput(s: *Self, now: i64) !void {
+            s.overdue_at.store(never, .monotonic);
+            try s.output.out.flush();
+            s.next_flush = now + std.time.ns_per_ms;
+        }
+
+        fn timestamp(s: *const Self) i64 {
+            return @intCast(Io.Timestamp.now(s.io, .awake).nanoseconds);
         }
     };
 }
