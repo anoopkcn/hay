@@ -1802,9 +1802,8 @@ class Cli(unittest.TestCase):
     def test_directory_search_survives_a_growing_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")
-            split_size = (256 if sys.platform == "linux" else 16) << 20
-            path.write_bytes(b"first needle\n" + b"other line\n" * (split_size // 11))
-            self.assertGreater(path.stat().st_size, split_size)
+            path.write_bytes(b"first needle\n" + b"other line\n" * (17 << 17))
+            self.assertGreater(path.stat().st_size, 16 << 20)
             grow = "import sys\nwhile True: sys.stdout.write('more\\n'); sys.stdout.flush()"
             with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
                 try:

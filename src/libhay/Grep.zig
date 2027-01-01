@@ -323,7 +323,7 @@ fn Readers(comptime Sink: type) type {
         const scoring = @hasDecl(Consumer, "scoreFile");
         const filtering = Consumer != Grep and !scoring;
         const State = if (scoring or filtering) Consumer.State else void;
-        const split_size = if (os == .linux) 256 << 20 else 16 << 20;
+        const split_size = 16 << 20;
 
         gpa: Allocator,
         io: Io,
