@@ -5,7 +5,7 @@ const Query = @import("match.zig").Query;
 
 bits: []const u64,
 
-const max_fill = .{ 2, 5 };
+pub const Density = enum(u8) { detailed = 30, compact = 40 };
 
 pub const max_size = 8 << 10;
 
@@ -25,7 +25,7 @@ inline fn slot(raw: u32) u16 {
     return slots(1, .{@truncate(raw)}, .{@truncate(raw >> 16)})[0];
 }
 
-pub fn collect(scratch: *Scratch, data: []const u8) Summary {
+pub fn collect(scratch: *Scratch, data: []const u8, density: Density) Summary {
     const size: usize = @min(scratch.seen.len, std.math.ceilPowerOfTwoAssert(usize, @max(64, 4 * data.len)));
     const seen = scratch.seen[0..size];
     @memset(seen, 0);
@@ -48,7 +48,7 @@ pub fn collect(scratch: *Scratch, data: []const u8) Summary {
     while (len > 1) {
         var used: usize = 0;
         for (words[0..len]) |word| used += @popCount(word);
-        if (used * max_fill[1] > len * 64 * max_fill[0]) break;
+        if (used * 100 > len * 64 * @backingInt(density)) break;
         len /= 2;
         for (words[0..len], words[len..][0..len]) |*low, high| low.* |= high;
     }
@@ -74,7 +74,7 @@ test "a summary never rules out text that the file contains" {
     var ruled_out: usize = 0;
     for ([_]usize{ 0, 2, 3, 40, 700, 6000, data.len }) |len| {
         for (data[0..len]) |*c| c.* = rng.intRangeAtMost(u8, 'A', 'z');
-        const summary = collect(&scratch, data[0..len]);
+        const summary = collect(&scratch, data[0..len], .compact);
         try std.testing.expect(std.math.isPowerOfTwo(summary.bits.len));
         for (0..200) |_| {
             const size = rng.intRangeAtMost(usize, 1, 24);
@@ -93,10 +93,10 @@ test "a summary never rules out text that the file contains" {
     }
     try std.testing.expect(ruled_out > 800);
     @memset(&data, 'x');
-    try std.testing.expectEqual(1, collect(&scratch, &data).bits.len);
+    try std.testing.expectEqual(1, collect(&scratch, &data, .detailed).bits.len);
     var re: match.Regex = undefined;
     const options: match.Options = .{ .content = true, .kind = .regex };
-    const summary = collect(&scratch, "PM_SUSPEND\nmain\n");
+    const summary = collect(&scratch, "PM_SUSPEND\nmain\n", .detailed);
     try std.testing.expect(summary.rulesOut(&(try options.parse("[A-Z]+_RESUME", &re))));
     try std.testing.expect(!summary.rulesOut(&(try options.parse("[A-Z]+_SUSPEND|x", &re))));
     try std.testing.expect(!summary.rulesOut(&(try options.parse("\\w{5}", &re))));

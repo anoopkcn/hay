@@ -128,9 +128,11 @@ fn summarize(g: *Grep, scratch: *Summary.Scratch, stamp: Stamp, data: ?[]const u
     if (stamp.modified > settled or stamp.changed > settled) return null;
     const bytes = data orelse return .{ .bits = &.{} };
     if (g.crowded.load(.monotonic)) return null;
-    const bits = Summary.collect(scratch, bytes).bits;
-    const size = @sizeOf(u64) * bits.len;
     const limit = @min(g.reserved, g.options.memory -| g.used.load(.monotonic));
+    const available = limit -| g.summarized.load(.monotonic);
+    const detailed = g.reserved < g.options.memory / 2 and available >= Summary.max_size;
+    const bits = Summary.collect(scratch, bytes, if (detailed) .detailed else .compact).bits;
+    const size = @sizeOf(u64) * bits.len;
     if (g.summarized.fetchAdd(size, .monotonic) + size > limit) {
         _ = g.summarized.fetchSub(size, .monotonic);
         g.crowded.store(true, .monotonic);
@@ -1407,6 +1409,33 @@ pub fn Filter(comptime Output: type) type {
             return @intCast(Io.Timestamp.now(s.io, .awake).nanoseconds);
         }
     };
+}
+
+test "summaries keep more bits when the reservation has room" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator);
+    defer store.deinit();
+    var g: Grep = .{
+        .store = &store,
+        .io = testing.io,
+        .options = .{ .memory = 4 * Summary.max_size },
+    };
+    defer g.deinit();
+    const data = "The third byte selects a mask and the first pair picks the bucket.\n";
+    const stamp: Stamp = .{ .size = data.len, .modified = 0, .changed = 0, .inode = 0 };
+    var file: Uncached = .{ .stamp = stamp, .cost = data.len };
+    defer g.forget(&file);
+    var scratch: Summary.Scratch = undefined;
+    for ([_]usize{ Summary.max_size, Summary.max_size - 1, g.options.memory / 2 }, [_]usize{ 2, 1, 1 }) |reserved, words| {
+        g.reserved = reserved;
+        const summary = (try g.summarize(&scratch, stamp, data)).?;
+        g.attach(&file, stamp, summary);
+        try testing.expectEqual(words, summary.bits.len);
+        try testing.expectEqual(words * @sizeOf(u64), g.summarized.raw);
+        try testing.expect(!summary.rulesOut(&.{ .literal_text = "picks the bucket" }));
+        g.forget(&file);
+        try testing.expectEqual(0, g.summarized.raw);
+    }
 }
 
 test "parallel single-file load and uncached score preserve UTF-8 seams, CRLF and line numbers" {

@@ -244,7 +244,7 @@ To avoid opening every uncached file, Hay keeps a short summary of each one in m
 
 After replying, Hay can use idle time to index pairs and triples of bytes within the same cache budget. Later searches can skip blocks of 64 lines that lack a required sequence. For example, `[A-Z]+_RESUME` requires `_RESUME`. Hay checks the full regex on candidate lines. A new request interrupts indexing.
 
-Hay chooses the index size after loading the files and after each refresh. If all files fit in the cache, Hay uses 32 KiB for each group of 4096 lines it indexes. Otherwise, it uses 16 KiB per group.
+Hay chooses the index size after loading the files and after each refresh. If all files fit in the cache, Hay uses 32 KiB for each group of 4096 lines it indexes. Otherwise, it uses 16 KiB per group and keeps more precise summaries of uncached files when the budget allows.
 
 Hay also remembers which blocks might contain certain regex patterns as it searches. For example, `\d{2}:\d{2}:\d{2}` and `:\d{2}:\d{2}` both require two digits between colons. Once Hay has checked a group of 4096 lines for that sequence, either query can skip blocks where it was absent. Hay keeps up to four of these summaries per group within the session's cache budget.
 
