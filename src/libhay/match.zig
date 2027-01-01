@@ -860,6 +860,10 @@ pub const PrefixScores = struct {
 ///
 /// Asserts that the term has at least two characters.
 fn vectorScore(t: *const Term, span: *const Span, name_start: usize, s: *Scratch, dest: ?*PrefixScores) ?Scored {
+    if (unrolls_rows and dest == null and t.continuations == 0) switch (t.len) {
+        inline 2...max_unrolled => |len| return scoreUnrolled(len, t, span, name_start, s),
+        else => {},
+    };
     return if (maxTermScore(t.len, max_bonus) <= std.math.maxInt(u8))
         scoreDp(u8, t, span, name_start, s, dest)
     else
@@ -890,6 +894,95 @@ fn scoreDp(
     const cur, const prev = .{ &rows[last & 1], &rows[~last & 1] };
     if (dest) |d| return scoreRow(T, .save_last, t.chars[last], t.continues(last), from, w, split, cur, prev, &s.folded, &s.bonus, d);
     return scoreRow(T, .last, t.chars[last], t.continues(last), from, w, split, cur, prev, &s.folded, &s.bonus, null);
+}
+
+const unrolls_rows = neon_tbl or native_len >= 32;
+
+const max_unrolled = blk: {
+    var len = 2;
+    while (maxTermScore(len + 1, max_bonus) <= std.math.maxInt(u8)) len += 1;
+    break :blk len;
+};
+
+const RowVectors = struct {
+    score: Bytes,
+    run: Bytes,
+    decayed: Bytes,
+
+    const zero: RowVectors = .{ .score = splat(0), .run = splat(0), .decayed = splat(0) };
+};
+
+inline fn shiftIn(before: Bytes, v: Bytes, comptime amount: comptime_int) Bytes {
+    return std.simd.mergeShift(before, v, native_len - amount);
+}
+
+noinline fn scoreUnrolled(comptime len: comptime_int, t: *const Term, span: *const Span, name_start: usize, s: *const Scratch) ?Scored {
+    const columns = std.simd.iota(u8, native_len);
+    const start = span.first[0];
+    const w = span.end - start;
+    const split = name_start -| start;
+    var rows: [len - 1]RowVectors = @splat(.zero);
+    var conflicts: @Vector(native_len, bool) = @splat(false);
+    var before = splat(0);
+    var after = splat(0);
+    var j: usize = 0;
+    while (j < w) : (j += native_len) {
+        const folded: Bytes = s.folded[j..][0..native_len].*;
+        const bonus: Bytes = s.bonus[j..][0..native_len].*;
+        var above: RowVectors = undefined;
+        var above_left: RowVectors = undefined;
+        row: inline for (0..len) |i| {
+            const from = span.first[i] - start -| j;
+            if (from >= native_len) break :row;
+            const eq = (folded == splat(t.chars[i])) & (columns >= splat(@intCast(from)));
+            var score = splat(0);
+            var run = splat(0);
+            const any = @reduce(.Or, eq);
+            if (any) {
+                if (i == 0) {
+                    score = @select(u8, eq, splat(score_match) + bonus + bonus, splat(0));
+                    run = bonus;
+                } else {
+                    const up = shiftIn(above_left.score, above.score, 1);
+                    const up_run = shiftIn(above_left.run, above.run, 1);
+                    const gap_source = shiftIn(above_left.decayed, above.decayed, 2);
+                    const extends = up != splat(0);
+                    const fresh = (bonus > up_run) & (bonus >= splat(bonus_boundary));
+                    const carried = @select(u8, fresh, bonus, up_run);
+                    const run_bonus = @select(u8, fresh, bonus, @max(bonus, up_run, splat(bonus_consecutive)));
+                    const consecutive = @select(u8, extends, up +% splat(score_match) +% run_bonus, splat(0));
+                    const gapped = (gap_source -| splat(gap_start)) +% splat(score_match) +% bonus;
+                    const continues = consecutive >= gapped;
+                    score = @select(u8, eq, @max(consecutive, gapped), splat(0));
+                    run = @select(u8, continues, carried, bonus);
+                    if (i < len - 1) {
+                        conflicts |= eq & extends & ((continues & (carried < bonus)) | (~continues & (carried > bonus)));
+                    }
+                }
+            }
+            if (i == len - 1) {
+                const in_name = columns >= splat(@intCast(@min(split -| j, std.math.maxInt(u8))));
+                after = @max(after, @select(u8, in_name, score, splat(0)));
+                before = @max(before, @select(u8, in_name, splat(0), score));
+            } else {
+                above_left = rows[i];
+                const carry = above_left.decayed[native_len - 1];
+                above = .{
+                    .score = score,
+                    .run = run,
+                    .decayed = if (any)
+                        decayScan(u8, native_len, score, carry)
+                    else
+                        splat(carry) -| (columns + splat(1)),
+                };
+                rows[i] = above;
+            }
+        }
+    }
+    if (@reduce(.Or, conflicts)) return null;
+    const best_before = @reduce(.Max, before);
+    const best_after = @reduce(.Max, after);
+    return .{ .score = @max(best_before, best_after), .in_name = best_after > best_before };
 }
 
 const RowKind = enum { first, middle, last, save_last };
