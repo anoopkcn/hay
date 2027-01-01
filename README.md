@@ -20,14 +20,14 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We timed Hay 0.15.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. See the [full benchmarks, inputs and commands](BENCHMARK.md) and the [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
+We timed Hay 0.16.0 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. The [full benchmark report](BENCHMARK.md) covers Hay 0.15.1. It lists the inputs and commands and includes a [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
 
 ### Regex search in a 50 MB log redirected to stdin
 
 | Platform | `rg` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 28.64 | 5.96 |
-| Linux | 41.18 | 5.14 |
+| Mac | 25.74 | 4.26 |
+| Linux | 41.90 | 4.91 |
 
 The log search returned 28,166 lines.
 
@@ -35,15 +35,15 @@ The log search returned 28,166 lines.
 
 | Platform | `fd` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 41.92 | 32.43 |
-| Linux | 14.26 | 10.73 |
+| Mac | 41.19 | 30.37 |
+| Linux | 14.23 | 10.88 |
 
 ### Fuzzy search for `main` in 1 million paths
 
 | Platform | `fzf` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 295.73 | 22.54 |
-| Linux | 298.36 | 29.28 |
+| Mac | 285.80 | 18.08 |
+| Linux | 290.37 | 27.68 |
 
 ## How `hay` compares with `rg` commands
 

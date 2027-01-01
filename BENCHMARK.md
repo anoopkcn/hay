@@ -401,7 +401,7 @@ CPU time adds the time spent by all threads in a process. It can exceed elapsed 
 
 ### Commands and checks
 
-The examples assume the release binary is on `PATH` as `hay`. The timed comparisons used `LC_ALL=C`, disabled color and cleared user search options. The tests used default worker counts unless a row specifies a thread limit.
+The examples assume the release binary is on `PATH` as `hay`. They use `-g`, which replaced `--in` in Hay 0.16.0. Use `--in` to run them with 0.15.1. The timed comparisons used `LC_ALL=C`, disabled color and cleared user search options. The tests used default worker counts unless a row specifies a thread limit.
 
 ```sh
 pattern='svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}'
