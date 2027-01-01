@@ -152,6 +152,8 @@ On Linux, Hay normally uses up to eight workers to print literal and regex match
 
 When you search file contents in a directory, or use `-z` on a single file, Hay skips files larger than 1 MiB by default. When you print matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
 
+If you save matches to a file inside the directory you are searching, as in `hay TODO >> notes.txt`, literal and regex searches skip that file.
+
 If Hay cannot read a single file you select with `-g`, it reports the error and exits with status 2. When searching a directory, Hay skips files and folders it cannot read and continues searching the others. When you print results, it reports how many it could not read on standard error. If it found no match, it then exits with status 2 instead of 1, because a match could be in a file it did not read.
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.

@@ -21,6 +21,7 @@ pub const Options = struct {
     memory: usize = 256 << 20,
     oversized: ?*std.atomic.Value(usize) = null,
     any_encoding: bool = false,
+    destination: ?Io.File = null,
 
     pub fn setLimits(options: *Options, max_file_size: ?u32, memory_mib: ?u32) void {
         if (max_file_size) |size| options.max_file_size = size;
@@ -324,6 +325,25 @@ pub fn refresh(g: *Grep, source: Source) !bool {
     return changed;
 }
 
+const Destination = struct {
+    file: Io.File,
+    inode: Io.File.INode,
+
+    fn init(io: Io, destination: ?Io.File) ?Destination {
+        const file = destination orelse return null;
+        const stat = file.stat(io) catch return null;
+        return .{ .file = file, .inode = stat.inode };
+    }
+
+    fn matches(d: Destination, io: Io, file: Io.File, inode: Io.File.INode) bool {
+        if (d.inode != inode) return false;
+        var paths: [2][Io.Dir.max_path_bytes]u8 = undefined;
+        const expected = d.file.realPath(io, &paths[0]) catch return false;
+        const actual = file.realPath(io, &paths[1]) catch return false;
+        return std.mem.eql(u8, paths[0][0..expected], paths[1][0..actual]);
+    }
+};
+
 pub const Source = union(enum) {
     tree: Discovery,
     snapshot: []const *Store.Chunk,
@@ -341,6 +361,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .max_size = max_size,
         .oversized = options.oversized,
         .any_encoding = options.any_encoding,
+        .destination = Destination.init(io, options.destination),
         .source = source,
         .canceled = canceled,
     };
@@ -396,6 +417,7 @@ fn Readers(comptime Sink: type) type {
         max_size: usize,
         oversized: ?*std.atomic.Value(usize),
         any_encoding: bool,
+        destination: ?Destination,
         source: Source,
         next: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
@@ -1189,6 +1211,7 @@ fn Readers(comptime Sink: type) type {
                 return pool.countOversized(worker, file, stat);
             }
             worker.rejected = 0;
+            if (pool.destination) |d| if (d.matches(io, file, stat.inode)) return;
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (!filtering and !score and !cacheable) return;
             if (os == .macos and (filtering or Sink == *Grep))

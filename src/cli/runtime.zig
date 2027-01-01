@@ -43,6 +43,7 @@ const functions: Io.VTable = table: {
         "dirClose",
         "dirRead",
         "dirRealPath",
+        "fileRealPath",
         "fileStat",
         "fileLength",
         "fileClose",

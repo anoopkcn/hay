@@ -519,6 +519,25 @@ class Cli(unittest.TestCase):
             for threads in ("1", "4"):
                 check("needle", "-g", ".", "--threads", threads, code=0, stderr=many)
 
+    def test_directory_search_skips_its_own_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").write_bytes(b"needle\n")
+            os.link(root / "a", root / "b")
+            expected = [b"a:1:1:needle", b"b:1:1:needle"]
+            for size in (0, 17 << 20):
+                old = b"needle\n" + b"old line\n" * (size // 9)
+                for args in (["needle"], ["-e", "needl."], ["--threads", "1", "needle"]):
+                    with self.subTest(size=size, args=args):
+                        (root / "out").write_bytes(old)
+                        with (root / "out").open("ab") as out:
+                            subprocess.run([hay, "-g", ".", *args], cwd=root, stdin=subprocess.DEVNULL, stdout=out, check=True, timeout=10)
+                        self.assertEqual(sorted((root / "out").read_bytes()[len(old):].splitlines()), expected)
+            with (root / "out").open("ab") as out:
+                size = out.tell()
+                subprocess.run([hay, "-g", "out", "needle"], cwd=root, stdin=subprocess.DEVNULL, stdout=out, check=True, timeout=10)
+            self.assertIn(b"out:1:1:needle\n", (root / "out").read_bytes()[size:])
+
     @unittest.skipUnless(shutil.which("rg"), "grep benchmark requires ripgrep")
     def test_grep_benchmark_colons(self):
         with tempfile.TemporaryDirectory() as tmp:
