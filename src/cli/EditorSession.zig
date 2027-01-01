@@ -94,7 +94,7 @@ const Cached = struct {
     query: []const u8 = "",
     limit: usize = 0,
     offset: usize = 0,
-    total: ?u64 = null,
+    count: ?Count = null,
     body: []const u8 = "",
 
     fn free(page: *Cached, gpa: Allocator) void {
@@ -140,6 +140,7 @@ const Contents = struct {
     next_chunk: usize = 0,
     stop_scoring: std.atomic.Value(bool) = .init(false),
     first_hits: ?[]Page.Item = null,
+    first_count: ?u64 = null,
 
     fn canPage(c: *const Contents) bool {
         return c.loader == null and c.grep.options.memory != 0 and c.grep.overflow.count() == 0;
@@ -281,6 +282,7 @@ fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const
     errdefer page.deinit();
     try Grep.scan(s.gpa, s.io, source, c.grep.options, &page, null);
     c.first_hits = try s.gpa.dupe(Page.Item, page.items[0..page.len]);
+    c.first_count = page.count();
 }
 
 fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: Command, stamps: []const ?Discovery.Stamp) void {
@@ -483,9 +485,14 @@ fn report(s: *EditorSession, id: u64, message: []const u8) !void {
     try s.out.flush();
 }
 
-fn reply(s: *EditorSession, id: u64, done: bool, total: ?u64, body: []const u8) !void {
+const Count = struct {
+    lines: u64,
+    paged: bool = true,
+};
+
+fn reply(s: *EditorSession, id: u64, done: bool, count: ?Count, body: []const u8) !void {
     try s.out.print("{{\"id\":{d},\"done\":{},", .{ id, done });
-    if (done) if (total) |n| try s.out.print("\"total\":{d},", .{n});
+    if (done) if (count) |n| try s.out.print("\"{s}\":{d},", .{ if (n.paged) "total" else "count", n.lines });
     try s.out.writeAll("\"results\":");
     try s.out.writeAll(body);
     try s.out.writeAll("}\n");
@@ -500,26 +507,26 @@ fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const 
         }
         if (query.isEmpty()) {
             index.session.reset();
-            if (done) try s.reply(cmd.id, true, if (s.contents.?.canPage()) 0 else null, "[]");
+            if (done) try s.reply(cmd.id, true, if (s.contents.?.canPage()) .{ .lines = 0 } else null, "[]");
             return;
         }
     }
     const text = cmd.text[0..cmd.len];
     for (index.recent) |page| {
         if (cmd.limit == page.limit and cmd.offset == page.offset and std.mem.eql(u8, text, page.query))
-            return s.reply(cmd.id, done, page.total, page.body);
+            return s.reply(cmd.id, done, page.count, page.body);
     }
     var buffer: Io.Writer.Allocating = .init(s.gpa);
     defer buffer.deinit();
-    var total: ?u64 = null;
+    var count: ?Count = null;
     const cacheable = if (query.content)
-        try s.writeGrep(&s.contents.?, cmd, query, &buffer.writer, &total)
+        try s.writeGrep(&s.contents.?, cmd, query, &buffer.writer, &count)
     else paths: {
-        try s.writePaths(cmd, query, &buffer.writer, &total);
+        try s.writePaths(cmd, query, &buffer.writer, &count);
         break :paths true;
     };
     if (buffer.writer.end == 0 or s.canceled.load(.acquire)) return;
-    try s.reply(cmd.id, done, total, buffer.writer.buffered());
+    try s.reply(cmd.id, done, count, buffer.writer.buffered());
     if (done and cacheable and buffer.writer.end <= 1 << 20) {
         const slot = &index.recent[index.next];
         slot.free(s.gpa);
@@ -527,7 +534,7 @@ fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const 
         slot.body = try buffer.toOwnedSlice();
         slot.limit = cmd.limit;
         slot.offset = cmd.offset;
-        slot.total = total;
+        slot.count = count;
         index.next = (index.next + 1) % index.recent.len;
     }
 }
@@ -539,12 +546,12 @@ fn searchPage(s: *EditorSession, session: *Session, cmd: *const Command, query: 
     return result;
 }
 
-fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query, out: *Io.Writer, total: *?u64) !void {
+fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query, out: *Io.Writer, total: *?Count) !void {
     var paths: [Session.page_size][]const u8 = undefined;
     var count: usize = 0;
     if (query.isEmpty()) {
         s.files.session.reset();
-        total.* = s.files.store.lineCount();
+        total.* = .{ .lines = s.files.store.lineCount() };
         var next = s.files.store.nth(cmd.offset);
         while (count < cmd.limit) : (count += 1) {
             const index = next orelse break;
@@ -555,12 +562,12 @@ fn writePaths(s: *EditorSession, cmd: *const Command, query: *const match.Query,
         const result = try s.searchPage(&s.files.session, cmd, query) orelse return;
         for (result.hits, 0..) |hit, i| paths[i] = s.files.store.line(hit.line());
         count = result.hits.len;
-        total.* = result.count;
+        total.* = .{ .lines = result.count };
     }
     try std.json.Stringify.value(paths[0..count], .{}, out);
 }
 
-fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer, total: *?u64) !bool {
+fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query: *const match.Query, out: *Io.Writer, count: *?Count) !bool {
     const grep = &contents.grep;
     defer if (contents.loader == null) contents.discardHits();
     var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
@@ -569,11 +576,12 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
     if (grep.options.memory == 0) {
         try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options, &page, &s.canceled);
         if (!s.canceled.load(.acquire)) try writePage(&page, matcher, out);
+        if (page.count()) |n| count.* = .{ .lines = n, .paged = false };
         return false;
     }
     const result = try s.searchPage(&contents.index.session, cmd, query) orelse return false;
     if (contents.loader != null and result.hits.len == 0) return false;
-    if (contents.canPage()) total.* = result.count;
+    if (contents.canPage()) count.* = .{ .lines = result.count };
     for (result.hits) |hit| {
         page.items[page.len] = .{
             .loc = grep.location(hit.line()),
@@ -592,6 +600,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
             borrowed.owned = null;
             page.insert(pos, borrowed);
         }
+        if (contents.first_count) |n| count.* = .{ .lines = result.count + n, .paged = false };
     } else if (needs_overflow) {
         if (page.len > 0) {
             var partial: Io.Writer.Allocating = .init(s.gpa);
@@ -602,6 +611,7 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         page.checked_contents = cmd.checked_contents;
         const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .uncached = grep };
         try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
+        if (page.count()) |n| count.* = .{ .lines = result.count + n, .paged = false };
     }
     if (s.canceled.load(.acquire)) return false;
     try writePage(&page, matcher, out);

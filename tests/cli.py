@@ -1051,6 +1051,32 @@ class Cli(unittest.TestCase):
                         page = send(6, "needle", offset=256, refresh=True)[-1]
                         self.assertEqual((len(page["results"]), page["total"]), (44, 300))
 
+    def test_session_fuzzy_grep_counts_uncached_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "small").write_text("needle\n" * 300)
+            (root / "extra").write_text("row\n" * 50000 + "uncached\n" * 200)
+            counts = {"ed": 500, "ndl": 300, "uncached": 200, "absent": 0, "warm": 0}
+            for memory in (0, 1):
+                for first in ("ed", "warm"):
+                    with self.subTest(memory=memory, first=first), self.session("-sj", "-m", str(memory), cwd=root) as child:
+                        def send(seq, query, **options):
+                            return self.session_pages(child, seq, query, mode="grep", **options)
+
+                        send(1, first)
+                        for seq, query in enumerate(("ed", "ndl", "uncached", "absent", "ed"), 2):
+                            pages = send(seq, query)
+                            self.assertEqual(pages[-1]["count"], counts[query])
+                            self.assertNotIn("total", pages[-1])
+                            self.assertEqual(len(pages[-1]["results"]), min(128, counts[query]))
+                            for page in pages[:-1]:
+                                self.assertNotIn("count", page)
+                        self.assertNotIn("count", send(7, "needle", literal=True)[-1])
+                        self.assertNotIn("count", send(8, "ne+dle", regex=True)[-1])
+                        self.assertIn("offset", send(9, "ed", offset=128)[-1]["error"])
+                    with self.subTest(memory=memory, first="count"), self.session("-sj", "-m", str(memory), cwd=root) as child:
+                        self.assertEqual(self.session_pages(child, 1, first, mode="grep")[-1]["count"], counts[first])
+
     def test_session_mode_errors_keep_the_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("value")

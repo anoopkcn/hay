@@ -29,6 +29,7 @@ items: [Session.page_size]Item = undefined,
 len: usize = 0,
 mutex: Io.Mutex = .init,
 floor: std.atomic.Value(u64) = .init(0),
+matched: std.atomic.Value(u64) = .init(0),
 
 pub fn deinit(p: *Page) void {
     for (p.items[0..p.len]) |item| if (item.owned) |data| p.gpa.free(data);
@@ -44,6 +45,10 @@ pub const State = struct {
 
 pub fn full(p: *const Page) bool {
     return !p.query.isRanked() and p.floor.load(.monotonic) != 0;
+}
+
+pub fn count(p: *const Page) ?u64 {
+    return if (p.query.isRanked()) p.matched.load(.monotonic) else null;
 }
 
 pub fn updateFloor(p: *Page) void {
@@ -82,6 +87,8 @@ pub fn scoreFileAt(p: *Page, state: *State, path: []const u8, data: []const u8, 
     else
         match.Query.candidateLines(regex, &state.selector, data);
     state.missed_literal = p.query.literal_text != null;
+    var matched: u64 = 0;
+    defer _ = p.matched.fetchAdd(matched, .monotonic);
     while (lines.nextNumbered()) |line| {
         state.missed_literal = false;
         if (p.canceled.load(.monotonic) or p.full()) return;
@@ -89,6 +96,7 @@ pub fn scoreFileAt(p: *Page, state: *State, path: []const u8, data: []const u8, 
             if (!lines.confirmed() and !regex.?.matches(line)) continue;
             break :unranked @as(u32, 0);
         };
+        matched += 1;
         var hit: Item = .{
             .loc = .{ .path = path, .line = line_offset + lines.number },
             .text = line,

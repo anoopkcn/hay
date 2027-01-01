@@ -246,7 +246,7 @@ A session reads its queries from stdin, so omit the query and `--picker`. Plain 
 
 In a JSON session, `offset` tells Hay how many results to skip and `limit` sets the page size from 1 to 128. The defaults are 0 and 128. For example, repeat a search with `"offset": 128` to get the second page at the default size.
 
-The final reply includes the match count in `total` for file searches and for grep when all files fit in the cache. Replies with `"done": false` omit `total`. With `-m 0` or when some files do not fit, grep omits `total` and returns an error for a nonzero `offset`.
+The final reply includes the match count in `total` for file searches and for grep when all files fit in the cache. Replies with `"done": false` omit `total`. With `-m 0` or when some files do not fit, grep omits `total` and returns an error for a nonzero `offset`. Fuzzy grep then reports the match count in `count` instead. Literal and regex searches omit both because they stop once the page is full.
 
 In a JSON grep session, Hay caches file contents and their line indexes up to the `--grep-memory` budget. Set `-m 0` to search files directly. While filling the cache, Hay searches files that do not fit as it reads them. Cached literal or regex hits come first. On later queries Hay skips uncached files if those hits fill the page. Otherwise, it checks uncached files on every request. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
 
