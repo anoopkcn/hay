@@ -11,10 +11,11 @@ const Choices = literal.Choices;
 probes: [2 * max_probes]Choices = undefined,
 count: usize = 0,
 class_run: ?ClassRun = null,
+short_run: ?ClassRun = null,
 spaced: ?literal.Spaced = null,
 
 pub fn init(required: *const Required, fold: bool) RegexFilter {
-    var f: RegexFilter = .{ .class_run = required.class_run };
+    var f: RegexFilter = .{ .class_run = required.class_run, .short_run = required.short_run };
     for (required.sets[0..required.count]) |*set| {
         const len = set.shortest();
         var beginnings: Choices = .{ .len = len };
@@ -93,6 +94,7 @@ pub const Texts = struct {
 
 pub const Required = struct {
     class_run: ?ClassRun = null,
+    short_run: ?ClassRun = null,
     sets: [max_probes]Texts = undefined,
     count: usize = 0,
 
@@ -140,7 +142,7 @@ pub const Run = struct {
     whole: bool = true,
 
     pub fn extend(r: *Run, part: *const Found, min: u16, max: ?u16) void {
-        r.classes.extend(part.atom, part.required.class_run, min, max);
+        r.classes.extend(part.atom, .{ part.required.short_run, part.required.class_run }, min, max);
         const texts = if (part.texts) |*t| t else {
             r.end();
             if (min != 0) for (part.required.sets[0..part.required.count]) |*set| r.required.add(set);
@@ -170,6 +172,7 @@ pub const Run = struct {
     pub fn finish(r: *Run) Found {
         r.required.add(&r.texts);
         r.required.class_run = r.classes.best;
+        r.required.short_run = r.classes.short;
         return .{ .texts = if (r.whole) r.texts else null, .required = r.required };
     }
 };
@@ -185,9 +188,10 @@ pub const Structure = union(enum) {
     }
 };
 
-pub fn structures(f: *const RegexFilter) [2]?Structure {
+pub fn structures(f: *const RegexFilter) [3]?Structure {
     return .{
         if (f.spaced) |pair| .{ .spaced = pair } else null,
+        if (f.short_run) |run| .{ .class_run = run } else null,
         if (f.class_run) |run| .{ .class_run = run } else null,
     };
 }
@@ -229,7 +233,7 @@ pub const Selector = struct {
     }
 
     pub fn choose(s: *Selector, f: *const RegexFilter, data: []const u8, fold: bool) ?*const Probe {
-        if (f.count == 0 and f.class_run == null and f.spaced == null) return null;
+        if (f.count == 0 and f.class_run == null and f.short_run == null and f.spaced == null) return null;
         if (s.remaining == 0 or (!s.enabled and data.len >= s.reject_interval)) {
             const sample = data[0..@min(data.len, sample_interval)];
             if (rarest(f, sample, fold)) |chosen| {

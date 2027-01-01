@@ -2056,6 +2056,26 @@ test "class probes respect branches, optional groups, variable lengths and dense
     try std.testing.expectEqual(2, chosen.find("..ABC", false));
 }
 
+test "sampling picks the rarer of a short digit run and a longer run" {
+    var re: Regex = .{};
+    const stamps: [512][16]u8 = @splat("12:34:56 id=789\n".*);
+    const numbers: [512][16]u8 = @splat("at: 1234567 ms:\n".*);
+    for ([_][]const u8{
+        "\\d{2}:\\d{2}:\\d{2}.*\\s\\d{6}",
+        "(?:\\d{2}:\\d{2}:\\d{2}).*(\\s\\d{6})",
+    }) |pattern| {
+        try re.compile(pattern, false);
+        for ([_]struct { []const u8, u8 }{
+            .{ std.mem.asBytes(&stamps), 6 },
+            .{ std.mem.asBytes(&numbers), 2 },
+        }) |case| {
+            var selector: Filter.Selector = .{};
+            const probe = selector.choose(&re.filter, case[0], false) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(case[1], probe.structure.class_run.len);
+        }
+    }
+}
+
 test "learned bytes in a required literal still need full regex verification" {
     var re: Regex = .{};
     try re.compile("abcde[0-9]", true);
