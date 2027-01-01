@@ -65,10 +65,11 @@ fn candidates(table: anytype, text: []const u8, fold: bool) u64 {
     var found = all;
     const stride = 1 + (text.len - 3) / 16;
     var at: usize = 0;
-    while (at + 3 <= text.len and found != 0) : (at += stride) {
+    while (at + 3 <= text.len) : (at += stride) {
         found &= mask(table, text[at..], 3, fold);
+        if (found == 0) return 0;
     }
-    return found;
+    return found & mask(table, text[text.len - 2 ..], 2, fold);
 }
 
 pub fn useful(query: *const Query) bool {
@@ -160,6 +161,8 @@ test "the last pair of a block and all case variants survive the shared lookup" 
     for (0..Chunk.max_lines) |i| try store.append(switch (i) {
         63 => "Qz\n",
         64 => "pQr\n",
+        128 => "abx\n",
+        192 => "abc\n",
         4095 => "PQR\n",
         else => ".\n",
     });
@@ -170,6 +173,8 @@ test "the last pair of a block and all case variants survive the shared lookup" 
     try std.testing.expectEqual(2, candidates(table, "pQr", false));
     const last: u64 = 1 << 63;
     try std.testing.expectEqual(last | 2, candidates(table, "pqr", true));
+    try std.testing.expectEqual(12, mask(table, "abc", 3, false));
+    try std.testing.expectEqual(8, candidates(table, "abc", false));
     var mask_bits = last | 3;
     try std.testing.expectEqual(.{ 0, 128 }, nextRun(&mask_bits, Chunk.max_lines).?);
     try std.testing.expectEqual(.{ 4032, 4096 }, nextRun(&mask_bits, Chunk.max_lines).?);
