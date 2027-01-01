@@ -1,6 +1,6 @@
 # Hay benchmarks
 
-Hay had the lowest median elapsed time in all 62 paired tests on each machine. The size of the difference depended on the search. On Linux, Hay searched a 50 MB log in 5.14 ms and `rg` took 41.18 ms. For a literal search across the kernel tree, the same tools took 52.12 ms and 58.27 ms. The two were within 0.2 ms on long JSON lines.
+Hay had the lowest median elapsed time in all 62 paired tests on each machine. The size of the difference depended on the search. On Linux, Hay searched a 50 MB log in 5.14 ms and `rg` took 41.18 ms. For a literal search across the kernel tree, the same tools took 52.12 ms and 58.27 ms. The two were within 0.2 ms on long JSON lines. In a [separate trial](#large-files-in-folders), `rg` was faster for a rare literal across twelve large files.
 
 We built Hay 0.15.1 from the search code in [`25afea0`](https://github.com/anoopkcn/hay/commit/25afea0e028a51296c3d7062db2bf01bbe12bd16) with Zig 0.17.1 and `zig build --release` on each machine. Times are **median elapsed milliseconds** unless stated otherwise. Lower is faster. Compare tools on the same machine.
 
@@ -11,7 +11,7 @@ We built Hay 0.15.1 from the search code in [`25afea0`](https://github.com/anoop
 
 Each of the 67 command-line tests started a fresh process with warm filesystem caches. After an output check and a warmup, each command ran nine times. The tools took turns running first. We timed each command from launch through delivery of all output to a pipe. Five tests measured Hay alone. Small differences can be noise.
 
-Separate trials measured [time to the first match](#time-to-the-first-kernel-match), [directory walks after mounting a volume](#first-walk-on-a-fresh-volume), [changes across releases](#short-pipes-and-fuzzy-file-searches), [editor sessions](#hay-editor-sessions) and [repeated searches in memory](#repeated-searches-in-memory).
+Separate trials measured [large files in folders](#large-files-in-folders) with Hay 0.16.0, [time to the first match](#time-to-the-first-kernel-match), [directory walks after mounting a volume](#first-walk-on-a-fresh-volume), [changes across releases](#short-pipes-and-fuzzy-file-searches), [editor sessions](#hay-editor-sessions) and [repeated searches in memory](#repeated-searches-in-memory).
 
 ## Text search with ripgrep
 
@@ -87,6 +87,36 @@ These regexes select the five names, the seven groups of word characters and the
 Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty
 \w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}\s+\w{5}
 (19|20)[0-9]{2}/(0[1-9]|1[012])|(0[1-9]|1[012])/(19|20)[0-9]{2}
+```
+
+### Large files in folders
+
+Since 0.16.0, Hay splits files of at least 16 MiB across threads when you search a folder and raise the size limit with `-S`. Earlier versions read each file whole on one thread. For a regex in one 604 MB file, this cut the time from 137.59 ms to 56.36 ms on the Mac and from 306.63 ms to 71.48 ms on idli. Peak memory fell from more than 580 MiB to less than 12 MiB.
+
+| Machine | Files and search | Lines | 0.15.1 ms | 0.16.0 ms | `rg` ms | 0.15.1 MiB | 0.16.0 MiB | `rg` MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Mac | One 50 MB file, literal | 1 | 7.94 | 3.48 | 10.48 | 50.3 | 9.8 | 6.4 |
+| Mac | One 50 MB file, log regex | 28,166 | 12.91 | 6.20 | 37.32 | 56.2 | 11.0 | 12.2 |
+| Mac | Twelve 50 MB files, literal | 12 | 33.01 | 17.20 | 16.95 | 292.4 | 13.2 | 6.5 |
+| Mac | Twelve 50 MB files, log regex | 337,992 | 45.97 | 53.30 | 68.52 | 333.1 | 17.9 | 47.0 |
+| Mac | One 604 MB file, literal | 12 | 88.70 | 17.98 | 59.75 | 578.5 | 9.8 | 6.4 |
+| Mac | One 604 MB file, log regex | 337,992 | 137.59 | 56.36 | 387.31 | 584.9 | 11.0 | 51.1 |
+| idli | One 50 MB file, literal | 1 | 23.71 | 4.84 | 11.56 | 49.4 | 10.3 | 7.1 |
+| idli | One 50 MB file, log regex | 28,166 | 29.05 | 8.20 | 58.23 | 53.4 | 11.8 | 10.7 |
+| idli | Twelve 50 MB files, literal | 12 | 91.07 | 50.38 | 24.18 | 389.4 | 10.9 | 7.1 |
+| idli | Twelve 50 MB files, log regex | 337,992 | 105.85 | 78.69 | 112.22 | 418.9 | 12.7 | 50.1 |
+| idli | One 604 MB file, literal | 12 | 244.89 | 25.47 | 80.88 | 577.7 | 10.7 | 7.1 |
+| idli | One 604 MB file, log regex | 337,992 | 306.63 | 71.48 | 637.59 | 582.2 | 11.8 | 50.6 |
+
+Splitting does not help every search. On the Mac, the regex across twelve files took longer than in 0.15.1. In 40 more runs of each version, the median rose from 42.8 ms to 51.0 ms with output to a pipe and fell from 39.9 ms to 37.7 ms with output to `/dev/null`. For the literal across twelve files, `rg` took half as long as Hay on idli and about the same time on the Mac. Hay splits one file at a time, while `rg` searches several files at once.
+
+CPU time was at most about twice that of 0.15.1. The largest rise was from 11 ms to 23 ms, for the regex in one 50 MB file on the Mac. For the literal across twelve files it fell, from 169 ms to 114 ms on the Mac and from 528 ms to 224 ms on idli.
+
+The 50 MB file and the regex come from the [log test](#logs). The twelve files are copies of it, and the 604 MB file holds the same twelve copies joined together. We used the method described at the top of this report and built both versions from the source of their releases. After sorting, all three commands gave identical output. Peak memory is the median maximum resident set size of three separate runs.
+
+```sh
+hay -S 1000000000 -g folder req=0499999
+rg --no-config --no-heading --column -Hn -F req=0499999 folder
 ```
 
 ### Literal matches in a list of paths
