@@ -1730,16 +1730,29 @@ class Cli(unittest.TestCase):
                 out = subprocess.check_output([hay, "-g", ".", "--files", *args], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), paths)
 
-    def terminal_output(self, args, data, **env):
+    def terminal_output(self, args, data, cwd=None, **env):
         master, slave = pty.openpty()
         try:
             tty.setraw(slave)
-            subprocess.run([hay, *args], input=data, stdout=slave, env=color_env(**env), timeout=5, check=True)
+            subprocess.run([hay, *args], input=data, stdout=slave, cwd=cwd, env=color_env(**env), timeout=5, check=True)
             self.assertTrue(select.select([master], [], [], 5)[0])
             return os.read(master, 4096)
         finally:
             os.close(slave)
             os.close(master)
+
+    def test_terminal_grep_locations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "target").write_bytes(b"skip\nxx ab!\n")
+            colored = b"target:\x1b[36m2\x1b[39m:\x1b[33m4\x1b[39m:xx \x1b[32mab\x1b[39m!\n"
+            plain = b"target:2:4:xx ab!\n"
+            for query in (["ab"], ["-e", "a[b]"], ["-z", "ab"]):
+                args = ["-g", "target", *query]
+                with self.subTest(query=query):
+                    self.assertEqual(self.terminal_output(args, b"", cwd=tmp), colored)
+                    self.assertEqual(self.terminal_output(args, b"", cwd=tmp, NO_COLOR="1"), plain)
+                    self.assertEqual(self.terminal_output(args, b"", cwd=tmp, TERM="dumb"), plain)
+                    self.assertEqual(subprocess.check_output([hay, *args], cwd=tmp, env=color_env(), timeout=5), plain)
 
     def test_terminal_matches(self):
         cases = [

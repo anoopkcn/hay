@@ -494,7 +494,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
         switch (outcome) {
             .accepted => |selections| {
                 for (selections) |item| {
-                    if (grep) |g| Output.writeLocation(g, item.line, item.column, out) catch writeFailed(&stdout);
+                    if (grep) |g| Output.writeLocation(out, g.location(item.line), item.column, false) catch writeFailed(&stdout);
                     out.writeAll(store.line(item.line)) catch writeFailed(&stdout);
                     out.writeByte('\n') catch writeFailed(&stdout);
                 }
@@ -1070,8 +1070,7 @@ const RankedPrinter = struct {
         const positions = if (p.color) matcher.sortedPositions(p.query, line, &buffer) else &.{};
         if (p.grep) |g| {
             const first = if (p.color) positions[0] else p.matches.column(index);
-            const loc = g.loadedLocation(index);
-            try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, first + 1 });
+            try Output.writeLocation(out, g.loadedLocation(index), first + 1, p.color);
         }
         if (p.color) {
             var highlight: Highlight = .{ .out = out, .line = line };

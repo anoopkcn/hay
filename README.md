@@ -101,6 +101,8 @@ hay [options] [query]
 
 By default, Hay searches file contents under the current directory and prints matching lines with their file, line and column. Matching is literal and case-sensitive. The positional argument is always a query, even when a file or directory has the same name.
 
+When printing matches in a terminal, Hay shows line numbers in cyan, column numbers in yellow and matches in green. Set `NO_COLOR=1` to disable color. Hay omits color for picker selections, piped or redirected output and terminals with `TERM=dumb`.
+
 Use `-f` to search paths, `-z` to rank fuzzy matches and `-p` to pick results interactively. You can combine these flags in any order.
 
 | Task | Print matches | Pick matches |

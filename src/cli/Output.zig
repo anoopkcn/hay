@@ -10,7 +10,7 @@ out: *Io.Writer,
 color: bool,
 
 pub fn format(output: *const Output, out: *Io.Writer, query: *const match.Query, path: []const u8, number: usize, text: []const u8, span: match.Regex.Match) !void {
-    try out.print("{s}:{d}:{d}:", .{ path, number, span.start + 1 });
+    try writeLocation(out, .{ .path = path, .line = number }, span.start + 1, output.color);
     try writeLine(query, text, span, out, output.color);
 }
 
@@ -20,9 +20,15 @@ fn highlightLine(text_line: []const u8, text: []const u8, out: *Io.Writer, at: u
     try highlight.finish();
 }
 
-pub fn writeLocation(g: *hay.Grep, index: hay.Store.LineIndex, column: u32, out: *Io.Writer) !void {
-    const loc = g.location(index);
-    try out.print("{s}:{d}:{d}:", .{ loc.path, loc.line, column });
+pub fn writeLocation(out: *Io.Writer, loc: hay.Grep.Location, column: usize, color: bool) !void {
+    const fields = .{ loc.path, loc.line, column };
+    if (color) {
+        const line_number = "\x1b[36m{d}" ++ Highlight.unmatched;
+        const column_number = "\x1b[33m{d}" ++ Highlight.unmatched;
+        try out.print("{s}:" ++ line_number ++ ":" ++ column_number ++ ":", fields);
+    } else {
+        try out.print("{s}:{d}:{d}:", fields);
+    }
 }
 
 pub fn writeLine(q: *const match.Query, line: []const u8, span: match.Regex.Match, out: *std.Io.Writer, color: bool) !void {
