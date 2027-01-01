@@ -381,6 +381,8 @@ fn Readers(comptime Sink: type) type {
 
         const Pieces = struct {
             const size = threads.piece_size;
+            const max_lookback = 4 * size;
+            const read_alignment = 512;
             const Hit = struct {
                 number: usize,
                 span: match.Regex.Match,
@@ -392,6 +394,11 @@ fn Readers(comptime Sink: type) type {
                 saved: ?[]Hit = null,
                 done: Io.Event = .unset,
             };
+            const Progress = struct {
+                pieces: usize = 0,
+                end: usize = 0,
+                lines: usize = 0,
+            };
 
             pool: *Pool,
             file: Io.File,
@@ -399,6 +406,8 @@ fn Readers(comptime Sink: type) type {
             len: usize,
             stamp: Stamp,
             allowance: usize,
+            hold: bool,
+            searched: Progress = .{},
             items: []Piece,
             next: std.atomic.Value(usize) = .init(0),
             stopped: std.atomic.Value(bool) = .init(false),
@@ -408,6 +417,7 @@ fn Readers(comptime Sink: type) type {
 
             fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan) !void {
                 const len = stamp.size;
+                const hold = Consumer.buffered and plan.workers == 1;
                 const items = try pool.gpa.alloc(Piece, (len + size - 1) / size);
                 defer pool.gpa.free(items);
                 @memset(items, .{});
@@ -417,7 +427,8 @@ fn Readers(comptime Sink: type) type {
                     .path = path,
                     .len = len,
                     .stamp = stamp,
-                    .allowance = if (plan.collect) @min(8192, (8 << 20) / items.len) else 0,
+                    .allowance = if (plan.collect and !hold) @min(8192, (8 << 20) / items.len) else 0,
+                    .hold = hold,
                     .items = items,
                 };
                 defer for (p.items) |piece| {
@@ -450,9 +461,13 @@ fn Readers(comptime Sink: type) type {
             fn work(p: *Pieces, existing: ?*Worker) void {
                 const worker = existing orelse Worker.create(p.pool) catch return p.finishIndex();
                 defer if (existing == null) worker.destroy(p.pool.gpa);
+                worker.state.holding = p.hold;
                 p.process(worker, index);
+                worker.state.holding = false;
                 p.finishIndex();
                 p.ready.waitUncancelable(p.pool.io);
+                if (p.stopped.load(.monotonic)) return worker.state.output.clearRetainingCapacity();
+                p.pool.sink.flush(&worker.state) catch |err| return p.pool.fail(err);
                 p.process(worker, filter);
             }
 
@@ -482,14 +497,16 @@ fn Readers(comptime Sink: type) type {
                 };
                 var lines: usize = 0;
                 var used: usize = 0;
-                for (p.items) |piece| {
+                var next: usize = 0;
+                for (p.items, 0..) |piece, i| {
                     if (piece.end == 0) continue;
+                    if (i < p.searched.pieces) next = used + 1;
                     p.items[used] = .{ .end = piece.end, .lines = lines, .saved = piece.saved };
                     lines += piece.lines;
                     used += 1;
                 }
                 p.items.len = used;
-                p.next.store(0, .monotonic);
+                p.next.store(next, .monotonic);
             }
 
             fn checkStamp(p: *const Pieces) !void {
@@ -500,7 +517,13 @@ fn Readers(comptime Sink: type) type {
             fn index(p: *Pieces, worker: *Worker, i: usize) !void {
                 const start = i * size;
                 const len = @min(size, p.len - start);
-                const lookback = if (p.allowance > 0) @min(start, 512) else 0;
+                const searching = p.hold and p.searched.pieces == i and start - p.searched.end <= max_lookback;
+                const lookback = if (searching)
+                    start - std.mem.alignBackward(usize, p.searched.end, read_alignment)
+                else if (p.allowance > 0)
+                    @min(start, 512)
+                else
+                    0;
                 const input = try p.readRange(worker, start - lookback, @min(start + len + 3, p.len));
                 const bytes = input[lookback..];
                 const info = p.pool.inspectPiece(bytes, len, i == 0) orelse {
@@ -508,10 +531,14 @@ fn Readers(comptime Sink: type) type {
                     return;
                 };
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
-                if (end == 0) return;
+                if (end == 0) {
+                    if (searching) p.searched.pieces += 1;
+                    return;
+                }
                 const piece = &p.items[i];
                 piece.end = start + end;
                 piece.lines = info.lines;
+                if (searching) return p.searchPiece(worker, input[0 .. lookback + end], lookback, info, piece.end);
                 if (p.allowance == 0) return;
                 const head = literal.afterLastNewline(input[0..lookback]);
                 if (start != 0 and head == 0) return;
@@ -519,6 +546,21 @@ fn Readers(comptime Sink: type) type {
                 buffer.items.len = lookback + end - head;
                 const cr = info.cr or std.mem.findScalar(u8, input[head..lookback], '\r') != null;
                 piece.saved = try p.collect(&worker.state, &buffer, cr);
+            }
+
+            fn searchPiece(p: *Pieces, worker: *Worker, input: []u8, lookback: usize, info: text.Info, end: usize) !void {
+                const output = &worker.state.output.writer;
+                const kept = output.end;
+                const skip = p.searched.end % read_alignment;
+                const cr = info.cr or std.mem.findScalar(u8, input[skip..lookback], '\r') != null;
+                var buffer = std.ArrayList(u8).initBuffer(input.ptr[skip..worker.buffer.capacity]);
+                buffer.items.len = input.len - skip;
+                p.pool.sink.consume(&worker.state, p.path, &buffer, .{ .validated = cr }, p.searched.lines, p.pool.any_encoding) catch |err| {
+                    if (err != error.HeldTooMuch) return err;
+                    output.end = kept;
+                    return;
+                };
+                p.searched = .{ .pieces = p.searched.pieces + 1, .end = end, .lines = p.searched.lines + info.lines };
             }
 
             fn collect(p: *Pieces, state: *State, buffer: *std.ArrayList(u8), cr: bool) !?[]Hit {
@@ -566,7 +608,7 @@ fn Readers(comptime Sink: type) type {
             fn filter(p: *Pieces, worker: *Worker, i: usize) !void {
                 const piece = &p.items[i];
                 const prev = if (i == 0) null else &p.items[i - 1];
-                worker.state.previous = if (prev) |before| &before.done else null;
+                worker.state.previous = if (p.hold) null else if (prev) |before| &before.done else null;
                 defer {
                     worker.state.waitTurn(p.pool.io);
                     piece.done.set(p.pool.io);
@@ -579,7 +621,7 @@ fn Readers(comptime Sink: type) type {
                     return sink.flush(&worker.state);
                 }
                 _ = try p.readRange(worker, if (prev) |before| before.end else 0, piece.end);
-                try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines, p.pool.any_encoding);
+                try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .{ .validated = null }, piece.lines, p.pool.any_encoding);
             }
         };
 
@@ -1120,7 +1162,7 @@ fn Readers(comptime Sink: type) type {
 pub fn Filter(comptime Output: type) type {
     return struct {
         const Self = @This();
-        const buffered = @hasDecl(Output, "format");
+        pub const buffered = @hasDecl(Output, "format");
         io: Io,
         output: Output,
         query: *const match.Query,
@@ -1139,12 +1181,14 @@ pub fn Filter(comptime Output: type) type {
             locator: ?match.Regex.Locator,
             selector: match.Regex.Filter.Selector,
             locked: bool,
+            holding: bool,
             previous: ?*Io.Event,
 
             fn init(state: *State, gpa: Allocator, query: *const match.Query) void {
                 state.output = .init(gpa);
                 state.selector = .{};
                 state.locked = false;
+                state.holding = false;
                 state.previous = null;
                 const re = query.regex orelse {
                     state.locator = null;
@@ -1177,7 +1221,7 @@ pub fn Filter(comptime Output: type) type {
             state: *State,
             path: []const u8,
             buffer: *std.ArrayList(u8),
-            comptime input: enum { file, validated_piece },
+            input: union(enum) { file, validated: ?bool },
             preceding_lines: usize,
             any_encoding: bool,
         ) !void {
@@ -1193,7 +1237,7 @@ pub fn Filter(comptime Output: type) type {
                     const info = text.inspect(bytes, false) orelse if (any_encoding) text.inspectBytes(bytes, false) else null;
                     break :file (info orelse return).cr;
                 },
-                .validated_piece => std.mem.findScalar(u8, bytes, '\r') != null,
+                .validated => |cr| cr orelse (std.mem.findScalar(u8, bytes, '\r') != null),
             };
             const trim_cr_until = if (cr and lines.matcher == null) bytes.len else 0;
             if (cr and lines.matcher != null) {
@@ -1228,7 +1272,9 @@ pub fn Filter(comptime Output: type) type {
             }
             const out = &state.output.writer;
             s.output.format(out, s.query, path, number, line, span) catch return error.OutOfMemory;
-            if (out.end >= flush_size) try s.flush(state);
+            if (out.end < flush_size) return;
+            if (state.holding) return error.HeldTooMuch;
+            try s.flush(state);
         }
 
         fn lock(s: *Self, state: *State) void {
@@ -1240,7 +1286,7 @@ pub fn Filter(comptime Output: type) type {
         }
 
         fn flush(s: *Self, state: *State) !void {
-            if (!buffered or state.output.writer.end == 0) return;
+            if (!buffered or state.holding or state.output.writer.end == 0) return;
             s.lock(state);
             if (s.failed) return error.WriteFailed;
             errdefer s.failed = true;

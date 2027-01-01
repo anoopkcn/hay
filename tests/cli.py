@@ -7,6 +7,7 @@ import os
 from itertools import groupby
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -1776,6 +1777,26 @@ class Cli(unittest.TestCase):
                 result = subprocess.run([hay, "-g", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
 
+    def test_one_thread_holds_matches_until_the_file_is_checked(self):
+        rows = [b"%06d caf\xc3\xa9 %s%s" % (i, b"rare" if i % 30000 == 9 else b"common", b"\r" if i % 3 else b"") for i in range(260000)]
+        long = rows[:100000] + [b"x" * (3 << 20) + b" common"] + rows[100000:]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "log")
+            for name, lines in [("short", rows), ("long", long)]:
+                data = b"\n".join(lines + [b"common rare"])
+                expected = {pattern: b"".join(b"log:%d:%d:%s\n" % (number, hit.start() + 1, line)
+                                              for number, line in enumerate(data.replace(b"\r\n", b"\n").split(b"\n"), 1)
+                                              if (hit := re.search(pattern.encode(), line)))
+                            for pattern in ("rare", "common", r"caf\S+ rare$")}
+                for pattern, output in expected.items():
+                    with self.subTest(name=name, pattern=pattern):
+                        command = [hay, "--threads", "1", "-g", path.name, "-e", pattern]
+                        path.write_bytes(data)
+                        self.assertTrue(subprocess.check_output(command, cwd=root, timeout=10) == output)
+                        path.write_bytes(data + b"\0")
+                        result = subprocess.run(command, cwd=root, capture_output=True, timeout=10)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+
     def test_split_large_files_found_in_a_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1807,8 +1828,8 @@ class Cli(unittest.TestCase):
             grow = "import sys\nwhile True: sys.stdout.write('more\\n'); sys.stdout.flush()"
             with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
                 try:
-                    for _ in range(10):
-                        result = subprocess.run([hay, "needle", "-g", ".", "-S", "1000000000"], cwd=tmp, capture_output=True, timeout=20)
+                    for args in ([], ["--threads", "1"]) * 5:
+                        result = subprocess.run([hay, *args, "needle", "-g", ".", "-S", "1000000000"], cwd=tmp, capture_output=True, timeout=20)
                         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"log:1:7:first needle\n", b""))
                 finally:
                     writer.kill()
