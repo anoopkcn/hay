@@ -1776,6 +1776,44 @@ class Cli(unittest.TestCase):
                 result = subprocess.run([hay, "-g", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
 
+    def test_split_large_files_found_in_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            line = b"%07d caf\xc3\xa9 level=info %s\n"
+            data = b"".join(line % (i, b"needle" if i % 50000 == 7 else b"other!") for i in range(620000))
+            files = {"first": data, "crlf": data.replace(b"\n", b"\r\n"), "latin1": data.replace(b"\xc3\xa9", b"\xe9e"), "small": data[:30000]}
+            for name, content in {**files, "binary": data + b"\0"}.items():
+                (root / "logs" / name).write_bytes(content)
+            self.assertGreater(len(data), 16 << 20)
+            for args in (["needle"], ["-e", r"level=\w+ needle$"], ["-e", r"^\d+5\d{4}7 \S+ \S+ n"], ["info other!"]):
+                expected = [subprocess.run([hay, *args, "-g", f"logs/{name}"], cwd=root, capture_output=True, timeout=20).stdout
+                            for name in files]
+                self.assertTrue(all(expected[:3]))
+                for threads in ([], ["--threads", "1"], ["--threads", "3"]):
+                    with self.subTest(args=args, threads=threads):
+                        result = subprocess.run([hay, *args, *threads, "-g", "logs", "-S", "100000000"], cwd=root, capture_output=True, timeout=20)
+                        self.assertEqual((result.returncode, result.stderr), (0, b""))
+                        groups = {name: b"".join(rows) for name, rows in
+                                  groupby(result.stdout.splitlines(keepends=True), lambda row: row.split(b":", 1)[0].decode())}
+                        self.assertEqual(sum(map(len, groups.values())), len(result.stdout))
+                        self.assertTrue(groups == {f"logs/{name}": rows for name, rows in zip(files, expected) if rows})
+
+    def test_directory_search_survives_a_growing_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            split_size = (256 if sys.platform == "linux" else 16) << 20
+            path.write_bytes(b"first needle\n" + b"other line\n" * (split_size // 11))
+            self.assertGreater(path.stat().st_size, split_size)
+            grow = "import sys\nwhile True: sys.stdout.write('more\\n'); sys.stdout.flush()"
+            with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
+                try:
+                    for _ in range(10):
+                        result = subprocess.run([hay, "needle", "-g", ".", "-S", "1000000000"], cwd=tmp, capture_output=True, timeout=20)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"log:1:7:first needle\n", b""))
+                finally:
+                    writer.kill()
+
     def test_sparse_file_search_mixes_saved_rows_and_dense_pieces(self):
         piece = 256 << 10
         with tempfile.TemporaryDirectory() as root:

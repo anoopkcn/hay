@@ -297,7 +297,12 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         tree.max_threads = @min(count, initial_limit);
         tree.spare_threads = count - tree.max_threads;
         if (os == .macos and max_size <= 64 << 10 and options.oversized == null) tree.max_file_size = max_size;
-        return tree.walk(gpa, io, &pool);
+        defer {
+            for (pool.large.items) |path| gpa.free(path);
+            pool.large.deinit(gpa);
+        }
+        try tree.walk(gpa, io, &pool);
+        return pool.splitLargeFiles();
     }
     const workers = switch (source) {
         .tree => unreachable,
@@ -318,6 +323,7 @@ fn Readers(comptime Sink: type) type {
         const scoring = @hasDecl(Consumer, "scoreFile");
         const filtering = Consumer != Grep and !scoring;
         const State = if (scoring or filtering) Consumer.State else void;
+        const split_size = if (os == .linux) 256 << 20 else 16 << 20;
 
         gpa: Allocator,
         io: Io,
@@ -333,6 +339,7 @@ fn Readers(comptime Sink: type) type {
         canceled: ?*const std.atomic.Value(bool),
         mutex: Io.Mutex = .init,
         failure: ?anyerror = null,
+        large: std.ArrayList([]const u8) = .empty,
 
         pub const Worker = struct {
             buffer: std.ArrayList(u8) = .empty,
@@ -397,6 +404,7 @@ fn Readers(comptime Sink: type) type {
             stopped: std.atomic.Value(bool) = .init(false),
             indexing: std.atomic.Value(usize) = .init(1),
             ready: Io.Event = .unset,
+            unread: std.atomic.Value(bool) = .init(false),
 
             fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan) !void {
                 const len = stamp.size;
@@ -428,7 +436,15 @@ fn Readers(comptime Sink: type) type {
                 }
                 p.work(worker);
                 try group.await(pool.io);
-                if (pool.failure) |err| return err;
+                const err = pool.failure orelse return;
+                if (pool.source.tree.dir == null or !p.unread.load(.monotonic)) return err;
+                pool.failure = null;
+                return if (err == error.FileChanged) pool.readWhole(worker, file, path, len) else pool.readFailed(err);
+            }
+
+            fn readRange(p: *Pieces, worker: *Worker, start: usize, end: usize) ![]u8 {
+                errdefer p.unread.store(true, .monotonic);
+                return worker.readRange(p.pool, p.file, start, end);
             }
 
             fn work(p: *Pieces, existing: ?*Worker) void {
@@ -459,14 +475,11 @@ fn Readers(comptime Sink: type) type {
                 if (p.indexing.fetchSub(1, .acq_rel) != 1) return;
                 defer p.ready.set(p.pool.io);
                 if (p.stopped.load(.monotonic)) return;
-                const stat = p.file.stat(p.pool.io) catch |err| {
+                p.checkStamp() catch |err| {
+                    p.unread.store(true, .monotonic);
                     p.stopped.store(true, .monotonic);
                     return p.pool.fail(err);
                 };
-                if (!std.meta.eql(p.stamp, Stamp.from(stat))) {
-                    p.stopped.store(true, .monotonic);
-                    return p.pool.fail(error.FileChanged);
-                }
                 var lines: usize = 0;
                 var used: usize = 0;
                 for (p.items) |piece| {
@@ -479,11 +492,16 @@ fn Readers(comptime Sink: type) type {
                 p.next.store(0, .monotonic);
             }
 
+            fn checkStamp(p: *const Pieces) !void {
+                const stat = try p.file.stat(p.pool.io);
+                if (!std.meta.eql(p.stamp, Stamp.from(stat))) return error.FileChanged;
+            }
+
             fn index(p: *Pieces, worker: *Worker, i: usize) !void {
                 const start = i * size;
                 const len = @min(size, p.len - start);
                 const lookback = if (p.allowance > 0) @min(start, 512) else 0;
-                const input = try worker.readRange(p.pool, p.file, start - lookback, @min(start + len + 3, p.len));
+                const input = try p.readRange(worker, start - lookback, @min(start + len + 3, p.len));
                 const bytes = input[lookback..];
                 const info = p.pool.inspectPiece(bytes, len, i == 0) orelse {
                     p.stopped.store(true, .monotonic);
@@ -560,7 +578,7 @@ fn Readers(comptime Sink: type) type {
                     for (hits) |hit| try sink.write(&worker.state, p.path, piece.lines + hit.number, hit.line, hit.span);
                     return sink.flush(&worker.state);
                 }
-                _ = try worker.readRange(p.pool, p.file, if (prev) |before| before.end else 0, piece.end);
+                _ = try p.readRange(worker, if (prev) |before| before.end else 0, piece.end);
                 try p.pool.sink.consume(&worker.state, p.path, &worker.buffer, .validated_piece, piece.lines, p.pool.any_encoding);
             }
         };
@@ -972,6 +990,53 @@ fn Readers(comptime Sink: type) type {
             if (!isBinary(head)) _ = count.fetchAdd(1, .monotonic);
         }
 
+        fn open(dir: Io.Dir, name: []const u8) !Io.File {
+            const handle = try std.posix.openat(dir.handle, name, .{
+                .ACCMODE = .RDONLY,
+                .CLOEXEC = true,
+                .NOCTTY = true,
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+            }, 0);
+            return .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        }
+
+        fn setAside(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8) !void {
+            const head = worker.readRange(pool, file, 0, probe_size) catch |err| return pool.readFailed(err);
+            if (isBinary(head)) return;
+            const copy = try pool.gpa.dupe(u8, path);
+            errdefer pool.gpa.free(copy);
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            try pool.large.append(pool.gpa, copy);
+        }
+
+        fn splitLargeFiles(pool: *Pool) !void {
+            if (!filtering or pool.large.items.len == 0) return;
+            const worker = try Worker.create(pool);
+            defer worker.destroy(pool.gpa);
+            for (pool.large.items) |path| {
+                if (pool.stopped()) return error.Canceled;
+                try pool.sink.flushOverdue();
+                try pool.split(worker, path);
+            }
+        }
+
+        fn split(pool: *Pool, worker: *Worker, path: []const u8) !void {
+            const file = open(Io.Dir.cwd(), path) catch |err| return pool.readFailed(err);
+            defer file.close(pool.io);
+            const stat = file.stat(pool.io) catch |err| return pool.readFailed(err);
+            if (!pool.eligible(stat)) return;
+            const plan = threads.planFile(pool.source.tree.options.thread_limit, pool.io, file, stat.size, pool.sink.query, .path);
+            if (plan.workers == 0) return pool.readWhole(worker, file, path, stat.size);
+            return Pieces.search(pool, worker, file, path, .from(stat), plan);
+        }
+
+        fn readWhole(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, size: usize) !void {
+            _ = worker.readRange(pool, file, 0, size) catch |err| return pool.readFailed(err);
+            return pool.sink.consume(&worker.state, path, &worker.buffer, .file, 0, pool.any_encoding);
+        }
+
         fn read(pool: *Pool, path: []const u8, dir: Io.Dir, name: []const u8, worker: *Worker) !void {
             const io = pool.io;
             const state = &worker.state;
@@ -989,14 +1054,7 @@ fn Readers(comptime Sink: type) type {
                     if (!score and try cache.deferRead(path, .from(stat))) return;
                 }
             }
-            const handle = std.posix.openat(dir.handle, name, .{
-                .ACCMODE = .RDONLY,
-                .CLOEXEC = true,
-                .NOCTTY = true,
-                .NOFOLLOW = true,
-                .NONBLOCK = true,
-            }, 0) catch |err| return pool.readFailed(err);
-            const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+            const file = open(dir, name) catch |err| return pool.readFailed(err);
             defer file.close(io);
             const stat = file.stat(io) catch |err| return pool.readFailed(err);
             if (!pool.eligible(stat)) {
@@ -1012,6 +1070,8 @@ fn Readers(comptime Sink: type) type {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
+            if (filtering and stat.size >= split_size and pool.source == .tree and pool.source.tree.dir != null)
+                return pool.setAside(worker, file, path);
             const single_large = !filtering and pool.source == .tree and pool.source.tree.dir == null and stat.size >= 4 << 20;
             const par_workers = if (single_large) threads.count(pool.source.tree.options.thread_limit, max_readers) else 1;
             if (scoring and score and !cacheable and par_workers > 1 and !pool.sink.query.isRanked()) {
