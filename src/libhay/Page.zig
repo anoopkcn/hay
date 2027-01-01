@@ -39,6 +39,7 @@ pub const State = struct {
     selector: match.Regex.Filter.Selector = .{},
     regex: match.Regex.Matcher = undefined,
     ready: bool = false,
+    missed_literal: bool = false,
 };
 
 pub fn full(p: *const Page) bool {
@@ -80,7 +81,9 @@ pub fn scoreFileAt(p: *Page, state: *State, path: []const u8, data: []const u8, 
         .{ .data = data, .fixed = state.selector.fixed.lines(data, text, p.query.ignore_case) }
     else
         match.Query.candidateLines(regex, &state.selector, data);
+    state.missed_literal = p.query.literal_text != null;
     while (lines.nextNumbered()) |line| {
+        state.missed_literal = false;
         if (p.canceled.load(.monotonic) or p.full()) return;
         const score = if (p.query.isRanked()) state.matcher.score(p.query, line) orelse continue else unranked: {
             if (!lines.confirmed() and !regex.?.matches(line)) continue;

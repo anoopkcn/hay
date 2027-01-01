@@ -50,7 +50,45 @@ const Uncached = struct {
     stamp: Stamp,
     cost: usize,
     summary: ?Summary = null,
+    misses: u8 = 0,
     seen: bool = true,
+};
+
+const LiteralMisses = struct {
+    const Term = struct {
+        bytes: [match.max_term_len]u8 = undefined,
+        len: usize = 0,
+        ignore_case: bool = false,
+    };
+
+    const Masks = struct { check: u8 = 0, record: u8 = 0 };
+    terms: [8]Term = @splat(.{}),
+    next: u3 = 0,
+
+    fn prepare(recent: *LiteralMisses, query: *const match.Query, files: []Uncached) Masks {
+        const needle = query.literal_text orelse return .{};
+        if (needle.len < 3) return .{};
+        var masks: Masks = .{};
+        for (&recent.terms, 0..) |*term, i| {
+            if (term.len == 0 or term.ignore_case != query.ignore_case) continue;
+            if (std.mem.find(u8, needle, term.bytes[0..term.len]) == null) continue;
+            const bit = @as(u8, 1) << @intCast(i);
+            masks.check |= bit;
+            if (needle.len == term.len) masks.record = bit;
+        }
+        if (masks.record != 0 or needle.len > match.max_term_len) return masks;
+        const slot = &recent.terms[recent.next];
+        masks.record = @as(u8, 1) << recent.next;
+        recent.next +%= 1;
+        if (slot.len != 0) {
+            for (files) |*file| file.misses &= ~masks.record;
+            masks.check &= ~masks.record;
+        }
+        @memcpy(slot.bytes[0..needle.len], needle);
+        slot.len = needle.len;
+        slot.ignore_case = query.ignore_case;
+        return masks;
+    }
 };
 
 store: *Store,
@@ -60,6 +98,7 @@ print_query: ?*const match.Query = null,
 files: std.ArrayList(File) = .empty,
 by_path: std.StringHashMapUnmanaged(usize) = .empty,
 overflow: std.StringArrayHashMapUnmanaged(Uncached) = .empty,
+recent: LiteralMisses = .{},
 overflow_changed: bool = false,
 used: std.atomic.Value(usize) = .init(0),
 reserved: usize = 0,
@@ -113,6 +152,7 @@ fn forget(g: *Grep, file: *Uncached) void {
     _ = g.summarized.fetchSub(@sizeOf(u64) * summary.bits.len, .monotonic);
     g.store.gpa.free(summary.bits);
     file.summary = null;
+    file.misses = 0;
 }
 
 fn summarize(g: *Grep, scratch: *Summary.Scratch, stamp: Stamp, data: ?[]const u8) !?Summary {
@@ -141,9 +181,9 @@ fn attach(g: *Grep, file: *Uncached, stamp: Stamp, summary: Summary) void {
     file.summary = summary;
 }
 
-fn ruledOut(g: *const Grep, path: []const u8, file: *const Uncached, query: *const match.Query, checked: bool) bool {
+fn ruledOut(g: *const Grep, path: []const u8, file: *const Uncached, query: *const match.Query, checked: bool, misses: u8) bool {
     const summary = file.summary orelse return false;
-    if (!summary.rulesOut(query)) return false;
+    if (file.misses & misses == 0 and !summary.rulesOut(query)) return false;
     if (checked) return true;
     const stat = Io.Dir.cwd().statFile(g.io, path, .{ .follow_symlinks = false }) catch return false;
     return std.meta.eql(file.stamp, Stamp.from(stat));
@@ -308,6 +348,7 @@ pub fn refreshWithStamps(g: *Grep, source: Source, stamps: []const ?Stamp) !bool
             if (file.live) try fresh.add(file.path, file.stamp, file.data, file.count, null);
         }
         fresh.overflow = g.overflow;
+        fresh.recent = g.recent;
         fresh.reserved = g.reserved;
         fresh.summarized = g.summarized;
         g.overflow = .empty;
@@ -391,6 +432,10 @@ fn scanWithStamps(gpa: Allocator, io: Io, source: Source, options: Options, sink
         .uncached => |g| @min(count, g.overflow.count()),
     };
     if (workers == 0) return;
+    if (Pool.tracks_misses) {
+        const owner = if (source == .uncached) source.uncached else pool.cache;
+        if (owner) |grep| pool.misses = grep.recent.prepare(sink.query, grep.overflow.values());
+    }
     if (pool.cache) |cache| {
         var files: usize = 0;
         for (source.snapshot) |chunk| files += chunk.count.load(.acquire);
@@ -410,6 +455,7 @@ fn Readers(comptime Sink: type) type {
         const scoring = @hasDecl(Consumer, "scoreFile");
         const filtering = Consumer != Grep and !scoring;
         const State = if (scoring or filtering) Consumer.State else void;
+        const tracks_misses = scoring and @hasField(State, "missed_literal");
         const split_size = 16 << 20;
         const piecewise_size = if (filtering and Consumer.buffered) 1 << 20 else split_size;
 
@@ -423,6 +469,7 @@ fn Readers(comptime Sink: type) type {
         destination: ?Destination,
         source: Source,
         stamps: []const ?Stamp,
+        misses: LiteralMisses.Masks = .{},
         next: std.atomic.Value(usize) = .init(0),
         unstarted: std.atomic.Value(usize) = .init(0),
         group: Io.Group = .init,
@@ -1071,19 +1118,25 @@ fn Readers(comptime Sink: type) type {
             }
         };
 
-        fn summarize(pool: *Pool, worker: *Worker, path: []const u8, stat: Io.File.Stat, data: ?[]const u8) !void {
+        fn summarize(pool: *Pool, worker: *Worker, path: []const u8, stat: Io.File.Stat, data: ?[]const u8, miss: u8) !void {
             if (!scoring or pool.stopped()) return;
             const stamp: Stamp = .from(stat);
             if (worker.uncached) |file| {
-                if (file.summary != null and std.meta.eql(file.stamp, stamp)) return;
-                const grep = pool.source.uncached;
-                return grep.attach(file, stamp, try grep.summarize(&worker.scratch, stamp, data) orelse return);
+                if (file.summary == null or !std.meta.eql(file.stamp, stamp)) {
+                    const grep = pool.source.uncached;
+                    grep.attach(file, stamp, try grep.summarize(&worker.scratch, stamp, data) orelse return);
+                }
+                file.misses |= miss;
+                return;
             }
             const grep = pool.cache orelse return;
             const summary = try grep.summarize(&worker.scratch, stamp, data) orelse return;
             grep.mutex.lockUncancelable(pool.io);
             defer grep.mutex.unlock(pool.io);
-            if (grep.overflow.getPtr(path)) |file| grep.attach(file, stamp, summary);
+            if (grep.overflow.getPtr(path)) |file| {
+                grep.attach(file, stamp, summary);
+                file.misses = miss;
+            }
         }
 
         fn stopped(pool: *Pool) bool {
@@ -1108,7 +1161,7 @@ fn Readers(comptime Sink: type) type {
                     const path = g.overflow.keys()[i];
                     worker.uncached = &g.overflow.values()[i];
                     const checked = @hasField(Consumer, "checked_contents") and pool.sink.checked_contents;
-                    if (!scoring or !g.ruledOut(path, worker.uncached.?, pool.sink.query, checked)) return path;
+                    if (!scoring or !g.ruledOut(path, worker.uncached.?, pool.sink.query, checked, pool.misses.check)) return path;
                 },
                 .snapshot => |chunks| {
                     const stride = Store.Chunk.max_lines;
@@ -1348,17 +1401,21 @@ fn Readers(comptime Sink: type) type {
             const probed: usize = if (stat.size >= 4 * probe_size) probe_size else 0;
             if (probed != 0) {
                 readExact(io, file, buffer.items[0..probed], 0) catch |err| return pool.readFailed(err);
-                if (isBinary(buffer.items[0..probed])) return pool.summarize(worker, path, stat, null);
+                if (isBinary(buffer.items[0..probed])) return pool.summarize(worker, path, stat, null, 0);
             }
             readExact(io, file, buffer.items[probed..], probed) catch |err| return pool.readFailed(err);
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0, pool.any_encoding);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
             const info = text.inspect(buffer.items, false) orelse pool.inspectBytes(buffer.items, false) orelse
-                return pool.summarize(worker, path, stat, null);
+                return pool.summarize(worker, path, stat, null, 0);
             const data = text.normalize(buffer, info.cr);
             if (cacheable and try pool.cache.?.consume(path, .from(stat), data, &worker.index)) return;
-            if (scoring and score) try pool.sink.scoreFile(state, path, data);
-            return pool.summarize(worker, path, stat, data);
+            var miss: u8 = 0;
+            if (scoring and score) {
+                try pool.sink.scoreFile(state, path, data);
+                if (tracks_misses and state.missed_literal) miss = pool.misses.record;
+            }
+            return pool.summarize(worker, path, stat, data, miss);
         }
     };
 }
@@ -1528,6 +1585,27 @@ pub fn Filter(comptime Output: type) type {
             return @intCast(Io.Timestamp.now(s.io, .awake).nanoseconds);
         }
     };
+}
+
+test "literal misses apply to longer queries and expire when a slot is reused" {
+    const testing = std.testing;
+    var recent: LiteralMisses = .{};
+    const stamp: Stamp = .{ .size = 42, .modified = 0, .changed = 0, .inode = 0 };
+    var files = [_]Uncached{.{ .stamp = stamp, .cost = 42 }};
+    const first = recent.prepare(&.{ .literal_text = "needle" }, &files);
+    files[0].misses = first.record;
+    try testing.expect(first.record != 0);
+    try testing.expectEqual(first.record, recent.prepare(&.{ .literal_text = "needle" }, &files).check);
+    try testing.expectEqual(first.record, recent.prepare(&.{ .literal_text = "a needle!" }, &files).check);
+    const shorter = recent.prepare(&.{ .literal_text = "need" }, &files);
+    try testing.expectEqual(0, shorter.check);
+    files[0].misses |= shorter.record;
+    try testing.expectEqual(0, recent.prepare(&.{ .literal_text = "needle", .ignore_case = true }, &files).check);
+    for ([_][]const u8{ "one", "two", "three", "four" }) |word| _ = recent.prepare(&.{ .literal_text = word }, &files);
+    const replacement = recent.prepare(&.{ .literal_text = "five" }, &files);
+    try testing.expectEqual(first.record, replacement.record);
+    try testing.expectEqual(shorter.record, files[0].misses);
+    try testing.expectEqual(shorter.record, recent.prepare(&.{ .literal_text = "needle" }, &files).check);
 }
 
 test "summaries keep more bits when the reservation has room" {

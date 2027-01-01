@@ -1136,7 +1136,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "small").write_text("needle\n")
-            (root / "dense").write_text("x\n" * 50000 + "needle\n")
+            (root / "dense").write_text("x\n" * 50000 + "needle\nTWITTER.COM\n")
             (root / "large").write_text("x" * (1 << 20) + "\nneedle\n")
             fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
             self.assertGreaterEqual(fd, 0)
@@ -1173,11 +1173,23 @@ class Cli(unittest.TestCase):
                     self.assertCountEqual([hit["path"] for hit in found], paths if query == "needle" else [])
                     self.assertCountEqual(opens(), opened)
 
+                cases = [
+                    ("twitter", False, ["dense"]),
+                    ("twitter", False, []),
+                    ("twitter.com", False, []),
+                    ("twitter", True, ["dense"]),
+                    ("twitter", True, ["dense"]),
+                ]
+                for seq, (query, fold, opened) in enumerate(cases, len(expected) + 1):
+                    page = self.session_pages(child, seq, query, mode="grep", literal=True, ignore_case=fold)[-1]
+                    self.assertEqual([hit["path"] for hit in page["results"]], ["dense"] if fold else [])
+                    self.assertCountEqual(opens(), opened)
+
     def test_session_finds_every_edit_of_an_uncached_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")
             other = Path(tmp, "other")
-            rows = "row\n" * 60000
+            rows = "FRESH\n" + "row\n" * 60000
             path.write_text(rows + "first\n")
             other.write_bytes(b"\0" * 1500000)
             time.sleep(1.1)

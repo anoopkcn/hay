@@ -244,9 +244,11 @@ hay -z 'zig std mem' | head
 
 A session reads its queries from stdin, so omit the query and `--picker`. Plain path sessions default to literal matching. Use `-z` for fuzzy matching, `-e` for a regular expression and `-i` to ignore ASCII case.
 
-In a JSON grep session, Hay caches file contents and their line indexes up to the `--grep-memory` budget. Set `-m 0` to search files directly. While filling the cache, Hay searches files that do not fit as it reads them. Cached literal or regex hits come first. On later queries Hay skips uncached files if those hits fill the page. Otherwise, it searches the uncached files even for a repeated query. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
+In a JSON grep session, Hay caches file contents and their line indexes up to the `--grep-memory` budget. Set `-m 0` to search files directly. While filling the cache, Hay searches files that do not fit as it reads them. Cached literal or regex hits come first. On later queries Hay skips uncached files if those hits fill the page. Otherwise, it checks uncached files on every request. Send `"refresh": true` in a request to update the file list and check cached contents for changes.
 
 To avoid opening every uncached file, Hay keeps a short summary of each one in memory. If a summary rules out a literal or regex match, Hay checks that the file's size, timestamps and inode are unchanged before skipping it. Summaries count toward the budget and use at most half of it. They do not help fuzzy queries or text shorter than three characters.
+
+Hay also remembers misses for up to eight recent literals of 3 to 64 bytes. After the same metadata checks, it can reuse a miss for a repeated query or a longer one that contains it. For example, a file without `twitter` cannot contain `twitter.com` under the same case setting.
 
 When a grep request refreshes the file list, Hay reuses those checks for the rest of that request. On macOS, Hay can collect the metadata for many files at once as it reads each directory. A file can change after Hay checks it. The next query checks uncached files again before skipping them based on their summaries. Send another refresh to pick up changes to cached files or the file list.
 
