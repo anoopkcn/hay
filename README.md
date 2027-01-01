@@ -24,12 +24,12 @@ We timed Hay 0.16.1 on an Apple M6 Mac and an Intel Core 5 210H machine running 
 
 ### Regex search in a 50 MB log redirected to stdin
 
-| Platform | `rg` (ms) | `hay` (ms) |
-|---|---:|---:|
-| Mac | 27.64 | 5.34 |
-| Linux | 41.50 | 5.31 |
+| Platform | `rg` (ms) | `hay`, one thread (ms) | `hay`, default (ms) |
+|---|---:|---:|---:|
+| Mac | 27.64 | 9.21 | 5.34 |
+| Linux | 41.50 | 12.29 | 5.31 |
 
-The log search returned 28,166 lines.
+The log search returned 28,166 lines. `rg` searches stdin with one thread, while Hay uses several by default.
 
 ### Finding Linux kernel headers
 
