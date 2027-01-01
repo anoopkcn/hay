@@ -11,7 +11,7 @@ const Hit = @import("Regex.zig").Match;
 const max_pairs = 24;
 
 const Shuffle = enum { none, neon, avx2, ssse3 };
-const shuffle: Shuffle = if (builtin.cpu.arch == .aarch64 and width == 16)
+pub const shuffle: Shuffle = if (builtin.cpu.arch == .aarch64 and width == 16)
     .neon
 else if (builtin.cpu.arch == .x86_64 and width == 32 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2))
     .avx2
@@ -201,7 +201,7 @@ fn at(set: *const LiteralSet, data: []const u8, start: usize, comptime fold: boo
     return best;
 }
 
-inline fn shuffle16(lut: @Vector(16, u8), idx: Block) Block {
+pub inline fn shuffle16(lut: @Vector(16, u8), idx: Block) Block {
     return switch (shuffle) {
         .neon => asm ("tbl %[out].16b, { %[lut].16b }, %[idx].16b"
             : [out] "=w" (-> Block),
