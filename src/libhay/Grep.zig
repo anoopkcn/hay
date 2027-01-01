@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Discovery = @import("Discovery.zig");
 const Store = @import("Store.zig");
 const Summary = @import("Summary.zig");
+const Page = @import("Page.zig");
 const match = @import("match.zig");
 const literal = @import("literal.zig");
 const text = @import("text.zig");
@@ -145,6 +146,23 @@ pub fn loadedLocation(g: *const Grep, index: Store.LineIndex) Location {
 
 fn room(g: *const Grep) usize {
     return g.options.memory - g.reserved -| g.used.load(.monotonic);
+}
+
+pub fn readPageFile(g: *Grep, entry: Page.Matches.File, range: Page.Matches.Range, buffer: *std.ArrayList(u8)) !?[]const u8 {
+    if (entry.cached) return g.files.items[g.by_path.get(entry.path) orelse return null].data;
+    const Reader = Readers(*Grep);
+    const file = Reader.open(Io.Dir.cwd(), entry.path) catch return null;
+    defer file.close(g.io);
+    const stat = file.stat(g.io) catch return null;
+    if (stat.kind != .file or !std.meta.eql(entry.stamp, Stamp.from(stat))) return null;
+    const end = range.end orelse stat.size;
+    if (end > stat.size or range.start > end) return null;
+    const len = end - range.start;
+    try buffer.ensureTotalCapacity(g.store.gpa, len + 1);
+    buffer.items.len = len;
+    Reader.readExact(g.io, file, buffer.items, range.start) catch return null;
+    const info = text.inspect(buffer.items, false) orelse return null;
+    return text.normalize(buffer, info.cr);
 }
 
 fn forget(g: *Grep, file: *Uncached) void {
@@ -386,6 +404,35 @@ pub const Source = union(enum) {
     snapshot: []const *Store.Chunk,
     uncached: *Grep,
 };
+
+fn scoreFiles(g: *Grep, page: *Page, next: *std.atomic.Value(usize)) anyerror!void {
+    const state = try page.gpa.create(Page.State);
+    defer page.gpa.destroy(state);
+    state.* = .{ .cached = true };
+    while (!page.canceled.load(.monotonic)) {
+        const i = next.fetchAdd(1, .monotonic);
+        if (i >= g.files.items.len) return;
+        const file = g.files.items[i];
+        if (!file.live) continue;
+        state.stamp = file.stamp;
+        try page.scoreFile(state, file.path, file.data);
+    }
+}
+
+pub fn scoreCached(g: *Grep, page: *Page) !void {
+    if (g.files.items.len == 0) return;
+    var next: std.atomic.Value(usize) = .init(0);
+    var tasks: [max_readers - 1]Io.Future(anyerror!void) = undefined;
+    const workers = threads.count(g.options.thread_limit, @min(max_readers, g.files.items.len));
+    var started: usize = 0;
+    while (started < workers - 1) : (started += 1)
+        tasks[started] = g.io.concurrent(scoreFiles, .{ g, page, &next }) catch break;
+    var result = g.scoreFiles(page, &next);
+    for (tasks[0..started]) |*task| task.await(g.io) catch |err| {
+        result = err;
+    };
+    return result;
+}
 
 pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anytype, canceled: ?*const std.atomic.Value(bool)) !void {
     return scanWithStamps(gpa, io, source, options, sink, canceled, &.{});
@@ -972,6 +1019,7 @@ fn Readers(comptime Sink: type) type {
             const Piece = struct {
                 end: usize = 0,
                 lines: u64 = 0,
+                matched: u64 = 0,
                 reread: bool = false,
                 hits: []Hit = &.{},
             };
@@ -1023,7 +1071,8 @@ fn Readers(comptime Sink: type) type {
                 const piece = &p.items[i];
                 piece.end = start + end;
                 piece.lines = info.lines;
-                if (i > p.stop_search.load(.monotonic)) return;
+                const save_hits = i <= p.stop_search.load(.monotonic);
+                if (!save_hits and p.pool.sink.matches == null) return;
                 const head = literal.afterLastNewline(input[0..lookback]);
                 if (start != 0 and head == 0) {
                     piece.reread = true;
@@ -1053,6 +1102,8 @@ fn Readers(comptime Sink: type) type {
                     if (p.invalid.load(.monotonic) or p.pool.stopped()) return;
                     const line = if (lines.end <= trim_cr_until) std.mem.cutSuffix(u8, raw, "\r") orelse raw else raw;
                     if (!lines.confirmed() and !regex.?.matches(line)) continue;
+                    piece.matched += 1;
+                    if (!save_hits or found.items.len == sink.limit) continue;
                     const exact = lines.exactSpan();
                     const span = if (exact != null and exact.?.end <= line.len) exact else null;
                     try found.append(p.pool.gpa, .{
@@ -1062,7 +1113,7 @@ fn Readers(comptime Sink: type) type {
                     });
                     if (found.items.len >= sink.limit) {
                         _ = p.stop_search.fetchMin(i, .monotonic);
-                        break;
+                        if (sink.matches == null) break;
                     }
                 }
                 piece.hits = try found.toOwnedSlice(p.pool.gpa);
@@ -1090,26 +1141,27 @@ fn Readers(comptime Sink: type) type {
                 for (p.items) |piece| {
                     if (piece.end == 0) continue;
                     if (sink.full() or sink.canceled.load(.monotonic)) break;
+                    worker.state.range = .{ .start = prev_end, .end = piece.end, .line_offset = line_offset };
                     if (piece.reread) {
                         _ = try worker.readRange(pool, file, prev_end, piece.end);
                         const cr = std.mem.findScalar(u8, worker.buffer.items, '\r') != null;
                         const data = text.normalize(&worker.buffer, cr);
                         try sink.scoreFileAt(&worker.state, path, data, line_offset);
                     } else {
+                        if (sink.matches) |results| {
+                            if (piece.matched != 0) {
+                                _ = sink.matched.fetchAdd(piece.matched, .monotonic);
+                                try results.addRun(sink.gpa, .{ .path = path, .cached = false, .stamp = worker.state.stamp }, piece.matched, worker.state.range);
+                            }
+                        }
                         for (piece.hits) |h| {
-                            if (sink.full() or sink.canceled.load(.monotonic)) break;
-                            var hit: @TypeOf(sink.items[0]) = .{
+                            if (sink.len == sink.limit or sink.canceled.load(.monotonic)) break;
+                            _ = try sink.saveHit(.{
                                 .loc = .{ .path = path, .line = line_offset + h.rel_line },
                                 .text = h.text,
                                 .score = 0,
                                 .span = h.span,
-                            };
-                            const pos = sink.position(hit) orelse continue;
-                            const owned = try std.mem.concat(sink.gpa, u8, &.{ path, h.text });
-                            hit.owned = owned;
-                            hit.loc.path = owned[0..path.len];
-                            hit.text = owned[path.len..];
-                            sink.insert(pos, hit);
+                            });
                         }
                     }
                     line_offset += piece.lines;
@@ -1372,6 +1424,7 @@ fn Readers(comptime Sink: type) type {
             }
             const single_large = !filtering and pool.source == .tree and pool.source.tree.dir == null and stat.size >= 4 << 20;
             const par_workers = if (single_large) threads.count(pool.source.tree.options.thread_limit, max_readers) else 1;
+            if (scoring) state.stamp = .from(stat);
             if (scoring and score and !cacheable and par_workers > 1 and !pool.sink.query.isRanked()) {
                 return ParallelPage.run(pool, worker, file, path, stat.size, par_workers);
             }
@@ -1639,7 +1692,6 @@ test "parallel single-file load and uncached score preserve UTF-8 seams, CRLF an
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
-    const Page = @import("Page.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 

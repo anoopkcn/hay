@@ -79,6 +79,10 @@ File visitors return the number delivered. Index visitors return the total match
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
 
+To page through a directory with a partial cache, attach an empty `Page.Matches` to `Page.matches`, scan the uncached files with `Grep.scan` and call `Grep.scoreCached` on the same page. This counts every matching line even after the page fills. After both scans finish, pass the value from `Page.count()` to `Matches.finish` and detach the matches from the page. A scan without this collection still returns a null count for literal and regex searches.
+
+`Matches` borrows paths from the snapshot and cache. Keep both alive and unchanged while paging. Clear the page before reading another offset. For fuzzy searches, repeat both scans on a cleared page whenever `Matches.advance` requests another window. If `Matches.read` returns false, check for cancellation or restart the search because the files may have changed. Call `Matches.reset` before changing the query or refreshing the snapshot and `Matches.deinit` when done.
+
 For a directory snapshot, `Grep.refreshWithStamps` accepts one optional `Discovery.Stamp` per path in snapshot order. Use metadata from the same directory walk and keep it alive until the call returns. Hay checks missing entries individually and ignores the entire list if the counts differ. Like `Grep.refresh`, the call updates the cache and returns whether it changed. If the refresh fails, propagate the error. Set `Page.checked_contents` only when searching uncached files in the same request as a successful refresh. Later requests need fresh checks.
 
 When `Grep.scan` uses a `Page`, it can remember confirmed literal misses for files with summaries. It reuses a miss only if the file metadata still matches and the new literal contains the previous one with the same case setting. The `Grep` instance keeps up to eight literals of 3 to 64 bytes in memory.

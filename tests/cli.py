@@ -1027,7 +1027,7 @@ class Cli(unittest.TestCase):
                 self.assertIn("offset", send("needle", offset=-1)["error"])
                 self.assertEqual(send("needle", offset=2**63 - 1)["results"], [])
 
-    def test_session_grep_paging_requires_a_full_cache(self):
+    def test_session_grep_pages_without_a_full_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "small").write_text("needle\n" * 300)
@@ -1040,12 +1040,12 @@ class Cli(unittest.TestCase):
 
                     pages = send(1, "needle", offset=128)
                     self.assertEqual(len(pages), 1)
-                    self.assertIn("offset", pages[0]["error"])
-                    for seq, (query, count) in enumerate((("needle", 128), ("uncached", 1), ("", 0)), 2):
+                    self.assertEqual([r["line"] for r in pages[0]["results"]], list(range(129, 257)))
+                    for seq, (query, count) in enumerate((("needle", 300), ("uncached", 1), ("", 0)), 2):
                         page = send(seq, query, offset=0)[-1]
-                        self.assertNotIn("total", page)
-                        self.assertEqual(len(page["results"]), count)
-                    self.assertIn("offset", send(5, "", offset=1)[-1]["error"])
+                        self.assertEqual(page["total"], count)
+                        self.assertEqual(len(page["results"]), min(count, 128))
+                    self.assertEqual(send(5, "", offset=1)[-1]["total"], 0)
                     if memory:
                         extra.unlink()
                         page = send(6, "needle", offset=256, refresh=True)[-1]
@@ -1067,15 +1067,65 @@ class Cli(unittest.TestCase):
                         for seq, query in enumerate(("ed", "ndl", "uncached", "absent", "ed"), 2):
                             pages = send(seq, query)
                             self.assertEqual(pages[-1]["count"], counts[query])
-                            self.assertNotIn("total", pages[-1])
+                            self.assertEqual(pages[-1]["total"], counts[query])
                             self.assertEqual(len(pages[-1]["results"]), min(128, counts[query]))
                             for page in pages[:-1]:
                                 self.assertNotIn("count", page)
                         self.assertNotIn("count", send(7, "needle", literal=True)[-1])
                         self.assertNotIn("count", send(8, "ne+dle", regex=True)[-1])
-                        self.assertIn("offset", send(9, "ed", offset=128)[-1]["error"])
+                        self.assertEqual(len(send(9, "ed", offset=128)[-1]["results"]), 128)
                     with self.subTest(memory=memory, first="count"), self.session("-sj", "-m", str(memory), cwd=root) as child:
                         self.assertEqual(self.session_pages(child, 1, first, mode="grep")[-1]["count"], counts[first])
+
+    def test_grep_pages_across_files_in_all_cache_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("b", "a", "c"):
+                prefix = "row\n" * 50000 if name == "b" else ""
+                (root / name).write_bytes((prefix + "needle\r\n" * 163 + "needle").encode())
+            for args in ([], ["-m", "0"], ["-m", "1"], ["-m", "4"]):
+                with self.subTest(args=args), self.session("-sj", *args, cwd=tmp) as child:
+                    seq = 0
+                    for query, options in (("needle", dict(literal=True)), ("^ne+dle$", dict(regex=True)), ("ndl", {})):
+                        def page(offset, limit):
+                            nonlocal seq
+                            seq += 1
+                            reply = self.session_pages(child, seq, query, mode="grep", offset=offset, limit=limit, **options)[-1]
+                            self.assertEqual(reply["total"], 492)
+                            self.assertTrue(all(r["text"] == "needle" and r["column"] == 1 for r in reply["results"]))
+                            return [(r["path"], r["line"]) for r in reply["results"]]
+
+                        rows = [r for offset in range(0, 492, 89) for r in page(offset, 89)]
+                        expected = [(name, n + (50000 if name == "b" else 0)) for name in "abc" for n in range(1, 165)]
+                        self.assertCountEqual(rows, expected)
+                        self.assertEqual(page(130, 44), rows[130:174])
+                        self.assertEqual(page(0, 128), rows[:128])
+                        self.assertEqual(page(2**63 - 1, 128), [])
+
+    def test_fuzzy_pages_across_ranking_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "log").write_text("needle\n" * 17000)
+            with self.session("-sj", "-m", "0", cwd=tmp) as child:
+                for seq, offset in enumerate((8170, 8192, 16600, 256, 16995, 2**63 - 1), 1):
+                    reply = self.session_pages(child, seq, "ndl", mode="grep", offset=offset)[-1]
+                    self.assertEqual(reply["total"], 17000)
+                    self.assertEqual([r["line"] for r in reply["results"]], list(range(offset + 1, min(17000, offset + 128) + 1)))
+
+    def test_uncached_single_file_pages_across_pieces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            data = (b"needle\r\n" * 100 + b"x" * 1100000 + b"\n") * 5 + b"needle"
+            path.write_bytes(data)
+            with self.session("-g", "log", "-sj", "-m", "0", "-S", str(len(data)), "--threads", "4", cwd=tmp) as child:
+                for flags in (dict(literal=True), dict(regex=True)):
+                    lines = []
+                    for seq, offset in enumerate(range(0, 501, 91), 1):
+                        reply = self.session_pages(child, seq, "needle", mode="grep", offset=offset, limit=91, **flags)[-1]
+                        self.assertEqual(reply["total"], 501)
+                        self.assertTrue(all(r["text"] == "needle" for r in reply["results"]))
+                        lines.extend(r["line"] for r in reply["results"])
+                    self.assertEqual(lines, [i for i in range(1, 507) if i % 101])
 
     def test_session_mode_errors_keep_the_target(self):
         with tempfile.TemporaryDirectory() as tmp:

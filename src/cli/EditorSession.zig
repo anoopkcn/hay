@@ -140,11 +140,8 @@ const Contents = struct {
     next_chunk: usize = 0,
     stop_scoring: std.atomic.Value(bool) = .init(false),
     first_hits: ?[]Page.Item = null,
-    first_count: ?u64 = null,
-
-    fn canPage(c: *const Contents) bool {
-        return c.loader == null and c.grep.options.memory != 0 and c.grep.overflow.count() == 0;
-    }
+    first_count: u64 = 0,
+    matches: Page.Matches = .{},
 
     fn discardHits(c: *Contents) void {
         const hits = c.first_hits orelse return;
@@ -169,6 +166,7 @@ const Contents = struct {
     fn deinit(c: *Contents, io: Io) void {
         if (c.loader != null) c.finish(io);
         c.discardHits();
+        c.matches.deinit(c.index.store.gpa);
         c.grep.deinit();
         c.index.deinit();
     }
@@ -278,11 +276,12 @@ fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const
         .limit = cmd.limit,
         .canceled = &c.stop_scoring,
         .cache = &c.grep,
+        .matches = &c.matches,
     };
     errdefer page.deinit();
     try Grep.scan(s.gpa, s.io, source, c.grep.options, &page, null);
     c.first_hits = try s.gpa.dupe(Page.Item, page.items[0..page.len]);
-    c.first_count = page.count();
+    c.first_count = page.count().?;
 }
 
 fn loadContents(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: Command, stamps: []const ?Discovery.Stamp) void {
@@ -325,6 +324,7 @@ fn prepare(s: *EditorSession, cmd: *Command) !?*Index {
         };
     }
     const c = &s.contents.?;
+    c.matches.reset(s.gpa);
     c.stale = false;
     if (cmd.grep_options.memory == 0) return &c.index;
     cmd.checked_contents = !c.initial;
@@ -487,12 +487,15 @@ fn report(s: *EditorSession, id: u64, message: []const u8) !void {
 
 const Count = struct {
     lines: u64,
-    paged: bool = true,
+    include_count: bool = false,
 };
 
 fn reply(s: *EditorSession, id: u64, done: bool, count: ?Count, body: []const u8) !void {
     try s.out.print("{{\"id\":{d},\"done\":{},", .{ id, done });
-    if (done) if (count) |n| try s.out.print("\"{s}\":{d},", .{ if (n.paged) "total" else "count", n.lines });
+    if (done) if (count) |n| {
+        try s.out.print("\"total\":{d},", .{n.lines});
+        if (n.include_count) try s.out.print("\"count\":{d},", .{n.lines});
+    };
     try s.out.writeAll("\"results\":");
     try s.out.writeAll(body);
     try s.out.writeAll("}\n");
@@ -501,13 +504,10 @@ fn reply(s: *EditorSession, id: u64, done: bool, count: ?Count, body: []const u8
 
 fn respond(s: *EditorSession, index: *Index, cmd: *const Command, query: *const match.Query, done: bool) !void {
     if (query.content) {
-        if (cmd.offset != 0) {
-            if (!done) return;
-            if (!s.contents.?.canPage()) return s.report(cmd.id, "An offset needs every file in the grep cache");
-        }
+        if (cmd.offset != 0 and !done) return;
         if (query.isEmpty()) {
             index.session.reset();
-            if (done) try s.reply(cmd.id, true, if (s.contents.?.canPage()) .{ .lines = 0 } else null, "[]");
+            if (done) try s.reply(cmd.id, true, .{ .lines = 0 }, "[]");
             return;
         }
     }
@@ -573,15 +573,13 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
     var page: Page = .{ .gpa = s.gpa, .io = s.io, .query = query, .limit = cmd.limit, .canceled = &s.canceled };
     defer page.deinit();
     const matcher = &contents.index.session.searcher.workers[0].matcher;
-    if (grep.options.memory == 0) {
-        try Grep.scan(s.gpa, s.io, s.contentSource(), grep.options, &page, &s.canceled);
-        if (!s.canceled.load(.acquire)) try writePage(&page, matcher, out);
-        if (page.count()) |n| count.* = .{ .lines = n, .paged = false };
+    if (contents.loader == null and (grep.options.memory == 0 or grep.overflow.count() != 0)) {
+        try s.writeUncached(contents, cmd, &page, matcher, out, count);
         return false;
     }
     const result = try s.searchPage(&contents.index.session, cmd, query) orelse return false;
     if (contents.loader != null and result.hits.len == 0) return false;
-    if (contents.canPage()) count.* = .{ .lines = result.count };
+    if (contents.loader == null) count.* = .{ .lines = result.count };
     for (result.hits) |hit| {
         page.items[page.len] = .{
             .loc = grep.location(hit.line()),
@@ -590,32 +588,81 @@ fn writeGrep(s: *EditorSession, contents: *Contents, cmd: *const Command, query:
         };
         page.len += 1;
     }
-    page.updateFloor();
-    if (contents.loader != null and page.full()) contents.stop_scoring.store(true, .release);
-    const needs_overflow = contents.loader == null and !page.full() and grep.overflow.count() != 0;
-    if (needs_overflow and contents.first_hits != null) {
-        for (contents.first_hits.?) |hit| {
-            const pos = page.position(hit) orelse break;
-            var borrowed = hit;
-            borrowed.owned = null;
-            page.insert(pos, borrowed);
-        }
-        if (contents.first_count) |n| count.* = .{ .lines = result.count + n, .paged = false };
-    } else if (needs_overflow) {
-        if (page.len > 0) {
-            var partial: Io.Writer.Allocating = .init(s.gpa);
-            defer partial.deinit();
-            try writePage(&page, matcher, &partial.writer);
-            try s.reply(cmd.id, false, null, partial.writer.buffered());
-        }
-        page.checked_contents = cmd.checked_contents;
-        const source: Grep.Source = if (s.root.dir == null) .{ .tree = s.root } else .{ .uncached = grep };
-        try Grep.scan(s.gpa, s.io, source, grep.options, &page, &s.canceled);
-        if (page.count()) |n| count.* = .{ .lines = result.count + n, .paged = false };
-    }
-    if (s.canceled.load(.acquire)) return false;
     try writePage(&page, matcher, out);
-    return !needs_overflow;
+    return true;
+}
+
+const Preview = struct {
+    server: *EditorSession,
+    id: u64,
+    matcher: *match.Matcher,
+
+    fn send(ctx: *anyopaque, page: *Page) !void {
+        const preview: *const Preview = @ptrCast(@alignCast(ctx));
+        const s = preview.server;
+        if (s.canceled.load(.acquire)) return;
+        var partial: Io.Writer.Allocating = .init(s.gpa);
+        defer partial.deinit();
+        try writePage(page, preview.matcher, &partial.writer);
+        try s.reply(preview.id, false, null, partial.writer.buffered());
+    }
+};
+
+fn collectMatches(s: *EditorSession, c: *Contents, page: *Page) !bool {
+    const grep = &c.grep;
+    page.matches = &c.matches;
+    defer page.matches = null;
+    if (c.first_hits) |hits| {
+        @memcpy(page.items[0..hits.len], hits);
+        page.len = hits.len;
+        page.matched.raw = c.first_count;
+        page.updateFloor();
+        s.gpa.free(hits);
+        c.first_hits = null;
+    } else {
+        const source: Grep.Source = if (grep.options.memory == 0 or s.root.dir == null) s.contentSource() else .{ .uncached = grep };
+        try Grep.scan(s.gpa, s.io, source, grep.options, page, &s.canceled);
+    }
+    try grep.scoreCached(page);
+    if (s.canceled.load(.acquire)) {
+        c.matches.reset(s.gpa);
+        return false;
+    }
+    c.matches.finish(page.count().?);
+    return true;
+}
+
+fn writeUncached(s: *EditorSession, c: *Contents, cmd: *const Command, page: *Page, matcher: *match.Matcher, out: *Io.Writer, count: *?Count) !void {
+    const matches = &c.matches;
+    const text = cmd.text[0..cmd.len];
+    const ranked = page.query.isRanked();
+    var preview: Preview = .{ .server = s, .id = cmd.id, .matcher = matcher };
+    if (cmd.offset == 0 and c.first_hits == null) page.preview = .{ .ctx = &preview, .send = Preview.send };
+    for (0..2) |attempt| {
+        page.checked_contents = cmd.checked_contents and attempt == 0;
+        if (attempt != 0 or !matches.canReuse(text, cmd.matching, cmd.offset)) {
+            if (c.first_hits == null) matches.reset(s.gpa);
+            matches.options = cmd.matching;
+            matches.query = try s.gpa.dupe(u8, text);
+            if (!try s.collectMatches(c, page)) return;
+        }
+        if (cmd.offset != 0) {
+            page.clear();
+            while (ranked and matches.advance(cmd.offset, cmd.limit)) {
+                if (!try s.collectMatches(c, page)) return;
+                page.clear();
+            }
+            if (!try matches.read(&c.grep, page, cmd.offset)) {
+                if (s.canceled.load(.acquire)) return;
+                page.clear();
+                continue;
+            }
+        }
+        count.* = .{ .lines = matches.total, .include_count = ranked };
+        return writePage(page, matcher, out);
+    }
+    matches.reset(s.gpa);
+    try s.report(cmd.id, "Files changed while paging. Refresh the search");
 }
 
 const Page = hay.Page;
