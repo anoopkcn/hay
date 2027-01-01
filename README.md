@@ -20,14 +20,14 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 ## Performance
 
-We timed a build of Hay made after 0.16.0 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. The [full benchmark report](BENCHMARK.md) lists the inputs and commands. It also covers [large files in folders](BENCHMARK.md#large-files-in-folders) and a [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
+We timed Hay 0.16.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. The [full benchmark report](BENCHMARK.md) lists the inputs and commands. It also covers [large files in folders](BENCHMARK.md#large-files-in-folders) and a [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
 
 ### Regex search in a 50 MB log redirected to stdin
 
 | Platform | `rg` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 26.79 | 4.72 |
-| Linux | 42.01 | 5.41 |
+| Mac | 27.64 | 5.34 |
+| Linux | 41.50 | 5.31 |
 
 The log search returned 28,166 lines.
 
@@ -35,15 +35,15 @@ The log search returned 28,166 lines.
 
 | Platform | `fd` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 43.70 | 32.58 |
-| Linux | 14.77 | 10.79 |
+| Mac | 43.85 | 33.34 |
+| Linux | 15.29 | 10.99 |
 
 ### Fuzzy search for `main` in 1 million paths
 
 | Platform | `fzf` (ms) | `hay` (ms) |
 |---|---:|---:|
-| Mac | 294.34 | 17.87 |
-| Linux | 292.43 | 29.55 |
+| Mac | 292.69 | 18.57 |
+| Linux | 309.59 | 29.26 |
 
 ## How `hay` compares with `rg` commands
 
@@ -148,7 +148,7 @@ When printing fuzzy matches from files with `-z`, Hay only indexes files that ca
 
 On macOS, Hay starts with up to six workers when printing directory matches for a fuzzy query, a literal or a regex with a required literal. This reduces contention when opening many small files. Hay can bring in more readers for runs of large files. Setting `--threads` overrides this starting limit.
 
-On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 10% and used 26% more CPU time.
+On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 12% and used 25% more CPU time.
 
 When you search file contents in a directory, or use `-z` on a single file, Hay skips files larger than 1 MiB by default. When you print matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
 
