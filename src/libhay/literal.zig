@@ -121,12 +121,7 @@ pub const Plan = struct {
     }
 
     pub fn lines(p: *Plan, data: []const u8, text: []const u8, ignore_case: bool) Lines {
-        return .{
-            .data = data,
-            .text = text,
-            .fold = ignore_case,
-            .plan = p.begin(data, text),
-        };
+        return .init(data, text, ignore_case, p.begin(data, text));
     }
 
     pub fn find(p: *Plan, data: []const u8, text: []const u8, ignore_case: bool) ?usize {
@@ -139,55 +134,194 @@ pub const Lines = struct {
     data: []const u8,
     text: []const u8,
     fold: bool,
-    probe: ?*const Choices = null,
     plan: ?*Plan = null,
+    nearby: Nearby,
+    block: usize = 0,
+    budget: u8 = Nearby.budget,
     start: usize = 0,
     end: usize = 0,
     column: usize = 0,
     number: usize = 0,
-    consecutive: u8 = 0,
 
-    pub fn locate(it: *const Lines, bytes: []const u8) ?usize {
-        if (it.plan) |p| return p.scan(bytes, it.text, it.fold);
-        if (it.probe) |p| return p.find(bytes, it.fold);
-        return first(bytes, it.text, it.fold);
+    pub fn init(data: []const u8, text: []const u8, ignore_case: bool, plan: ?*Plan) Lines {
+        return .{
+            .data = data,
+            .text = text,
+            .fold = ignore_case,
+            .plan = plan,
+            .nearby = .init(text, ignore_case),
+        };
     }
 
-    pub fn next(it: *Lines) ?[]const u8 {
+    pub fn locate(it: *const Lines, bytes: []const u8) ?usize {
+        return locateIn(bytes, it.text, it.fold, it.plan);
+    }
+
+    fn locateIn(bytes: []const u8, text: []const u8, fold: bool, plan: ?*Plan) ?usize {
+        if (plan) |p| return p.scan(bytes, text, fold);
+        return first(bytes, text, fold);
+    }
+
+    pub inline fn next(it: *Lines) ?[]const u8 {
         if (it.end == it.data.len) return null;
-        const rest = it.data[it.end..];
-        const at = it.locate(rest) orelse return null;
-        const start = afterLastNewline(rest[0..at]);
-        it.start = it.end + start;
-        it.column = at - start;
-        it.end += std.mem.findScalarPos(u8, rest, at + it.text.len, '\n').? + 1;
+        if (!it.nextNearby()) {
+            const line = farLine(it.data, it.end, it.block, it.text, it.fold, it.plan) orelse {
+                it.block = it.end;
+                return null;
+            };
+            it.start = line.start;
+            it.column = line.column;
+            it.end = line.end;
+            it.block = line.end;
+        }
         return it.data[it.start .. it.end - 1];
     }
 
-    pub fn nextNumbered(it: *Lines) ?[]const u8 {
-        if (it.consecutive >= 8 and it.end != it.data.len) {
-            it.start = it.end;
-            it.end = std.mem.findScalarPos(u8, it.data, it.start, '\n').? + 1;
-            it.number += 1;
-            const line = it.data[it.start .. it.end - 1];
-            if (it.locate(line)) |at| {
-                it.column = at;
-                return line;
+    inline fn nextNearby(it: *Lines) bool {
+        const nearby = it.nearby;
+        const data = it.data;
+        const from = it.end;
+        var block = it.block;
+        var budget = it.budget;
+        if (!nearby.usable or budget == 0 or block + Nearby.readable > data.len) return false;
+        const limit = block + Nearby.reach;
+        var hits = nearby.candidates(data, block) & ~lowBits(from - block);
+        const offset = while (true) {
+            while (hits != 0) : (hits &= hits - 1) {
+                if (nearby.matches(data, block + @ctz(hits))) break;
+                budget -|= 1;
             }
-            it.consecutive = 0;
+            if (hits != 0) break @as(usize, @ctz(hits));
+            block += block_len;
+            if (block == limit or budget == 0 or block + Nearby.readable > data.len) {
+                it.block = block;
+                it.budget = budget;
+                return false;
+            }
+            hits = nearby.candidates(data, block);
+        };
+        it.budget = @min(budget + Nearby.earned, Nearby.budget);
+        var newlines = newlineMask(data, block);
+        const before = newlines & lowBits(offset);
+        const start = if (before != 0)
+            block + block_len - @clz(before)
+        else if (block <= from)
+            from
+        else
+            lineStart(data, from, block);
+        it.start = start;
+        it.column = block + offset - start;
+        var skipped = offset + it.text.len;
+        newlines &= ~lowBits(skipped);
+        for (0..4) |_| {
+            if (newlines != 0) break;
+            block += block_len;
+            if (block + block_len > data.len) break;
+            skipped -|= block_len;
+            newlines = newlineMask(data, block) & ~lowBits(skipped);
         }
+        if (newlines == 0) {
+            it.end = farNewline(data, start + it.column + it.text.len) + 1;
+            it.block = it.end;
+        } else {
+            it.end = block + @ctz(newlines) + 1;
+            it.block = block;
+        }
+        return true;
+    }
+
+    const Line = struct { start: usize, column: usize, end: usize };
+
+    noinline fn farLine(data: []const u8, from: usize, block: usize, text: []const u8, fold: bool, plan: ?*Plan) ?Line {
+        const past = @max(from, block);
+        const at = past + (locateIn(data[past..], text, fold, plan) orelse return null);
+        const start = from + afterLastNewline(data[from..at]);
+        return .{
+            .start = start,
+            .column = at - start,
+            .end = std.mem.findScalarPos(u8, data, at + text.len, '\n').? + 1,
+        };
+    }
+
+    pub fn nextNumbered(it: *Lines) ?[]const u8 {
         const previous = it.end;
         const line = it.next() orelse return null;
-        if (it.start == previous) {
-            it.consecutive += 1;
-        } else {
-            it.consecutive = 0;
-            it.number += std.mem.countScalar(u8, it.data[previous..it.start], '\n');
-        }
+        if (it.start != previous) it.number += std.mem.countScalar(u8, it.data[previous..it.start], '\n');
         it.number += 1;
         return line;
     }
 };
+
+const block_len = 64;
+const Wide = @Vector(block_len, u8);
+
+const Nearby = struct {
+    const Text = @Vector(16, u8);
+    const reach = 16 * block_len;
+    const readable = block_len + @sizeOf(Text);
+    const budget = 64;
+    const earned = 8;
+    const Byte = struct {
+        ignored: u8,
+        wanted: u8,
+
+        inline fn matches(b: Byte, bytes: Wide) @Vector(block_len, bool) {
+            return (bytes | @as(Wide, @splat(b.ignored))) == @as(Wide, @splat(b.wanted));
+        }
+    };
+
+    usable: bool = false,
+    first: Byte = undefined,
+    last: Byte = undefined,
+    gap: usize = undefined,
+    ignored: Text = undefined,
+    wanted: Text = undefined,
+
+    fn init(text: []const u8, fold: bool) Nearby {
+        if (text.len == 0 or text.len > @sizeOf(Text)) return .{};
+        var ignored: [@sizeOf(Text)]u8 = @splat(0xff);
+        var wanted = ignored;
+        for (ignored[0..text.len], wanted[0..text.len], text) |*i, *w, c| {
+            i.* = if (fold and std.ascii.isAlphabetic(c)) 0x20 else 0;
+            w.* = c | i.*;
+        }
+        const gap = text.len - 1;
+        return .{
+            .usable = true,
+            .first = .{ .ignored = ignored[0], .wanted = wanted[0] },
+            .last = .{ .ignored = ignored[gap], .wanted = wanted[gap] },
+            .gap = gap,
+            .ignored = ignored,
+            .wanted = wanted,
+        };
+    }
+
+    inline fn candidates(n: Nearby, data: []const u8, block: usize) u64 {
+        const heads = n.first.matches(data[block..][0..block_len].*);
+        return mask64(heads & n.last.matches(data[block + n.gap ..][0..block_len].*));
+    }
+
+    inline fn matches(n: Nearby, data: []const u8, at: usize) bool {
+        const text: Text = data[at..][0..@sizeOf(Text)].*;
+        return @reduce(.And, (text | n.ignored) == n.wanted);
+    }
+};
+
+inline fn lowBits(n: usize) u64 {
+    return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
+}
+
+inline fn newlineMask(data: []const u8, at: usize) u64 {
+    return mask64(@as(Wide, data[at..][0..block_len].*) == @as(Wide, @splat('\n')));
+}
+
+noinline fn farNewline(data: []const u8, from: usize) usize {
+    return std.mem.findScalarPos(u8, data, from, '\n').?;
+}
+
+noinline fn lineStart(data: []const u8, from: usize, at: usize) usize {
+    return from + afterLastNewline(data[from..at]);
+}
 
 pub fn first(line: []const u8, text: []const u8, ignore_case: bool) ?usize {
     if (text.len == 0) return 0;
@@ -1169,17 +1303,60 @@ test "sparse failures stay cheap and a late burst can still change the plan" {
 }
 
 test "matching lines preserve evidence of earlier failures" {
-    const row = "abcXe.....abcXe.....abcXe.....abcXe.....abcde\n";
+    const misses: [12][10]u8 = @splat("abcXe.....".*);
+    const row = std.mem.asBytes(&misses) ++ "abcde\n";
     const rows: [256][row.len]u8 = @splat(row.*);
     var plan: Plan = .{};
     var lines = plan.lines(std.mem.asBytes(&rows), "abcde", false);
     for (1..rows.len + 1) |n| {
         try std.testing.expectEqualStrings(row[0 .. row.len - 1], lines.nextNumbered().?);
         try std.testing.expectEqual(n, lines.number);
-        try std.testing.expectEqual(40, lines.column);
+        try std.testing.expectEqual(120, lines.column);
     }
     try std.testing.expectEqual(null, lines.nextNumbered());
     try std.testing.expectEqual(1, plan.count);
+}
+
+test "matching lines agree with a plain search for any spacing" {
+    var prng: std.Random.DefaultPrng = .init(0x11e5);
+    const rand = prng.random();
+    var buffer: [12 << 10]u8 = undefined;
+    const pattern = "aBcaBcaBcaBcaBcaBca";
+    for (0..1500) |i| {
+        const fold = i % 2 == 0;
+        const text = pattern[0..rand.intRangeAtMost(usize, 1, pattern.len)];
+        const data = buffer[0..rand.intRangeAtMost(usize, 1, buffer.len)];
+        for (data) |*b| b.* = if (rand.uintLessThan(u8, 8) == 0) "aAbBcC"[rand.uintLessThan(usize, 6)] else '.';
+        const line_len = ([_]usize{ 3, 40, 200, 3000 })[rand.uintLessThan(usize, 4)];
+        for (0..data.len / line_len) |_| data[rand.uintLessThan(usize, data.len)] = '\n';
+        const spacing = ([_]usize{ 30, 300, 5000 })[rand.uintLessThan(usize, 3)];
+        if (data.len > text.len) for (0..data.len / spacing + 1) |_| {
+            const at = rand.uintLessThan(usize, data.len - text.len);
+            @memcpy(data[at..][0..text.len], text);
+            if (rand.boolean()) data[at + rand.uintLessThan(usize, text.len)] = 'x';
+        };
+        data[data.len - 1] = '\n';
+
+        var plan: Plan = .{};
+        var lines = plan.lines(data, text, fold);
+        var start: usize = 0;
+        var number: usize = 0;
+        while (start < data.len) {
+            const end = std.mem.findScalarPos(u8, data, start, '\n').?;
+            const line = data[start..end];
+            number += 1;
+            if (if (fold) std.ascii.findIgnoreCase(line, text) else std.mem.find(u8, line, text)) |column| {
+                try std.testing.expectEqualStrings(line, lines.nextNumbered().?);
+                try std.testing.expectEqual(start, lines.start);
+                try std.testing.expectEqual(end + 1, lines.end);
+                try std.testing.expectEqual(column, lines.column);
+                try std.testing.expectEqual(number, lines.number);
+            }
+            start = end + 1;
+        }
+        try std.testing.expectEqual(null, lines.nextNumbered());
+        try std.testing.expectEqual(null, lines.next());
+    }
 }
 
 test "short literals match across the last full vector group" {
