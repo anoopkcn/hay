@@ -1915,16 +1915,6 @@ class Cli(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, (line + b"\n") * 2)
 
-    def test_removed_options_explain_the_new_defaults(self):
-        for flag, hint in (("-d", b"--in"), ("--dir", b"--in"), ("--file", b"--in"),
-                           ("-g", b"file contents"), ("--grep", b"file contents"), ("--print", b"printed by default"),
-                           ("-q", b"hay main"), ("--query", b"hay main"), ("-l", b"literal"), ("--literal", b"literal")):
-            with self.subTest(flag=flag):
-                result = subprocess.run([hay, flag, "main"], input=b"main\n", capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stdout, b"")
-                self.assertIn(hint, result.stderr)
-
     def test_invalid_arguments(self):
         for args in (
             ["a", "b"], ["--"], ["--unknown"], ["--in"], ["--in="], ["--in", ""], ["--hidden=x"], ["--no-ignore="],

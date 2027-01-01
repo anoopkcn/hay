@@ -149,19 +149,7 @@ const Options = struct {
         while (rest.len != 0) {
             const key = if (long) rest else rest[0..1];
             rest = rest[key.len..];
-            const flag = flags.get(key) orelse {
-                if (std.mem.eql(u8, key, "d") or std.mem.eql(u8, key, "--dir") or std.mem.eql(u8, key, "--file"))
-                    fail("use --in <path> to search a file or directory", .{});
-                if (std.mem.eql(u8, key, "g") or std.mem.eql(u8, key, "--grep"))
-                    fail("file contents are searched by default. Omit -g or --grep.", .{});
-                if (std.mem.eql(u8, key, "--print"))
-                    fail("matches are printed by default. Omit --print. Use -p for the picker.", .{});
-                if (std.mem.eql(u8, key, "q") or std.mem.eql(u8, key, "--query"))
-                    fail("pass the query directly, as in 'hay main'. Use 'hay -- -v' for a query starting with a dash.", .{});
-                if (std.mem.eql(u8, key, "l") or std.mem.eql(u8, key, "--literal"))
-                    fail("literal search is the default. Omit -l or --literal.", .{});
-                fail("unknown option '{s}'. Try --help.", .{name});
-            };
+            const flag = flags.get(key) orelse fail("unknown option '{s}'. Try --help.", .{name});
             switch (flag) {
                 .files, .fuzzy, .regex, .ignore_case, .picker => accepts_query = true,
                 else => {},
