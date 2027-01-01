@@ -18,6 +18,11 @@ pub const Options = struct {
     canceled: ?*const std.atomic.Value(bool) = null,
     hidden: bool = false,
     no_ignore: bool = false,
+    unreadable: ?*std.atomic.Value(usize) = null,
+
+    pub fn countUnreadable(options: Options) void {
+        if (options.unreadable) |count| _ = count.fetchAdd(1, .monotonic);
+    }
 };
 
 pub fn open(io: Io, path: []const u8, options: Options) !Discovery {
@@ -305,7 +310,8 @@ fn Workers(comptime Sink: type) type {
                 .iterate = true,
                 .follow_symlinks = false,
             }) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => return,
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => return,
+                error.AccessDenied, error.PermissionDenied => return pool.source.options.countUnreadable(),
                 else => |e| return e,
             };
             defer dir.close(pool.io);

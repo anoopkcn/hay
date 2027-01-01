@@ -349,6 +349,36 @@ class Cli(unittest.TestCase):
                     output = subprocess.check_output([hay, "--in", ".", *args], cwd=root, timeout=5)
                     self.assertEqual(output, b"\n".join(expected) + b"\n")
 
+    def test_report_unreadable_files_and_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "open").write_text("needle\n")
+            (root / "locked").write_text("needle\n")
+            (root / "folder").mkdir()
+            (root / "ignored").mkdir()
+            (root / ".gitignore").write_text("ignored\n")
+            self.addCleanup(lambda: [path.chmod(0o700) for path in (root / "folder", root / "ignored") if path.exists()])
+            (root / "folder").chmod(0)
+            (root / "ignored").chmod(0)
+            if os.access(root / "folder", os.R_OK):
+                self.skipTest("permissions do not apply to this user")
+
+            def check(*args, code, count):
+                with self.subTest(args=args, count=count):
+                    result = subprocess.run([hay, "--in", ".", *args], cwd=root, capture_output=True, text=True, timeout=5)
+                    noun = "file or folder" if count == 1 else "files or folders"
+                    self.assertEqual((result.returncode, result.stderr), (code, f"hay: could not read {count} {noun}.\n"))
+
+            for args in (["needle"], ["-e", "need.e"], ["-z", "needle"], ["-f", "open"], ["-fz", "open"]):
+                check(*args, code=0, count=1)
+            for args in (["absent"], ["-e", "abs.nt"], ["-z", "absent"], ["-f", "absent"], ["-fz", "absent"]):
+                check(*args, code=2, count=1)
+            (root / "locked").chmod(0)
+            check("needle", code=0, count=2)
+            check("-z", "absent", code=2, count=2)
+            (root / "folder").chmod(0o700)
+            (root / "ignored").chmod(0o700)
+
     def test_binary_checks_keep_long_text_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -331,9 +331,11 @@ fn run(process: runtime.Process) !void {
     const args = try process.args.toSlice(arena.allocator());
     var options: Options = .parse(@ptrCast(args));
     options.files.thread_limit = options.threads;
+    var skipped: Skipped = .{};
+    options.files.unreadable = &skipped.unreadable;
     try options.selectInput(io, args.len == 1);
     const files = try options.openFiles(io);
-    search(process, options, files) catch |err| {
+    search(process, options, files, &skipped) catch |err| {
         const source = files orelse return err;
         if (source.dir != null) return err;
         switch (err) {
@@ -343,7 +345,24 @@ fn run(process: runtime.Process) !void {
     };
 }
 
-fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
+const Skipped = struct {
+    oversized: std.atomic.Value(usize) = .init(0),
+    unreadable: std.atomic.Value(usize) = .init(0),
+
+    fn exit(s: *const Skipped, matched: bool) noreturn {
+        const oversized = s.oversized.raw;
+        const unreadable = s.unreadable.raw;
+        if (oversized != 0) std.debug.print("hay: skipped {d} file{s} larger than {d} MiB. Use -S to raise the limit.\n", .{
+            oversized, if (oversized == 1) "" else "s", (Grep.Options{}).max_file_size >> 20,
+        });
+        if (unreadable != 0) std.debug.print("hay: could not read {d} {s}.\n", .{
+            unreadable, if (unreadable == 1) "file or folder" else "files or folders",
+        });
+        std.process.exit(if (matched) 0 else if (unreadable != 0) exit_error else exit_no_match);
+    }
+};
+
+fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped: *Skipped) !void {
     const io = process.io;
     const gpa = process.gpa;
     var buffer: [64 * 1024]u8 = undefined;
@@ -392,10 +411,9 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
     const text = options.query orelse "";
     var program: match.Regex = undefined;
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
-    var oversized: std.atomic.Value(usize) = .init(0);
-    if (options.command == .print and options.max_file_size == null) config.oversized = &oversized;
+    if (options.command == .print and options.max_file_size == null) config.oversized = &skipped.oversized;
     if (options.command == .print and !query.isRanked()) {
-        if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout);
+        if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout, skipped);
         if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
         var sink: Grep.Filter(Output) = .{ .io = io, .output = .{ .out = out, .color = color_stdout }, .query = &query, .full_span = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config, &sink, null) catch |err| switch (err) {
@@ -403,8 +421,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
             else => |e| return e,
         };
         out.flush() catch writeFailed(&stdout);
-        reportOversized(oversized.raw, config.max_file_size);
-        std.process.exit(if (sink.printed) 0 else exit_no_match);
+        skipped.exit(sink.printed);
     }
     var store = try engine.createStore();
     config.memory = std.math.maxInt(usize);
@@ -450,15 +467,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery) !void {
         else => |e| return e,
     };
     out.flush() catch writeFailed(&stdout);
-    reportOversized(oversized.raw, config.max_file_size);
-    std.process.exit(if (printed > 0) 0 else exit_no_match);
-}
-
-fn reportOversized(count: usize, limit: usize) void {
-    if (count == 0) return;
-    std.debug.print("hay: skipped {d} file{s} larger than {d} MiB. Use -S to raise the limit.\n", .{
-        count, if (count == 1) "" else "s", limit >> 20,
-    });
+    skipped.exit(printed > 0);
 }
 
 fn watchMappedInput() void {
@@ -824,7 +833,7 @@ const LineFilter = struct {
     }
 };
 
-fn streamFilter(gpa: Allocator, io: Io, thread_limit: ?usize, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool) !void {
+fn streamFilter(gpa: Allocator, io: Io, thread_limit: ?usize, files: ?Discovery, query: *const match.Query, stdout: *Io.File.Writer, color: bool, skipped: *const Skipped) !void {
     var locator: match.Regex.Locator = undefined;
     var output: LineFilter = .{
         .thread_limit = thread_limit,
@@ -839,7 +848,7 @@ fn streamFilter(gpa: Allocator, io: Io, thread_limit: ?usize, files: ?Discovery,
         else => |e| return e,
     };
     output.out.flush() catch writeFailed(stdout);
-    std.process.exit(if (output.printed) 0 else exit_no_match);
+    skipped.exit(output.printed);
 }
 
 fn copyInput(io: Io, out: *Io.Writer) !bool {

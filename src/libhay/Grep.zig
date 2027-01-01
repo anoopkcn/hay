@@ -942,7 +942,12 @@ fn Readers(comptime Sink: type) type {
         }
 
         fn readFailed(pool: *Pool, err: anyerror) !void {
-            if (pool.source == .tree and pool.source.tree.dir == null) return err;
+            if (pool.source != .tree) return;
+            if (pool.source.tree.dir == null) return err;
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
+                else => pool.source.tree.options.countUnreadable(),
+            }
         }
 
         fn readExact(io: Io, file: Io.File, bytes: []u8, offset: usize) !void {
