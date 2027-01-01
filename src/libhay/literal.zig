@@ -6,8 +6,10 @@ pub const neon_masks = @import("builtin").cpu.arch == .aarch64 and width == 16;
 pub const Plan = struct {
     const window = 4096;
     const sample_size = 1024;
+    const max_len = 64;
     const pair_vectors = if (width >= 32) 8 else 4;
 
+    anchor: u8 = 0,
     offsets: [Choices.max_checks - 1]u8 = undefined,
     count: u8 = 0,
     progress: usize = 0,
@@ -15,7 +17,7 @@ pub const Plan = struct {
     len: usize = 0,
 
     pub fn begin(p: *Plan, data: []const u8, text: []const u8) ?*Plan {
-        if (text.len < 3 or text.len > Choices.max_len or data.len < window) return null;
+        if (text.len < 3 or text.len > max_len or data.len < window) return null;
         p.* = .{ .len = text.len };
         return p;
     }
@@ -31,14 +33,58 @@ pub const Plan = struct {
         return true;
     }
 
+    fn selectPair(sample: *const [sample_size]u8, text: []const u8, comptime fold: bool) ?[2]u8 {
+        const groups = 4;
+        const stride = (sample_size - max_len - block_len) / groups + 1;
+        var starts: [max_len][groups]u64 = undefined;
+        var rarest: usize = 0;
+        var fewest: usize = std.math.maxInt(usize);
+        for (text, 0..) |byte, j| {
+            const check = ByteCheck.init(byte, fold);
+            var count: usize = 0;
+            inline for (0..groups) |i| {
+                const block: Wide = sample[i * stride + j ..][0..block_len].*;
+                starts[j][i] = mask64(check.matches(block));
+                count += @popCount(starts[j][i]);
+            }
+            if (count <= fewest) {
+                rarest = j;
+                fewest = count;
+            }
+        }
+        if (fewest >= groups) return null;
+
+        var other: usize = 0;
+        var best: usize = std.math.maxInt(usize);
+        for (starts[0..text.len], 0..) |masks, j| {
+            if (j == rarest) continue;
+            var together: usize = 0;
+            var count: usize = 0;
+            inline for (masks, starts[rarest]) |mask, anchor| {
+                together += @popCount(mask & anchor);
+                count += @popCount(mask);
+            }
+            const score = together * (groups * block_len + 1) + count;
+            if (score < best) {
+                other = j;
+                best = score;
+            }
+        }
+        return .{ @intCast(@min(rarest, other)), @intCast(@max(rarest, other)) };
+    }
+
     noinline fn learn(p: *Plan, remaining: []const u8, text: []const u8, comptime fold: bool) void {
-        const last = text.len - 1;
-        var j = last;
-        while (j > 0 and equal(remaining[j..][0..1], text[j..][0..1], fold)) j -= 1;
-        std.debug.assert(j != 0);
-        if (p.count == 1 and j == last and endsRejectAll(remaining[0..sample_size], text, fold)) {
-            p.offsets[0] = @intCast(last);
+        const sample = remaining[0..sample_size];
+        const pair = if (p.count == 0 and text.len > Choices.max_checks) selectPair(sample, text, fold) else null;
+        if (pair) |offsets| {
+            p.anchor, p.offsets[0] = offsets;
+            p.count = 1;
+        } else if (p.count == 1 and endsRejectAll(sample, text, fold)) {
+            p.anchor = 0;
+            p.offsets[0] = @intCast(text.len - 1);
         } else {
+            var j = text.len - 1;
+            while (j > 0 and equal(remaining[j..][0..1], text[j..][0..1], fold)) j -= 1;
             p.offsets[p.count] = @intCast(j);
             p.count += 1;
         }
@@ -58,18 +104,19 @@ pub const Plan = struct {
 
     noinline fn run(p: *Plan, data: []const u8, text: []const u8, comptime fold: bool, comptime learned: usize) ?usize {
         if (text.len > data.len) return null;
-        const credit = switch (learned) {
-            0 => 512,
-            1 => 256,
+        const credit: usize = switch (learned) {
+            0 => if (text.len > Choices.max_checks) 1024 else 512,
+            1 => if (text.len > Choices.max_checks) 512 else 256,
             2, 3 => 128,
             else => 0,
         };
         const vectors = if (learned < 2) pair_vectors else 4;
         const starts = data.len - text.len + 1;
-        const gap = if (learned == 0) text.len - 1 else p.offsets[0];
-        const right = data.ptr + gap;
-        const head = text[0];
-        const tail = text[gap];
+        const anchor = if (learned == 0) 0 else p.anchor;
+        const second = if (learned == 0) text.len - 1 else p.offsets[0];
+        const right = data.ptr + second;
+        const head = text[anchor];
+        const tail = text[second];
         var progress = p.progress;
         var pos: usize = 0;
         while (pos + vectors * width <= starts) : (pos += vectors * width) {
@@ -78,7 +125,7 @@ pub const Plan = struct {
             var hits: [vectors]@Vector(width, bool) = undefined;
             inline for (0..vectors) |i| {
                 const off = i * width;
-                hits[i] = matchesByte((a + off)[0..width].*, head, fold) & matchesByte((b + off)[0..width].*, tail, fold);
+                hits[i] = matchesByte((a + anchor + off)[0..width].*, head, fold) & matchesByte((b + off)[0..width].*, tail, fold);
                 inline for (1..@max(learned, 1)) |j| {
                     const offset = p.offsets[j];
                     hits[i] &= matchesByte((a + off + offset)[0..width].*, text[offset], fold);
@@ -109,7 +156,7 @@ pub const Plan = struct {
                         const address = @intFromPtr(data.ptr + at);
                         if (learned != 0 and address < p.resume_at) continue;
                         progress = @max(progress, address -| window) +| credit;
-                        if (progress >= address and data.len - at >= sample_size) {
+                        if (progress > address and data.len - at >= sample_size) {
                             p.learn(data[at..], text, fold);
                             return at + 1 + (p.scan(data[at + 1 ..], text, fold) orelse return null);
                         }
@@ -255,24 +302,30 @@ pub const Lines = struct {
 const block_len = 64;
 const Wide = @Vector(block_len, u8);
 
+const ByteCheck = struct {
+    ignored: u8,
+    wanted: u8,
+
+    fn init(c: u8, fold: bool) ByteCheck {
+        const ignored: u8 = if (fold and std.ascii.isAlphabetic(c)) 0x20 else 0;
+        return .{ .ignored = ignored, .wanted = c | ignored };
+    }
+
+    inline fn matches(b: ByteCheck, bytes: Wide) @Vector(block_len, bool) {
+        return (bytes | @as(Wide, @splat(b.ignored))) == @as(Wide, @splat(b.wanted));
+    }
+};
+
 const Nearby = struct {
     const Text = @Vector(16, u8);
     const reach = 16 * block_len;
     const readable = block_len + @sizeOf(Text);
     const budget = 64;
     const earned = 8;
-    const Byte = struct {
-        ignored: u8,
-        wanted: u8,
-
-        inline fn matches(b: Byte, bytes: Wide) @Vector(block_len, bool) {
-            return (bytes | @as(Wide, @splat(b.ignored))) == @as(Wide, @splat(b.wanted));
-        }
-    };
 
     usable: bool = false,
-    first: Byte = undefined,
-    last: Byte = undefined,
+    first: ByteCheck = undefined,
+    last: ByteCheck = undefined,
     gap: usize = undefined,
     ignored: Text = undefined,
     wanted: Text = undefined,
@@ -282,8 +335,9 @@ const Nearby = struct {
         var ignored: [@sizeOf(Text)]u8 = @splat(0xff);
         var wanted = ignored;
         for (ignored[0..text.len], wanted[0..text.len], text) |*i, *w, c| {
-            i.* = if (fold and std.ascii.isAlphabetic(c)) 0x20 else 0;
-            w.* = c | i.*;
+            const byte = ByteCheck.init(c, fold);
+            i.* = byte.ignored;
+            w.* = byte.wanted;
         }
         const gap = text.len - 1;
         return .{
@@ -1260,6 +1314,63 @@ test "a short burst of failures does not keep adding checks" {
     try std.testing.expectEqual(1, plan.count);
 }
 
+test "a sampled pair prefers the byte that rejects more starts at the required distance" {
+    var sample: [Plan.sample_size]u8 = @splat('a');
+    @memcpy(sample[8..][0..8], "bcaacddd");
+    try std.testing.expectEqual([2]u8{ 1, 3 }, Plan.selectPair(&sample, "abcdaa", false).?);
+    try std.testing.expectEqual([2]u8{ 1, 3 }, Plan.selectPair(&sample, "aBCDaA", true).?);
+    const common: [Plan.sample_size / 4][4]u8 = @splat("abcd".*);
+    try std.testing.expectEqual(null, Plan.selectPair(std.mem.asBytes(&common), "abcdaa", false));
+}
+
+test "a sampled pair can move both checks inside the word and then relearn the first byte" {
+    const prefix: [8192]u8 = @splat('a');
+    const changed: [1024][16]u8 = @splat("bXaaYa..a....a..".*);
+    const data = &prefix ++ std.mem.asBytes(&changed) ++ "aXaaYa";
+    for ([_]bool{ false, true }) |fold| {
+        const text = if (fold) "AxAAyA" else "aXaaYa";
+        var plan: Plan = .{};
+        _ = plan.begin(data, text).?;
+        try std.testing.expectEqual(null, plan.scan(data[0..prefix.len], text, fold));
+        try std.testing.expectEqual(1, plan.anchor);
+        try std.testing.expectEqual(4, plan.offsets[0]);
+        const rest = data[prefix.len..];
+        try std.testing.expectEqual(rest.len - text.len, plan.scan(rest, text, fold));
+        try std.testing.expectEqual(2, plan.count);
+        try std.testing.expectEqual(0, plan.offsets[1]);
+    }
+}
+
+test "a sampled pair can return to the endpoints after the input changes" {
+    const prefix: [8192]u8 = @splat('a');
+    const changed: [1024][8]u8 = @splat("bXaaYb..".*);
+    const data = &prefix ++ std.mem.asBytes(&changed) ++ "aXaaYa";
+    var plan: Plan = .{};
+    try std.testing.expectEqual(data.len - 6, plan.find(data, "aXaaYa", false));
+    try std.testing.expectEqual(1, plan.count);
+    try std.testing.expectEqual(0, plan.anchor);
+    try std.testing.expectEqual(5, plan.offsets[0]);
+}
+
+test "long adaptive searches keep overlapping starts and check the last possible start" {
+    var data: [8192]u8 = @splat('a');
+    var pattern: [Plan.max_len + 1]u8 = @splat('a');
+    pattern[1] = 'X';
+    pattern[10] = 'Y';
+    var plan: Plan = .{};
+    for ([_]usize{ 17, 32, Plan.max_len, Plan.max_len + 1 }) |len| {
+        const text = pattern[0..len];
+        for ([_]usize{ 5, data.len - len }) |at| {
+            @memcpy(data[at..][0..len], text);
+            defer @memset(data[at..][0..len], 'a');
+            try std.testing.expectEqual(at, plan.find(&data, text, false));
+            data[at + 1] = 'x';
+            try std.testing.expectEqual(null, plan.find(&data, text, false));
+            try std.testing.expectEqual(at, plan.find(&data, text, true));
+        }
+    }
+}
+
 test "a poor replacement can restore the last byte once and still add checks later" {
     const prefix: [256][8]u8 = @splat("aXcde..\n".*);
     const changed: [1024][8]u8 = @splat("abcdX..\n".*);
@@ -1291,7 +1402,7 @@ test "adaptive search matches direct search on binary and folded inputs" {
     var random = std.Random.DefaultPrng.init(4250);
     const rand = random.random();
     var input: [8192 + width * 4]u8 = undefined;
-    var pattern: [Choices.max_len + 1]u8 = undefined;
+    var pattern: [Plan.max_len + 1]u8 = undefined;
     for (0..400) |i| {
         const text = pattern[0 .. 1 + i % pattern.len];
         const data = input[0 .. 4095 + rand.uintLessThan(usize, input.len - 4094)];

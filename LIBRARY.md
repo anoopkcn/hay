@@ -89,7 +89,9 @@ For direct access to a `Store.Chunk`, `reserveGrams` and `ensureGrams` use the o
 
 Use one `hay.literal.Plan` per active scan and initialize it with `.{}`. For a single lookup, `plan.find` returns the first matching byte offset or `null`. For line iteration, `plan.lines` borrows the plan, buffer and search string. Keep all three alive until iteration ends and include a final newline in the buffer.
 
-For strings of 3 to 16 bytes in a buffer of at least 4 KiB, the plan starts by testing the first and last bytes. Frequent false positives can change which bytes it tests. To reuse these choices across successive slices, call `plan.begin` once per buffer. It resets the plan and returns a pointer to it when the input qualifies. If it returns `null`, use `hay.literal.first`. Otherwise, call `plan.scan` on each remaining slice using the same string and ASCII case setting. It returns the first match's zero-based byte offset within that slice or `null` if there is no match.
+For strings of 3 to 64 bytes in a buffer of at least 4 KiB, the plan starts by testing the first and last bytes. If too many candidates fail the full comparison, it can change which bytes it tests. For strings of at least 6 bytes, the plan can sample the next KiB to find a rare byte and a second byte that seldom occurs at the required distance. Every candidate still has to match the full string.
+
+To reuse these choices across successive slices, call `plan.begin` once per buffer. It resets the plan and returns a pointer to it when the input qualifies. If it returns `null`, use `hay.literal.first`. Otherwise, call `plan.scan` on each remaining slice using the same string and ASCII case setting. It returns the first match's zero-based byte offset within that slice or `null` if there is no match.
 
 For regex scans, use one `hay.match.Regex.Filter.Selector` per pattern and worker. Call `selector.choose` for each buffer. It returns a borrowed probe or `null` when a full scan is preferable. The next call to `choose` can replace the probe.
 
