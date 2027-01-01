@@ -140,7 +140,7 @@ Hay does not open files that no value selects. A file or folder you name is sear
 
 When you print literal or regex matches from one file with `-g file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread. Hay then validates and searches the file in one read and holds up to 4 MiB of output until validation finishes. If there is more output, Hay rereads the part it has not searched.
 
-A directory search can split large files in the same way if you raise the size limit with `-S`. Hay searches everything else first. It then splits files of at least 16 MiB across threads, one file at a time, so their matches are printed last. Hay reads these files in sections to save memory. If a large file changes during validation, for example because a program is still writing to a log, Hay reads it whole, up to its size when Hay opened it.
+A directory search splits large files in the same way. Hay searches everything else first. It then splits files of at least 16 MiB across threads, one file at a time, so their matches are printed last. Hay reads these files in sections to save memory. If a large file changes during validation, for example because a program is still writing to a log, Hay reads it whole, up to its size when Hay opened it.
 
 When printing literal or regex matches from a directory, Hay sends the first batch of results to standard output as soon as it is ready. Batches that arrive within a millisecond of each other can share a write. Workers check for waiting results before they read each file, so a match does not have to wait for the next one or for the search to end.
 
@@ -150,7 +150,7 @@ On macOS, Hay starts with up to six workers when printing directory matches for 
 
 On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 12% and used 25% more CPU time.
 
-When you search file contents in a directory, or use `-z` on a single file, Hay skips files larger than 1 MiB by default. When you print matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
+Literal and regex searches that print their matches read files of any size. Fuzzy searches, the picker and sessions skip files larger than 1 MiB by default, because they load whole files into memory. When a fuzzy search prints its matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
 
 If you save matches to a file inside the directory you are searching, as in `hay TODO >> notes.txt`, literal and regex searches skip that file.
 
@@ -220,7 +220,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-R`, `--history` | Search shell history supplied newest first.<br>Fuzzy ranking favors recent commands when scores are close.<br>Incompatible with content searches. |
 | `-p`, `--picker` | Open the interactive picker. Enter prints your selection. |
 | `-r`, `--height <size>` | Set the picker height in rows or as a percentage of the window.<br>The default is `40%`. Use `100%` for the whole window. |
-| `-S`, `--max-file-size <n>` | Skip files larger than `n` bytes.<br>Directory searches, fuzzy searches, the picker and sessions default to 1 MiB.<br>Printing literal or regex matches from a single file has no default size limit. |
+| `-S`, `--max-file-size <n>` | Skip files larger than `n` bytes.<br>Fuzzy searches, the picker and sessions default to 1 MiB.<br>Printing literal or regex matches has no default size limit. |
 | `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>Hay adjusts the worker count to the file size and the estimated frequency of matches.<br>The picker and sessions use a few extra threads to read input while they search. |
 | `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
 | `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |

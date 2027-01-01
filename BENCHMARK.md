@@ -91,7 +91,7 @@ Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty
 
 ### Large files in folders
 
-Since 0.16.0, Hay splits files of at least 16 MiB across threads when you search a folder and raise the size limit with `-S`. Earlier versions read each file whole on one thread. For a regex in one 604 MB file, the time fell from 144.87 ms in 0.15.1 to 57.68 ms on the Mac and from 304.19 ms to 67.99 ms on idli. Peak memory fell from more than 580 MiB to about 12 MiB or less.
+Since 0.16.0, Hay splits files of at least 16 MiB across threads when you search a folder. When we ran this test, folder searches needed `-S` to read files larger than 1 MiB. Earlier versions read each file whole on one thread. For a regex in one 604 MB file, the time fell from 144.87 ms in 0.15.1 to 57.68 ms on the Mac and from 304.19 ms to 67.99 ms on idli. Peak memory fell from more than 580 MiB to about 12 MiB or less.
 
 | Machine | Files and search | Lines | 0.15.1 ms | Hay ms | `rg` ms | 0.15.1 MiB | Hay MiB | `rg` MiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

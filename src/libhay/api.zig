@@ -250,7 +250,7 @@ pub const Engine = struct {
         if (!query.isRanked()) {
             var sink: Grep.Filter(Lines) = .{ .io = e.io, .output = .{ .stream = stream }, .query = query, .full_span = true };
             const tree = try hay.Discovery.open(e.io, o.root, discovery);
-            if (tree.dir == null and o.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
+            if (o.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
             return Grep.scan(gpa, e.io, .{ .tree = tree }, config, &sink, o.canceled);
         }
         const matcher = try gpa.create(match.Matcher);
@@ -456,6 +456,28 @@ test "owned index results survive new searches and preserve application IDs" {
     try testing.expectEqual(99, first.items[0].id.?);
     try testing.expectEqualStrings("Open Settings", first.items[0].text);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 5, 7 }, first.items[0].highlights.positions);
+}
+
+test "only fuzzy file searches have a default size limit" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = (Grep.Options{}).max_file_size;
+    const data = try testing.allocator.alloc(u8, size + 1);
+    defer testing.allocator.free(data);
+    @memset(data, 'x');
+    @memcpy(data[0..4], "hit\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "large", .data = data });
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const engine = Engine.init(testing.allocator, io, .{});
+    for ([_]hay.Mode{ .literal, .regex, .fuzzy }, [_]usize{ 1, 1, 0 }) |mode, count| {
+        for ([_]?usize{ null, size, size + 1 }, [_]usize{ count, 0, 1 }) |limit, expected| {
+            var hits = try engine.grep(.{ .root = root, .query = "hit", .mode = mode, .max_file_size = limit, .no_ignore = true });
+            defer hits.deinit();
+            try testing.expectEqual(expected, hits.items.len);
+        }
+    }
 }
 
 test "file results keep paths, normalized lines, and byte offsets" {

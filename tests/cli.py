@@ -505,9 +505,11 @@ class Cli(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stderr), (code, stderr))
                     return result.stdout
 
-            for mode in ([], ["-e"], ["-z"]):
-                self.assertEqual(check(*mode, "needle", "-g", ".", code=0, stderr=one), b"src/small:1:1:needle\n")
-                check(*mode, "absent", "-g", ".", code=1, stderr=one)
+            both = [b"src/large0:1:1:needle", b"src/small:1:1:needle"]
+            for mode, lines, stderr in (([], both, b""), (["-e"], both, b""), (["-z"], both[1:], one)):
+                output = check(*mode, "needle", "-g", ".", code=0, stderr=stderr)
+                self.assertEqual(sorted(output.splitlines()), lines)
+                check(*mode, "absent", "-g", ".", code=1, stderr=stderr)
                 check(*mode, "needle", "-g", ".", "-S", "1048576", code=0, stderr=b"")
                 output = check(*mode, "needle", "-g", ".", "-S", "2097152", code=0, stderr=b"")
                 self.assertEqual(len(output.splitlines()), 2)
@@ -517,7 +519,7 @@ class Cli(unittest.TestCase):
             for i in range(1, 9):
                 (root / "src" / f"large{i}").write_bytes(large)
             for threads in ("1", "4"):
-                check("needle", "-g", ".", "--threads", threads, code=0, stderr=many)
+                check("-z", "needle", "-g", ".", "--threads", threads, code=0, stderr=many)
 
     def test_directory_search_skips_its_own_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1836,7 +1838,7 @@ class Cli(unittest.TestCase):
                 lines = "".join(f"{'-' * (i % 40)} level=x ms={i} {'pad' * 8}\n" for i in range(count))
                 Path(root, name).write_text(lines)
             result = subprocess.run(
-                [hay, "-S", "20000000", "-e", "-g", ".", "[a-z]+=[0-9]+ "], cwd=root,
+                [hay, "-e", "-g", ".", "[a-z]+=[0-9]+ "], cwd=root,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1906,7 +1908,7 @@ class Cli(unittest.TestCase):
                 self.assertTrue(all(expected[:3]))
                 for threads in ([], ["--threads", "1"], ["--threads", "3"]):
                     with self.subTest(args=args, threads=threads):
-                        result = subprocess.run([hay, *args, *threads, "-g", "logs", "-S", "100000000"], cwd=root, capture_output=True, timeout=20)
+                        result = subprocess.run([hay, *args, *threads, "-g", "logs"], cwd=root, capture_output=True, timeout=20)
                         self.assertEqual((result.returncode, result.stderr), (0, b""))
                         groups = {name: b"".join(rows) for name, rows in
                                   groupby(result.stdout.splitlines(keepends=True), lambda row: row.split(b":", 1)[0].decode())}
@@ -1922,7 +1924,7 @@ class Cli(unittest.TestCase):
             with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
                 try:
                     for args in ([], ["--threads", "1"]) * 5:
-                        result = subprocess.run([hay, *args, "needle", "-g", ".", "-S", "1000000000"], cwd=tmp, capture_output=True, timeout=20)
+                        result = subprocess.run([hay, *args, "needle", "-g", "."], cwd=tmp, capture_output=True, timeout=20)
                         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"log:1:7:first needle\n", b""))
                 finally:
                     writer.kill()

@@ -466,10 +466,9 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
     var program: match.Regex = undefined;
     const query = options.matching.parse(text, &program) catch |err| fail("{s}", .{match.Query.errorMessage(err)});
     config.any_encoding = true;
-    if (options.command == .print and options.max_file_size == null) config.oversized = &skipped.oversized;
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout, skipped);
-        if (files.?.dir == null and options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
+        if (options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
         if (files.?.dir != null) config.destination = .stdout();
         var sink: Grep.Filter(Output) = .{ .io = io, .output = .{ .out = out, .color = color_stdout }, .query = &query, .full_span = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config, &sink, null) catch |err| switch (err) {
@@ -479,6 +478,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
         out.flush() catch writeFailed(&stdout);
         skipped.exit(sink.printed);
     }
+    if (options.command == .print and options.max_file_size == null) config.oversized = &skipped.oversized;
     var store = try engine.createStore();
     config.memory = std.math.maxInt(usize);
     var corpus: Grep = .{ .store = &store, .io = io, .options = config };
