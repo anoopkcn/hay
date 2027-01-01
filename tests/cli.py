@@ -141,11 +141,11 @@ class Cli(unittest.TestCase):
             (root / ".gitignore").write_text("ignored\n")
             (root / "ignored").write_text("test\n")
             cases = [
-                (["--in", ".", "test"], ["plain:1:1:test"]),
-                (["-i", "--in", ".", "test"], ["plain:1:1:test", "plain:2:1:TEST"]),
-                (["-i", "test", "--in=."], ["plain:1:1:test", "plain:2:1:TEST"]),
-                (["-z", "--in", ".", "tst"], ["plain:1:1:test", "plain:2:1:TEST", "plain:3:1:t-e-s-t"]),
-                (["--in", ".", "-HIS=5", "test"], [".hidden:1:1:test", "ignored:1:1:test"]),
+                (["-g", ".", "test"], ["plain:1:1:test"]),
+                (["-i", "-g", ".", "test"], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-i", "test", "--glob=."], ["plain:1:1:test", "plain:2:1:TEST"]),
+                (["-z", "-g", ".", "tst"], ["plain:1:1:test", "plain:2:1:TEST", "plain:3:1:t-e-s-t"]),
+                (["-g", ".", "-HIS=5", "test"], [".hidden:1:1:test", "ignored:1:1:test"]),
                 (["--files", "-HI", "hidden"], [".hidden"]),
                 (["-f", "plain"], ["plain"]),
                 (["-fz", "pln"], ["plain"]),
@@ -186,7 +186,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(subprocess.check_output([hay, "-h"], timeout=5), help_text)
         for heading in (b"Search", b"Matching", b"Picker", b"Performance", b"Sessions", b"General"):
             self.assertIn(heading, help_text.splitlines())
-        for option in (b"-f, --files", b"-z, --fuzzy", b"--in <path>"):
+        for option in (b"-f, --files", b"-z, --fuzzy", b"-g, --glob <path>"):
             self.assertIn(option, help_text)
         self.assertNotRegex(help_text, rb"--(file|dir)\b")
         self.assertNotIn(b"-R", help_text)
@@ -211,7 +211,7 @@ class Cli(unittest.TestCase):
             root.mkdir()
             (root / "main.zig").touch()
             (root / "readme").touch()
-            self.start("--picker", "--files", "--in", "proj", "--fuzzy", "mnz", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.start("--picker", "--files", "-g", "proj", "--fuzzy", "mnz", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"proj/main.zig")
             self.accept(b"", b"proj/main.zig\n")
 
@@ -221,7 +221,7 @@ class Cli(unittest.TestCase):
             root.mkdir()
             (root / "main.zig").touch()
             (root / "README").touch()
-            self.start("-fzp", "mnz", "--in", "src", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.start("-fzp", "mnz", "-g", "src", cwd=tmp, env=color_env(NO_COLOR="1"))
             screen = self.wait_for(b"src/main.zig")
             self.assertIn("❯ mnz".encode(), screen)
             self.assertIn(b"-fz", screen)
@@ -286,7 +286,7 @@ class Cli(unittest.TestCase):
                 else:
                     path.write_bytes(b"find\n")
             for args in ([], ["--threads", "1"], ["-e"], ["-z"]):
-                output = subprocess.check_output([hay, "--in", ".", "-S", "4", *args, "find"], cwd=root)
+                output = subprocess.check_output([hay, "-g", ".", "-S", "4", *args, "find"], cwd=root)
                 self.assertCountEqual(output.decode().splitlines(), expected)
 
     def test_directory_workers_keep_the_parent_of_each_file(self):
@@ -307,7 +307,7 @@ class Cli(unittest.TestCase):
                     expected.append(f"{path.relative_to(tree)}:2:1:{line}")
             (root / "0.txt").write_text("needle in the wrong directory")
             for prefix, args in [(tree.name, []), (str(tree), ["--threads", "3"]), (tree.name, ["--threads", "1"])]:
-                output = subprocess.check_output([hay, "--in", prefix + "/", *args, "needle"], cwd=root, timeout=10)
+                output = subprocess.check_output([hay, "-g", prefix + "/", *args, "needle"], cwd=root, timeout=10)
                 self.assertCountEqual(output.decode().splitlines(), [f"{prefix}/{row}" for row in expected])
 
     def test_uneven_subtrees_keep_ignore_rules_and_yield_each_file_once(self):
@@ -325,7 +325,7 @@ class Cli(unittest.TestCase):
                     if j == 0:
                         expected.append(str(path.relative_to(root)))
             for count in (1, 2, 3, 8, 12):
-                command = [hay, "--threads", str(count), "--in", "."]
+                command = [hay, "--threads", str(count), "-g", "."]
                 names = subprocess.check_output(command + ["-f"], cwd=root, text=True, timeout=10)
                 self.assertCountEqual(names.splitlines(), expected)
                 rows = subprocess.check_output(command + ["needle"], cwd=root, text=True, timeout=10)
@@ -346,7 +346,7 @@ class Cli(unittest.TestCase):
                 (["-e", "^[a-z]{6}$"], rows[:1]),
             ]:
                 with self.subTest(args=args):
-                    output = subprocess.check_output([hay, "--in", ".", *args], cwd=root, timeout=5)
+                    output = subprocess.check_output([hay, "-g", ".", *args], cwd=root, timeout=5)
                     self.assertEqual(output, b"\n".join(expected) + b"\n")
 
     def test_search_files_that_are_not_valid_utf8(self):
@@ -358,11 +358,11 @@ class Cli(unittest.TestCase):
             for target in (".", "latin1"):
                 for args in (["needle"], ["-i", "NEEDLE"], ["-e", r"^caf.\sneedle$"], ["-e", r"^\S{4}\s\w+$"], ["-z", "cfndl"]):
                     with self.subTest(target=target, args=args):
-                        result = subprocess.run([hay, "--in", target, *args], cwd=root, capture_output=True, timeout=5)
+                        result = subprocess.run([hay, "-g", target, *args], cwd=root, capture_output=True, timeout=5)
                         column = b"6" if args[-1].lower() == "needle" else b"1"
                         self.assertEqual((result.returncode, result.stdout, result.stderr),
                                          (0, b"latin1:1:" + column + b":caf\xe9 needle\n", b""))
-            with self.session("--in", ".", "-sj", cwd=root) as child:
+            with self.session("-g", ".", "-sj", cwd=root) as child:
                 self.assertEqual(self.session_pages(child, 1, "needle", mode="grep")[-1]["results"], [])
 
     def test_search_large_files_that_are_not_valid_utf8(self):
@@ -379,11 +379,11 @@ class Cli(unittest.TestCase):
                 for args, column in [(["needle"], 3), (["-e", r"^\S needle \d+$"], 1), (["-e", r"n\w+ \d"], 3),
                                      (["--threads", "1", "needle"], 3), (["-z", "-S", "10000000", "needle"], 3)]:
                     with self.subTest(newline=newline, args=args):
-                        out = subprocess.check_output([hay, "--in", "large", *args], cwd=root, timeout=15)
+                        out = subprocess.check_output([hay, "-g", "large", *args], cwd=root, timeout=15)
                         self.assertCountEqual(out.splitlines(), [row % column for row in expected])
                 path.write_bytes(data + b"\0")
                 for args in (["needle"], ["-z", "-S", "10000000", "needle"]):
-                    result = subprocess.run([hay, "--in", "large", *args], cwd=root, capture_output=True, timeout=15)
+                    result = subprocess.run([hay, "-g", "large", *args], cwd=root, capture_output=True, timeout=15)
                     self.assertEqual((result.returncode, result.stdout), (1, b""))
 
     def test_report_unreadable_files_and_folders(self):
@@ -402,7 +402,7 @@ class Cli(unittest.TestCase):
 
             def check(*args, code, count):
                 with self.subTest(args=args, count=count):
-                    result = subprocess.run([hay, "--in", ".", *args], cwd=root, capture_output=True, text=True, timeout=5)
+                    result = subprocess.run([hay, "-g", ".", *args], cwd=root, capture_output=True, text=True, timeout=5)
                     noun = "file or folder" if count == 1 else "files or folders"
                     self.assertEqual((result.returncode, result.stderr), (code, f"hay: could not read {count} {noun}.\n"))
 
@@ -429,7 +429,7 @@ class Cli(unittest.TestCase):
             expected = [f"text{size}:2:1:needle" for size in sizes]
             for args in (["needle"], ["-e", "^need[a-z]e$"], ["-z", "needle"]):
                 with self.subTest(args=args):
-                    result = subprocess.run([hay, "--in", ".", *args], cwd=root, capture_output=True, text=True, timeout=10)
+                    result = subprocess.run([hay, "-g", ".", *args], cwd=root, capture_output=True, text=True, timeout=10)
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertCountEqual(result.stdout.splitlines(), expected)
 
@@ -446,7 +446,7 @@ class Cli(unittest.TestCase):
             (root / "binary").write_bytes(b"rdcfg\n\0")
 
             def grep(*args, code=0):
-                result = subprocess.run([hay, "--in", ".", *args], cwd=root, input=b"rdcfg\n", capture_output=True, timeout=5)
+                result = subprocess.run([hay, "-g", ".", *args], cwd=root, input=b"rdcfg\n", capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stderr, b"")
                 return result.stdout.decode().splitlines()
@@ -484,18 +484,18 @@ class Cli(unittest.TestCase):
                     return result.stdout
 
             for mode in ([], ["-e"], ["-z"]):
-                self.assertEqual(check(*mode, "needle", "--in", ".", code=0, stderr=one), b"src/small:1:1:needle\n")
-                check(*mode, "absent", "--in", ".", code=1, stderr=one)
-                check(*mode, "needle", "--in", ".", "-S", "1048576", code=0, stderr=b"")
-                output = check(*mode, "needle", "--in", ".", "-S", "2097152", code=0, stderr=b"")
+                self.assertEqual(check(*mode, "needle", "-g", ".", code=0, stderr=one), b"src/small:1:1:needle\n")
+                check(*mode, "absent", "-g", ".", code=1, stderr=one)
+                check(*mode, "needle", "-g", ".", "-S", "1048576", code=0, stderr=b"")
+                output = check(*mode, "needle", "-g", ".", "-S", "2097152", code=0, stderr=b"")
                 self.assertEqual(len(output.splitlines()), 2)
-            check("-z", "needle", "--in", "src/large0", code=1, stderr=one)
-            check("needle", "--in", "src/large0", code=0, stderr=b"")
-            check("-f", "large", "--in", ".", code=0, stderr=b"")
+            check("-z", "needle", "-g", "src/large0", code=1, stderr=one)
+            check("needle", "-g", "src/large0", code=0, stderr=b"")
+            check("-f", "large", "-g", ".", code=0, stderr=b"")
             for i in range(1, 9):
                 (root / "src" / f"large{i}").write_bytes(large)
             for threads in ("1", "4"):
-                check("needle", "--in", ".", "--threads", threads, code=0, stderr=many)
+                check("needle", "-g", ".", "--threads", threads, code=0, stderr=many)
 
     @unittest.skipUnless(shutil.which("rg"), "grep benchmark requires ripgrep")
     def test_grep_benchmark_colons(self):
@@ -511,9 +511,9 @@ class Cli(unittest.TestCase):
     def test_grep_final_carriage_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_bytes(b"one\r\ntwo\r")
-            out = subprocess.check_output([hay, "--in", "target", ""], cwd=tmp, timeout=5)
+            out = subprocess.check_output([hay, "-g", "target", ""], cwd=tmp, timeout=5)
             self.assertEqual(out, b"target:1:1:one\ntarget:2:1:two\r\n")
-            with self.session("--in", "target", "-esj", cwd=tmp) as child:
+            with self.session("-g", "target", "-esj", cwd=tmp) as child:
                 hits = self.session_pages(child, 1, r"\r$")[-1]["results"]
                 self.assertEqual([(h["line"], h["column"], h["text"]) for h in hits], [(2, 4, "two\r")])
 
@@ -537,14 +537,14 @@ class Cli(unittest.TestCase):
             root.mkdir()
             (root / "init.lua").write_text("first\n  myText()\n")
             (root / "other.lua").write_text("mytext\n")
-            self.start("--in", "nvim/init.lua", "-pi", "mytext", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.start("-g", "nvim/init.lua", "-pi", "mytext", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"myText()")
             self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
 
     def test_file_picker_with_empty_query(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "init.lua").write_text("first\n  myText()\n")
-            self.start("--in", "init.lua", "-zp", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.start("-g", "init.lua", "-zp", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"init.lua:2  ")
             self.accept(b"mtxt", b"init.lua:2:3:  myText()\n")
 
@@ -554,7 +554,7 @@ class Cli(unittest.TestCase):
             root.mkdir()
             (root / "init.lua").write_text("first\n  myText()\n")
             (Path(tmp) / "other.lua").write_text("mytext\n")
-            self.start("-p", "--in", "nvim", "myText", cwd=tmp, env=color_env(NO_COLOR="1"))
+            self.start("-p", "-g", "nvim", "myText", cwd=tmp, env=color_env(NO_COLOR="1"))
             self.wait_for(b"myText()")
             self.accept(b"", b"nvim/init.lua:2:3:  myText()\n")
 
@@ -620,19 +620,19 @@ class Cli(unittest.TestCase):
             first = b"nvim/init.lua:2:3:  myText()\n"
             second = b"nvim/init.lua:3:1:my-t-e-x-t\n"
             for args, expected in [
-                (["--in", "nvim/init.lua", "-z", "mytext"], first + second),
-                (["--in", "nvim/init.lua", "-iz", "MYTEXT"], first + second),
-                (["myT", "--in", "nvim/init.lua"], first),
-                (["--in", "nvim/init.lua", ""], b"nvim/init.lua:1:1:header\nnvim/init.lua:2:1:  myText()\n" + second),
-                (["mytext", "--in", "nvim"], b"nvim/other:1:1:mytext\n"),
-                (["--in", "nvim", "-i", "MYTEXT()"], first),
+                (["-g", "nvim/init.lua", "-z", "mytext"], first + second),
+                (["-g", "nvim/init.lua", "-iz", "MYTEXT"], first + second),
+                (["myT", "-g", "nvim/init.lua"], first),
+                (["-g", "nvim/init.lua", ""], b"nvim/init.lua:1:1:header\nnvim/init.lua:2:1:  myText()\n" + second),
+                (["mytext", "-g", "nvim"], b"nvim/other:1:1:mytext\n"),
+                (["-g", "nvim", "-i", "MYTEXT()"], first),
             ]:
                 with self.subTest(args=args):
                     out = subprocess.check_output([hay, *args], input=b"mytext\n", cwd=tmp, timeout=5)
                     self.assertEqual(out, expected)
             for args, code in [(["-S", "6", "myT"], 1), (["--history", "myT"], 2)]:
                 with self.subTest(args=args):
-                    result = subprocess.run([hay, "--in", "nvim/init.lua", *args], cwd=tmp, capture_output=True, timeout=5)
+                    result = subprocess.run([hay, "-g", "nvim/init.lua", *args], cwd=tmp, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, code)
                     self.assertEqual(result.stdout, b"")
 
@@ -643,7 +643,7 @@ class Cli(unittest.TestCase):
             output = subprocess.check_output([hay, "--files", "-ie", r"^(foo|bar)\.zig$"],
                                              cwd=tmp, input=b"", timeout=5)
             self.assertCountEqual(output.splitlines(), [b"foo.zig", b"bar.ZIG"])
-            result = subprocess.run([hay, "--in", ".", "-es"], cwd=tmp, capture_output=True,
+            result = subprocess.run([hay, "-g", ".", "-es"], cwd=tmp, capture_output=True,
                                     input=b"^foo\\.\n(\n^foo\\.|bar\n", timeout=5)
             self.assertEqual(result.returncode, 0)
             self.assertIn(b"regex", result.stderr)
@@ -655,7 +655,7 @@ class Cli(unittest.TestCase):
     def test_regex_json_session(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "src.zig").write_text("é BAR123\nfoo\nbar\nfoo|bar\nf-o-o\n\n")
-            with self.session("--in", ".", "-esj", cwd=tmp) as child:
+            with self.session("-g", ".", "-esj", cwd=tmp) as child:
                 def search(i, query, **args):
                     return self.session_pages(child, i, query, mode="grep", **args)[-1]
 
@@ -689,7 +689,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("a" * 900000 + "\nfinish\n")
             for budget in (256, 0):
-                with self.session("--in", "target", "-es", "-m", str(budget), cwd=tmp) as child:
+                with self.session("-g", "target", "-es", "-m", str(budget), cwd=tmp) as child:
                     self.session_pages(child, 1, "")
                     request = dict(id=2, query="a?" * 500 + "b")
                     child.stdin.write(json.dumps(request).encode() + b"\n")
@@ -703,7 +703,7 @@ class Cli(unittest.TestCase):
     def test_regex_preview(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("é" * 3000 + "猫" * 2000)
-            with self.session("--in", ".", "-sj", cwd=tmp) as child:
+            with self.session("-g", ".", "-sj", cwd=tmp) as child:
                 hit = self.session_pages(child, 1, "猫+$", mode="grep", regex=True)[-1]["results"][0]
                 self.assertEqual(hit["column"], 6001)
                 end = hit["offset"] + len(hit["text"].encode())
@@ -720,7 +720,7 @@ class Cli(unittest.TestCase):
             for flag in ("-s", "-is", "-sj", "-isj"):
                 with self.subTest(flag=flag):
                     query = b'{"id":1,"query":"HELLO","literal":true}\n' if "j" in flag else b"HELLO\n"
-                    out = subprocess.check_output([hay, "--in", ".", flag], cwd=tmp, input=query, timeout=5)
+                    out = subprocess.check_output([hay, "-g", ".", flag], cwd=tmp, input=query, timeout=5)
                     names = json.loads(out.splitlines()[-1])["results"] if "j" in flag else out.strip().decode().splitlines()
                     self.assertCountEqual(names, ["HELLO.md", "hello.txt"] if "i" in flag else ["HELLO.md"])
 
@@ -730,7 +730,7 @@ class Cli(unittest.TestCase):
             text = "a " * 512
             target.write_text("start " + text + "\n" + "a b\n" * 30000)
             (Path(tmp) / "overflow").write_text("a\n" * 50000 + "end\n")
-            with self.session("--in", ".", "-sj", "-m", "1", cwd=tmp) as child:
+            with self.session("-g", ".", "-sj", "-m", "1", cwd=tmp) as child:
                 hits = self.session_pages(child, 1, "a", mode="grep", literal=True)[-1]["results"]
                 self.assertEqual({r["path"] for r in hits}, {"notes"})
                 self.assertEqual([r["line"] for r in hits], list(range(1, 129)))
@@ -749,7 +749,7 @@ class Cli(unittest.TestCase):
                 target = Path(tmp) / ".config"
                 target.write_text("a-b\n    abcd\nab\n")
                 (Path(tmp) / "other").write_text("ab\n")
-                with self.session("--in", ".config", "-is", "-m", str(memory), cwd=tmp) as child:
+                with self.session("-g", ".config", "-is", "-m", str(memory), cwd=tmp) as child:
                     page = self.session_pages(child, 1, "AB", literal=True)[-1]
                     self.assertEqual([r["line"] for r in page["results"]], [2, 3])
                     self.assertEqual(page["results"][0]["matches"], [4, 5])
@@ -793,7 +793,7 @@ class Cli(unittest.TestCase):
             (root / "one").write_text("α\r\nβ other\nother αxβ")
             (root / "two").write_text("α\nβ\nother\nnew query")
             (root / "bad").write_bytes("αβ other\n".encode() + b"\xff")
-            out = subprocess.check_output([hay, "-z", "--in", ".", "αβ other"], cwd=root, timeout=5)
+            out = subprocess.check_output([hay, "-z", "-g", ".", "αβ other"], cwd=root, timeout=5)
             self.assertEqual(out.decode(), "bad:1:1:αβ other\none:3:1:other αxβ\n")
             for budget in ("0", "1"):
                 with self.session("-szj", "-m", budget, cwd=root) as child:
@@ -808,7 +808,7 @@ class Cli(unittest.TestCase):
             data = b"early\n".ljust((1 << 20) - 4, b"x") + "\naXé xyz\r\n".encode()
             data += b"x" * (3 << 20) + b"\nlate"
             path.write_bytes(data)
-            args = ["--in", path.name, "-S", str(len(data) + 1), "--threads", "4", "-z"]
+            args = ["-g", path.name, "-S", str(len(data) + 1), "--threads", "4", "-z"]
             for query, expected in [("early", "large:1:1:early\n"), ("aé xyz", "large:3:1:aXé xyz\n"),
                                     ("late", "large:5:1:late\n"), ("absent", "")]:
                 with self.subTest(query=query):
@@ -874,7 +874,7 @@ class Cli(unittest.TestCase):
             (root / "binary").write_bytes(b"needle\x00")
             (root / "large").write_text("needle" * 20)
             (root / "source").write_text("needle")
-            with self.session("--in", ".", "-sj", "-S", "32", "-m", "0", cwd=root) as child:
+            with self.session("-g", ".", "-sj", "-S", "32", "-m", "0", cwd=root) as child:
                 def send(seq, query, **options):
                     return self.session_pages(child, seq, query, **options)[-1]["results"]
 
@@ -894,7 +894,7 @@ class Cli(unittest.TestCase):
             root = Path(tmp)
             source = root / "alpha"
             source.write_text("before")
-            with self.session("--in", ".", "-sj", cwd=root) as child:
+            with self.session("-g", ".", "-sj", cwd=root) as child:
                 def send(seq, mode, text, **options):
                     return self.session_pages(child, seq, text, mode=mode, **options)[-1]["results"]
 
@@ -915,11 +915,11 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("value")
             (Path(tmp) / "other").write_text("value")
-            with self.session("--in", "target", "-sj", cwd=tmp) as child:
+            with self.session("-g", "target", "-sj", cwd=tmp) as child:
                 self.assertIn("error", self.session_pages(child, 1, "", mode="files")[-1])
                 page = self.session_pages(child, 2, "value", mode="grep")[-1]
                 self.assertEqual([r["path"] for r in page["results"]], ["target"])
-            with self.session("--in", ".", "-sjR", cwd=tmp) as child:
+            with self.session("-g", ".", "-sjR", cwd=tmp) as child:
                 self.assertIn("error", self.session_pages(child, 1, "value", mode="grep")[-1])
                 self.assertEqual(self.session_pages(child, 2, "target")[-1]["results"], ["target"])
 
@@ -927,7 +927,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "a-b-c").write_text("a-b-c")
             (Path(tmp) / "ABC").write_text("ABC")
-            with self.session("--in", ".", "-sji", cwd=tmp) as child:
+            with self.session("-g", ".", "-sji", cwd=tmp) as child:
                 seq = 0
 
                 def send(mode, **options):
@@ -952,7 +952,7 @@ class Cli(unittest.TestCase):
             root = Path(tmp)
             for i in range(32):
                 (root / f"part{i}").write_text("needle\n" * 10000)
-            with self.session("--in", ".", "-sj", cwd=root) as child:
+            with self.session("-g", ".", "-sj", cwd=root) as child:
                 child.stdin.write(b'{"id":1,"mode":"grep","query":"needle","limit":1}\n')
                 child.stdin.flush()
                 replies = self.replies(child)
@@ -978,7 +978,7 @@ class Cli(unittest.TestCase):
             (root / "alpha-hidden").touch()
             (root / ".gitignore").write_text("alpha-hidden\n")
             (root / "other").touch()
-            with subprocess.Popen([hay, "-sj", "--in", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            with subprocess.Popen([hay, "-sj", "-g", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                 try:
                     first = self.session_pages(child, 1, "alpha")
                     self.assertEqual(first, [dict(id=1, done=True, results=[old.name])])
@@ -1011,7 +1011,7 @@ class Cli(unittest.TestCase):
             (root / "src" / ".more").touch()
             requests = [dict(id=i, query="main"[:i % 4 + 1], refresh=i in (1, 150)) for i in range(1, 200)]
             requests.append(dict(id=200, query="src mr"))
-            output = subprocess.check_output([hay, "--session", "--json", "--hidden", "--in", "src"], cwd=root,
+            output = subprocess.check_output([hay, "--session", "--json", "--hidden", "-g", "src"], cwd=root,
                                              input=b"".join(json.dumps(r).encode() + b"\n" for r in requests), timeout=5)
             self.assertEqual(json.loads(output.splitlines()[-1]), dict(id=200, done=True, results=["src/.more"]))
 
@@ -1132,7 +1132,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "data"
             path.write_text("needle")
-            with self.session("--in", ".", "-sj", "-m", "0", cwd=tmp) as child:
+            with self.session("-g", ".", "-sj", "-m", "0", cwd=tmp) as child:
                 self.assertEqual(len(self.session_pages(child, 1, "needle", mode="grep")[-1]["results"]), 1)
                 path.unlink()
                 os.mkfifo(path)
@@ -1176,7 +1176,7 @@ class Cli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "old").touch()
-            with subprocess.Popen([hay, "--session", "--in", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            with subprocess.Popen([hay, "--session", "-g", "."], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                 try:
                     for query in (b"o", b"ol"):
                         child.stdin.write(query + b"\n")
@@ -1185,13 +1185,13 @@ class Cli(unittest.TestCase):
                         self.assertEqual(os.read(child.stdout.fileno(), 1024), b"old\n\n")
                         if query == b"o":
                             (root / "old").rename(root / "other")
-                    self.assertEqual(subprocess.check_output([hay, "--files", "--in", ".", "o"], cwd=root, timeout=5), b"other\n")
+                    self.assertEqual(subprocess.check_output([hay, "--files", "-g", ".", "o"], cwd=root, timeout=5), b"other\n")
                     child.stdin.close()
                     self.assertEqual(child.wait(timeout=5), 0)
                 finally:
                     if child.poll() is None:
                         child.kill()
-            self.assertEqual(subprocess.check_output([hay, "--in", ".", "--session"], cwd=root, input=b"o\n", timeout=5), b"other\n\n")
+            self.assertEqual(subprocess.check_output([hay, "-g", ".", "--session"], cwd=root, input=b"o\n", timeout=5), b"other\n\n")
 
     def test_session_rejects_nul_and_continues(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1229,19 +1229,19 @@ class Cli(unittest.TestCase):
             for name in ("main.zig", "m-a-i-n.zig", "other"):
                 (root / name).write_bytes(b"content")
             cases = [
-                (["--in", "./-project", "-z", "main"], b"./-project/main.zig\n./-project/m-a-i-n.zig\n"),
-                (["--in=./-project/", "main"], b"./-project/main.zig\n"),
-                (["-i", "--in", "./-project", "MaIn"], b"./-project/main.zig\n"),
-                (["--in", root, "main"], os.fsencode(root / "main.zig") + b"\n"),
-                (["--in", root, "content"], b""),
-                (["--in", root, "absent"], b""),
+                (["-g", "./-project", "-z", "main"], b"./-project/main.zig\n./-project/m-a-i-n.zig\n"),
+                (["--glob=./-project/", "main"], b"./-project/main.zig\n"),
+                (["-i", "-g", "./-project", "MaIn"], b"./-project/main.zig\n"),
+                (["-g", root, "main"], os.fsencode(root / "main.zig") + b"\n"),
+                (["-g", root, "content"], b""),
+                (["-g", root, "absent"], b""),
             ]
             for args, expected in cases:
                 with self.subTest(args=args):
                     result = subprocess.run([hay, "--files", *args], input=b"main\ncontent\n", cwd=tmp, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
                     self.assertEqual(result.stdout, expected)
-            for args in (["--in", root / "main.zig" / "subdir"], ["--in", "missing", "main"], ["--in", "missing"]):
+            for args in (["-g", root / "main.zig" / "subdir"], ["-g", "missing", "main"], ["-g", "missing"]):
                 with self.subTest(args=args):
                     result = subprocess.run([hay, *args], input=b"main\n", cwd=tmp, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 2)
@@ -1287,9 +1287,9 @@ class Cli(unittest.TestCase):
     def test_explicit_target_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "notes").touch()
-            for args, hint in [(["-f", "--in", "notes"], b"directory"), (["--in", ".", "--in", "notes"], b"only once"),
-                               (["--in", "."], b"query"), (["--in", "notes"], b"query"),
-                               (["--in", "missing"], b"no such file or directory")]:
+            for args, hint in [(["-f", "-g", "notes"], b"directory"), (["-g", ".", "-g", "notes"], b"query"),
+                               (["-g", "."], b"query"), (["-g", "notes"], b"query"),
+                               (["-g", "missing"], b"no such file or directory")]:
                 with self.subTest(args=args):
                     result = subprocess.run([hay, *args], cwd=tmp, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 2)
@@ -1305,14 +1305,14 @@ class Cli(unittest.TestCase):
                 self.skipTest("current user can read files without read permissions")
             for args in (["needle"], ["-e", "needle"], ["-z", "needle"], ["-s"]):
                 with self.subTest(args=args):
-                    result = subprocess.run([hay, "--in", "locked", *args], cwd=tmp, capture_output=True,
+                    result = subprocess.run([hay, "-g", "locked", *args], cwd=tmp, capture_output=True,
                                             input=b'{"id":1,"query":"needle"}\n', timeout=5)
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, b"")
                     self.assertIn(b"locked", result.stderr)
                     self.assertIn(b"permission denied", result.stderr)
             Path(tmp, "readable").write_text("needle\n")
-            out = subprocess.check_output([hay, "--in", ".", "needle"], cwd=tmp, timeout=5)
+            out = subprocess.check_output([hay, "-g", ".", "needle"], cwd=tmp, timeout=5)
             self.assertEqual(out, b"readable:1:1:needle\n")
 
     def test_discovery(self):
@@ -1340,9 +1340,9 @@ class Cli(unittest.TestCase):
                 (["--hidden", "--no-ignore"], visible | hidden | ignored | {".private.log"}),
             ]:
                 with self.subTest(flags=flags):
-                    out = subprocess.check_output([hay, "--in", ".", "--files", *flags], cwd=root, input=b"unrelated\n", timeout=5)
+                    out = subprocess.check_output([hay, "-g", ".", "--files", *flags], cwd=root, input=b"unrelated\n", timeout=5)
                     self.assertCountEqual(out.decode().splitlines(), expected)
-            out = subprocess.check_output([hay, "--in", "src", "--files"], cwd=root, timeout=5)
+            out = subprocess.check_output([hay, "-g", "src", "--files"], cwd=root, timeout=5)
             self.assertCountEqual(out.decode().splitlines(), [s for s in visible if s.startswith("src/")])
 
     def test_ignore_precedence(self):
@@ -1357,7 +1357,7 @@ class Cli(unittest.TestCase):
                 (root / name).touch()
             expected = ["sub/only-here.txt", "sub/other.tmp", "sub/keep.tmp"]
             for arg in (".", "sub"):
-                out = subprocess.check_output([hay, "--in", arg, "--files"], cwd=root, timeout=5)
+                out = subprocess.check_output([hay, "-g", arg, "--files"], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), expected)
 
     def test_global_ignore_file(self):
@@ -1385,7 +1385,7 @@ class Cli(unittest.TestCase):
             (home / ".config/git/ignore").symlink_to(home / "rules")
             check(names[1:])
             check(["one", *("repo/" + name for name in names[1:])], cwd=root)
-            check(["sub/one", "sub/two", "sub/three"], "--in", "sub")
+            check(["sub/one", "sub/two", "sub/three"], "-g", "sub")
             check(names, "-I")
             check(names, HOME="")
             (home / "xdg/git/ignore").write_text("two\n")
@@ -1400,10 +1400,87 @@ class Cli(unittest.TestCase):
             (home / "other rules").write_text("three\n")
             check(["one", "two", "sub/one", "sub/two"])
             env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": ""}
-            out = subprocess.check_output([hay, "--in", ".", "needle"], cwd=repo, env=env, timeout=5, text=True)
+            out = subprocess.check_output([hay, "-g", ".", "needle"], cwd=repo, env=env, timeout=5, text=True)
             self.assertCountEqual([line.split(":")[0] for line in out.splitlines()], ["one", "two", "sub/one", "sub/two"])
             (home / ".gitconfig").write_text("[core]\nexcludesFile =\n")
             check(names)
+
+    def test_select_files_by_path_or_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "work")
+            files = ["a.zig", "a.c", "src/b.zig", "src/cli/c.zig", "src/cli/c.c", "lib/src/d.md", "lib/mysrc.c", "app/[id]/e.c"]
+            for name in [*files, "build/out.c", ".github/ci.yml", ".env", "../other/f.zig", "../other/deep/g.c"]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("needle\n")
+            (root / ".gitignore").write_text("build/\n")
+            src = ["src/b.zig", "src/cli/c.zig", "src/cli/c.c"]
+            for values, expected in [
+                (["src"], src), (["src/"], src), (["./src"], ["./" + name for name in src]),
+                (["src/b.zig"], ["src/b.zig"]),
+                (["*.zig"], ["a.zig", "src/b.zig", "src/cli/c.zig"]),
+                (["src/*.zig"], ["src/b.zig", "src/cli/c.zig"]),
+                (["src/cli/c.?"], ["src/cli/c.c"]),
+                (["*src*"], [*src, "lib/src/d.md", "lib/mysrc.c"]),
+                (["*.[cm]*"], ["a.c", "src/cli/c.c", "lib/src/d.md", "lib/mysrc.c", "app/[id]/e.c"]),
+                (["a.*"], ["a.zig", "a.c"]),
+                (["**/[ac].*"], ["a.zig", "a.c", "src/cli/c.zig", "src/cli/c.c"]),
+                (["*"], files), ([".", "*.zig"], files),
+                (["src", "*.zig"], [*src, "a.zig"]),
+                (["src", "src/cli"], src),
+                (["a.c", "a.zig", "src/cli/c.c"], ["a.c", "a.zig", "src/cli/c.c"]),
+                (["src/cli", "lib/*.c"], ["src/cli/c.zig", "src/cli/c.c", "lib/mysrc.c"]),
+                (["app/[id]"], ["app/[id]/e.c"]), (["app/[id]/*.c", "a.c"], ["app/[id]/e.c", "a.c"]),
+                (["build"], ["build/out.c"]), (["build", "a.c"], ["build/out.c", "a.c"]),
+                (["build/out.c", "a.c"], ["build/out.c", "a.c"]), (["build/*.c", "a.c"], ["build/out.c", "a.c"]),
+                ([".github", ".env"], [".github/ci.yml", ".env"]), ([".e*"], []),
+                (["../other"], ["../other/f.zig", "../other/deep/g.c"]),
+                (["../other/*.c"], ["../other/deep/g.c"]),
+                (["../other/deep", "../other/f.zig"], ["../other/deep/g.c", "../other/f.zig"]),
+                ([f"{root}/src/*.c"], [f"{root}/src/cli/c.c"]),
+                (["*.none"], []),
+            ]:
+                flags = [flag for value in values for flag in ("-g", value)]
+                for args in (["needle"], ["-e", "need.e"], ["-z", "needle"], ["-f"]):
+                    if args == ["-f"] and values == ["src/b.zig"]:
+                        continue
+                    with self.subTest(values=values, args=args):
+                        result = subprocess.run([hay, *args, *flags], cwd=root, input=b"needle\n", capture_output=True, timeout=5)
+                        self.assertEqual((result.returncode, result.stderr), (0 if expected else 1, b""))
+                        self.assertCountEqual([line.split(":")[0] for line in result.stdout.decode().splitlines()], expected)
+            with self.session("-sj", "-g", "src", "-g", "*.md", cwd=root) as child:
+                hits = self.session_pages(child, 1, "needle", mode="grep")[-1]["results"]
+                self.assertCountEqual([hit["path"] for hit in hits], [*src, "lib/src/d.md"])
+            (root / "link").symlink_to("src")
+            out = subprocess.check_output([hay, "-f", "-g", "link"], cwd=root, timeout=5, text=True)
+            self.assertCountEqual(out.split(), [name.replace("src", "link", 1) for name in src])
+            for values, hint in [
+                (["scr"], b"'scr': no such file"), (["src", "scr"], b"'scr': no such file"), (["scr/*.c"], b"no such file"),
+                (["scr/*.c", "src"], b"'scr': no such file"), (["a.c/*"], b"not a directory"), (["a.c/*", "src"], b"not a directory"),
+                (["a.c/b", "src"], b"cannot open 'a.c/b'"), (["app/[id]/no.c"], b"no such file"), (["*.{c,zig}"], b"braces"), (["link", "src"], b"symbolic link"),
+                (["src", "../other"], b"same folder tree"), (["src", "/"], b"same folder tree"),
+            ]:
+                with self.subTest(values=values):
+                    flags = [flag for value in values for flag in ("-g", value)]
+                    result = subprocess.run([hay, "needle", *flags], cwd=root, capture_output=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    self.assertIn(hint, result.stderr)
+
+    def test_globs_leave_other_files_unopened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/a.c").write_text("needle\n")
+            (root / "large").write_bytes(b"x" * (2 << 20))
+            (root / "locked").write_text("needle\n")
+            (root / "locked").chmod(0)
+            (root / "folder").mkdir()
+            (root / "folder").chmod(0)
+            self.addCleanup(lambda: (root / "folder").chmod(0o700) if (root / "folder").exists() else None)
+            for values in (["src/*.c"], ["src/a.c", "src"]):
+                flags = [flag for value in values for flag in ("-g", value)]
+                result = subprocess.run([hay, "needle", *flags], cwd=root, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"src/a.c:1:1:needle\n", b""))
+            (root / "folder").chmod(0o700)
 
     def test_ignore_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1423,15 +1500,15 @@ class Cli(unittest.TestCase):
 
             kept = [name for name in names if name not in ("one", "sub/two")]
             check([*kept, "rules"])
-            check([name for name in kept if name.startswith("sub/deep/")], "--in", "sub/deep")
+            check([name for name in kept if name.startswith("sub/deep/")], "-g", "sub/deep")
             check([*names, "rules"], "-I")
             (root / "sub/.git").mkdir()
             (root / "sub/.gitignore").write_text("one\n")
             (root / "sub/deep/.gitignore").write_text("three\n!two\n")
             kept.remove("sub/deep/three")
             check([*kept, "rules"])
-            check([name for name in kept if name.startswith("sub/")], "--in", "sub")
-            check([name for name in kept if name.startswith("sub/deep/")], "--in", "sub/deep")
+            check([name for name in kept if name.startswith("sub/")], "-g", "sub")
+            check([name for name in kept if name.startswith("sub/deep/")], "-g", "sub/deep")
 
     def test_linked_worktree_excludes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1451,7 +1528,7 @@ class Cli(unittest.TestCase):
                     (root / ".git").write_text(f"gitdir: {path}\n")
                     out = subprocess.check_output([hay, "-f"], cwd=root, timeout=5)
                     self.assertEqual(out, b"src/keep.tmp\n")
-                    out = subprocess.check_output([hay, "--in", "src", "needle"], cwd=root, timeout=5)
+                    out = subprocess.check_output([hay, "-g", "src", "needle"], cwd=root, timeout=5)
                     self.assertEqual(out, b"src/keep.tmp:1:1:needle\n")
             out = subprocess.check_output([hay, "-fI"], cwd=root, timeout=5)
             self.assertCountEqual(out.splitlines(), [b"src/keep.tmp", b"src/skip.tmp"])
@@ -1463,7 +1540,7 @@ class Cli(unittest.TestCase):
             for name in paths:
                 (root / name).touch()
             (root / ".gitignore").write_text("file*7.zig\n")
-            out = subprocess.check_output([hay, "--in", ".", "--files", "file"], cwd=root, timeout=5)
+            out = subprocess.check_output([hay, "-g", ".", "--files", "file"], cwd=root, timeout=5)
             self.assertCountEqual(out.decode().splitlines(), [s for s in paths if not s.endswith("7.zig")])
 
     def test_parallel_discovery(self):
@@ -1475,7 +1552,7 @@ class Cli(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
             for args in ([".zig"], ["-z", "flzg"], ["-e", "^.{0,300}zig$"], []):
-                out = subprocess.check_output([hay, "--in", ".", "--files", *args], cwd=root, timeout=5)
+                out = subprocess.check_output([hay, "-g", ".", "--files", *args], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), paths)
 
     def terminal_output(self, args, data, **env):
@@ -1545,7 +1622,7 @@ class Cli(unittest.TestCase):
             rows = lines[:3] * 5000 + [lines[-1]]
             path = Path(root, "large")
             path.write_bytes(b"\n".join(rows))
-            args = ["-z", "--in", path.name, "ab"]
+            args = ["-z", "-g", path.name, "ab"]
             serial = subprocess.check_output([hay, "--threads", "1", *args], cwd=root, timeout=15)
             parallel = subprocess.check_output([hay, "--threads", "4", *args], cwd=root, timeout=15)
             self.assertTrue(parallel == serial)
@@ -1601,10 +1678,10 @@ class Cli(unittest.TestCase):
     def test_regex_grep_print(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "source").write_text("é readConfig()\r\nskip\nreadFile()")
-            for args in (["-e", "--in", ".", r"read(Config|File)\(\)$"], ["--in", "source", "--regex", r"read\w+\("]):
+            for args in (["-e", "-g", ".", r"read(Config|File)\(\)$"], ["-g", "source", "--regex", r"read\w+\("]):
                 out = subprocess.check_output([hay, *args], input=b"", cwd=tmp, timeout=5)
                 self.assertEqual(out, "source:1:4:é readConfig()\nsource:3:1:readFile()\n".encode())
-            out = subprocess.check_output([hay, "--in", "source", "-e", "$"], input=b"", cwd=tmp, timeout=5)
+            out = subprocess.check_output([hay, "-g", "source", "-e", "$"], input=b"", cwd=tmp, timeout=5)
             self.assertEqual(out.splitlines()[1], b"source:2:5:skip")
 
     def test_regex_prefilter_keeps_lines_columns_and_order(self):
@@ -1618,10 +1695,10 @@ class Cli(unittest.TestCase):
         self.assertEqual(out, first + b"\n" + second + b"\n")
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "log").write_bytes(data)
-            out = subprocess.check_output([hay, "--in", "log", "-e", pattern], cwd=tmp, timeout=5)
+            out = subprocess.check_output([hay, "-g", "log", "-e", pattern], cwd=tmp, timeout=5)
             self.assertEqual(out, b"log:16385:4:" + first + b"\nlog:16388:1:" + second + b"\n")
             for budget in (256, 0):
-                with self.session("--in", "log", "-es", "-m", str(budget), cwd=tmp) as child:
+                with self.session("-g", "log", "-es", "-m", str(budget), cwd=tmp) as child:
                     hits = self.session_pages(child, 1, pattern)[-1]["results"]
                     self.assertEqual([(h["line"], h["column"]) for h in hits], [(16385, 4), (16388, 1)])
                     self.assertEqual(hits[1]["matches"], list(range(len(second))))
@@ -1634,7 +1711,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(out, b"trace=27 x=8 ms=17\nms=27\nx=9\n")
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "log").write_bytes(data)
-            out = subprocess.check_output([hay, "--in", "log", "-e", pattern], cwd=tmp, timeout=5)
+            out = subprocess.check_output([hay, "-g", "log", "-e", pattern], cwd=tmp, timeout=5)
             self.assertEqual(out, b"log:16385:10:trace=27 x=8 ms=17\nlog:32770:1:ms=27\nlog:32771:1:x=9\n")
 
     def test_print_large_files_without_mixing_their_lines(self):
@@ -1644,7 +1721,7 @@ class Cli(unittest.TestCase):
                 lines = "".join(f"{'-' * (i % 40)} level=x ms={i} {'pad' * 8}\n" for i in range(count))
                 Path(root, name).write_text(lines)
             result = subprocess.run(
-                [hay, "-S", "20000000", "-e", "--in", ".", "[a-z]+=[0-9]+ "], cwd=root,
+                [hay, "-S", "20000000", "-e", "-g", ".", "[a-z]+=[0-9]+ "], cwd=root,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1671,11 +1748,11 @@ class Cli(unittest.TestCase):
             for args in (["hit-"], ["-e", r"hit-\d+$"], ["--threads", "1", "-i", "HIT-"],
                          ["--threads", "3", "-e", r"[a-z]+-\d+$", "-S", str(len(data))]):
                 with self.subTest(args=args):
-                    out = subprocess.check_output([hay, "--in", path.name, *args], cwd=root, timeout=15)
+                    out = subprocess.check_output([hay, "-g", path.name, *args], cwd=root, timeout=15)
                     self.assertEqual(out, expected)
             for extra, suffix in [(["-S", str(len(data) - 1)], b""), ([], b"\0")]:
                 path.write_bytes(data + suffix)
-                result = subprocess.run([hay, "--in", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
+                result = subprocess.run([hay, "-g", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
 
     def test_sparse_file_search_mixes_saved_rows_and_dense_pieces(self):
@@ -1701,11 +1778,11 @@ class Cli(unittest.TestCase):
             for args in (["-i", "needle"], ["-e", "Nee(d|z)le"], ["--threads", "1", "Needle"]):
                 with self.subTest(args=args):
                     path.write_bytes(data)
-                    out = subprocess.check_output([hay, "--in", path.name, *args], cwd=root, timeout=10)
+                    out = subprocess.check_output([hay, "-g", path.name, *args], cwd=root, timeout=10)
                     self.assertTrue(out == expected)
                     with path.open("ab") as f:
                         f.write(b"\x00")
-                    proc = subprocess.run([hay, "--in", path.name, *args], cwd=root, capture_output=True, timeout=10)
+                    proc = subprocess.run([hay, "-g", path.name, *args], cwd=root, capture_output=True, timeout=10)
                     self.assertEqual((proc.returncode, proc.stdout), (1, b""))
 
     def test_thread_limit(self):
@@ -1716,9 +1793,9 @@ class Cli(unittest.TestCase):
                 Path(folder, f"{i}.log").write_text("".join(f"level=x ms={j} {'pad' * 8}\n" for j in range(4000)))
             large = Path(root, "large.log")
             large.write_text("".join(f"level=x ms={j} {'pad' * 40}\n" for j in range(80000)))
-            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["--in", "tree", "ms="], ["-e", "--in", "tree", "[a-z]+=[0-9]+ "],
-                         ["--in", "large.log", "ms="], ["-z", "--in", "tree", "lvl"], ["-z", "lvl"],
-                         ["--files", "--in", "tree"], ["--files", "-z", "--in", "tree", "log"]):
+            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["-g", "tree", "ms="], ["-e", "-g", "tree", "[a-z]+=[0-9]+ "],
+                         ["-g", "large.log", "ms="], ["-z", "-g", "tree", "lvl"], ["-z", "lvl"],
+                         ["--files", "-g", "tree"], ["--files", "-z", "-g", "tree", "log"]):
                 with self.subTest(args=args):
                     def search(*extra):
                         with large.open("rb") as stdin:
@@ -1729,8 +1806,8 @@ class Cli(unittest.TestCase):
                     expected = search()
                     for limit in (1, 2, 3):
                         self.assertTrue(search("--threads", str(limit)) == expected, limit)
-            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["--in", "tree", "ms="], ["-e", "--in", "tree", "[a-z]+=[0-9]+ "],
-                         ["--in", "large.log", "ms="], ["-z", "--in", "tree", "lvl"], ["-z", "lvl"]):
+            for args in (["ms="], ["-e", "[a-z]+=[0-9]+ "], ["-g", "tree", "ms="], ["-e", "-g", "tree", "[a-z]+=[0-9]+ "],
+                         ["-g", "large.log", "ms="], ["-z", "-g", "tree", "lvl"], ["-z", "lvl"]):
                 for limit in (1, 2, 3):
                     with self.subTest(args=args, limit=limit), large.open("rb") as stdin:
                         with subprocess.Popen([hay, f"--threads={limit}", *args], cwd=root, stdin=stdin, stdout=subprocess.PIPE) as child:
@@ -1917,9 +1994,9 @@ class Cli(unittest.TestCase):
 
     def test_invalid_arguments(self):
         for args in (
-            ["a", "b"], ["--"], ["--unknown"], ["--in"], ["--in="], ["--in", ""], ["--hidden=x"], ["--no-ignore="],
-            ["--in", "src", "--in", "."], ["-sj", "."], ["--in", "a\nb"], ["-rS", "42"],
-            ["--query=main"], ["-lp", "a"], ["-gp", "a"],
+            ["a", "b"], ["--"], ["--unknown"], ["-g"], ["--glob="], ["-g", ""], ["--hidden=x"], ["--no-ignore="],
+            ["-g", "src", "-g", "."], ["-sj", "."], ["-g", "a\nb"], ["-rS", "42"],
+            ["--query=main"], ["-lp", "a"], ["-g", ""], ["-g", "*.{c,h}", "a"], ["-gS", "1", "a"], ["-g", "*.c"],
             ["--session", "a"], ["-p", "x", "--session"], ["-sp"], ["--session=1"],
             ["--json"], ["-fj"], ["-pj", "x"], ["-sj=bad"],
             ["--picker=a", "b"], ["--picker=a", "--regex=b"], ["--fuzzy=a", "--session"],
@@ -1929,7 +2006,7 @@ class Cli(unittest.TestCase):
             ["-ep", "a{2,1}"], ["-ep", "(abc){999999999}"], ["-ep", "(?q)"],
             ["-ep", r"\x{D800}"], ["-ep", "[[:unknown:]]"],
             ["--filter=a"], ["-z", "-e", "a"],
-            ["--in", ".", "--history", "a"], ["--max-file-size=10"], ["-S", "-1"],
+            ["-g", ".", "--history", "a"], ["--max-file-size=10"], ["-S", "-1"],
             ["--grep-memory", "1", "--session"], ["--grep-memory=1"],
             ["-"], ["-Zf", "test"], ["-fhZ"], ["-HI=1"], ["-s=1"], ["-V=1"],
             ["-Sm", "5"], ["-m", "1"], ["-sS=10"], ["-pr=0"], ["-S=-1"], ["-jsm=bad"],

@@ -41,7 +41,7 @@ const usage =
     \\
     \\Search
     \\  -f, --files               Search file paths or list all files
-    \\      --in <path>           Search inside a file or directory
+    \\  -g, --glob <path>         Search a file, a folder or a glob ('*.zig')
     \\  -H, --hidden              Include hidden files and directories
     \\  -I, --no-ignore           Ignore exclusion rules
     \\
@@ -79,7 +79,7 @@ const exit_canceled = 130;
 const Options = struct {
     command: Command = .print,
     query: ?[]const u8 = null,
-    target: ?[]const u8 = null,
+    targets: []const []const u8 = &.{},
     files: Discovery.Options = .{},
     paths_only: bool = false,
     height: Terminal.Height = .default,
@@ -91,10 +91,11 @@ const Options = struct {
 
     const Command = enum { print, picker, session, version, help };
 
-    const Flag = enum { target, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, threads, session, json, height, history, hidden, no_ignore, help, version };
+    const Flag = enum { glob, files, query, picker, fuzzy, regex, ignore_case, max_file_size, grep_memory, threads, session, json, height, history, hidden, no_ignore, help, version };
 
     const flags: std.StaticStringMap(Flag) = .initComptime(.{
-        .{ "--in", .target },
+        .{ "g", .glob },
+        .{ "--glob", .glob },
         .{ "f", .files },
         .{ "--files", .files },
         .{ "p", .picker },
@@ -134,7 +135,7 @@ const Options = struct {
     }
 
     fn setQuery(options: *Options, text: []const u8) void {
-        if (options.query != null) fail("expected one query. Quote queries with spaces. Use --in <path> to select a file or directory.", .{});
+        if (options.query != null) fail("expected one query. Quote queries with spaces and globs such as -g '*.zig'.", .{});
         if (std.mem.findScalar(u8, text, '\n') != null) fail("search text cannot contain a newline", .{});
         options.query = text;
     }
@@ -171,7 +172,7 @@ const Options = struct {
                 .hidden => options.files.hidden = true,
                 .no_ignore => options.files.no_ignore = true,
                 .session => options.setMode(.session),
-                .target, .height, .max_file_size, .grep_memory, .threads => {
+                .glob, .height, .max_file_size, .grep_memory, .threads => {
                     if (parameter != null) fail("only one option in '{s}' can take a value", .{name});
                     parameter = flag;
                 },
@@ -182,8 +183,9 @@ const Options = struct {
 
     /// Parses the command line, where a value follows its option or is
     /// joined to it with "=". Exits on an error.
-    fn parse(args: []const []const u8) Options {
+    fn parse(arena: Allocator, args: []const []const u8) Options {
         var options: Options = .{};
+        var targets: std.ArrayList([]const u8) = .empty;
         var positional = false;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -224,29 +226,29 @@ const Options = struct {
                 },
                 .height => options.height = Terminal.Height.parse(value) orelse
                     fail("--height takes rows or a share of the window, as in 15 or 40%", .{}),
-                .target => {
-                    if (options.target != null) fail("specify --in only once", .{});
-                    if (value.len == 0 or std.mem.findScalar(u8, value, '\n') != null) fail("invalid path for --in", .{});
-                    options.target = value;
+                .glob => {
+                    if (value.len == 0 or std.mem.findScalar(u8, value, '\n') != null) fail("invalid path for --glob", .{});
+                    targets.append(arena, value) catch fail("out of memory", .{});
                 },
                 .query => options.setQuery(value),
                 else => unreachable,
             }
         }
+        options.targets = targets.items;
         if (options.json and options.command != .session) fail("--json requires --session", .{});
         if (options.command == .session and options.query != null)
-            fail("--session reads queries from stdin. Use --in to select a file or directory.", .{});
+            fail("--session reads queries from stdin. Use -g to select a file or directory.", .{});
         return options;
     }
 
     fn selectInput(options: *Options, io: Io, bare: bool) !void {
-        if (options.command == .help or options.command == .version or options.target != null) return;
+        if (options.command == .help or options.command == .version or options.targets.len != 0) return;
         if (!options.paths_only and options.command != .session and
             (try Io.File.stdin().stat(io)).kind != .character_device) return;
         if (bare) {
             options.command = .help;
         } else {
-            options.target = ".";
+            options.targets = &.{"."};
         }
     }
 
@@ -264,10 +266,70 @@ const Options = struct {
         fail("cannot open '{s}': {s}", .{ path, reason });
     }
 
-    fn openFiles(options: *Options, io: Io) !?Discovery {
+    fn isGlob(io: Io, value: []const u8) bool {
+        if (std.mem.findAny(u8, value, "*?[") == null) return false;
+        Io.Dir.cwd().access(io, value, .{}) catch return true;
+        return false;
+    }
+
+    fn checkPath(io: Io, path: []const u8, start: usize, folder: bool) void {
+        var end = start;
+        while (end < path.len) {
+            end = std.mem.findScalarPos(u8, path, end + 1, '/') orelse path.len;
+            const stat = Io.Dir.cwd().statFile(io, path[0..end], .{ .follow_symlinks = false }) catch |err| openFailed(path, err);
+            switch (stat.kind) {
+                .directory => {},
+                .file => if (folder) openFailed(path, error.NotDir),
+                .sym_link => fail("'{s}' is a symbolic link. Search '{s}' without another -g.", .{ path[0..end], path }),
+                else => openFailed(path, error.NotFile),
+            }
+        }
+    }
+
+    fn openTargets(options: *Options, arena: Allocator, io: Io) !Discovery {
+        const first = options.targets[0];
+        if (options.targets.len == 1 and !isGlob(io, first))
+            return Discovery.open(io, first, options.files) catch |err| openFailed(first, err);
+        const targets = try arena.alloc(Discovery.Target, options.targets.len);
+        var folder: ?[]const u8 = null;
+        for (targets, options.targets) |*target, value| {
+            target.* = .{ .path = value };
+            if (isGlob(io, value)) {
+                const wild = std.mem.findAny(u8, value, "*?[\\").?;
+                var start = if (std.mem.findScalarLast(u8, value[0..wild], '/')) |slash| slash + 1 else 0;
+                while (std.mem.findScalarPos(u8, value, start, '/')) |slash| : (start = slash + 1) {
+                    Io.Dir.cwd().access(io, value[0..slash], .{}) catch break;
+                }
+                if (std.mem.findAny(u8, value[start..], "*?[") != null)
+                    target.* = .{ .path = if (start == 0) "." else value[0..start], .pattern = value[start..] };
+                if (std.mem.findScalar(u8, value[start..], '{') != null)
+                    fail("globs do not support braces. Repeat -g for each pattern instead of '{s}'.", .{value});
+            }
+            target.path = try std.fs.path.resolve(arena, &.{target.path});
+            if (std.mem.eql(u8, target.path, ".")) target.path = "";
+            if (folder == null) folder = target.path;
+            while (Discovery.below(target.path, folder.?) == null) folder = std.fs.path.dirname(folder.?) orelse "";
+        }
+        const root = folder.?;
+        for (targets, options.targets) |*target, value| {
+            const rest = Discovery.below(target.path, root).?;
+            if (std.fs.path.isAbsolute(rest) or Discovery.below(rest, "..") != null)
+                fail("'{s}' is not in the same folder tree as the other -g paths. Search it separately.", .{value});
+            checkPath(io, target.path, target.path.len - rest.len, target.pattern != null);
+            target.path = rest;
+        }
+        options.files.targets = targets;
+        const path = if (root.len == 0) "." else root;
+        const files = Discovery.open(io, path, options.files) catch |err| openFailed(path, err);
+        if (files.dir == null and targets[0].pattern != null) openFailed(first, error.NotDir);
+        return files;
+    }
+
+    fn openFiles(options: *Options, arena: Allocator, io: Io) !?Discovery {
         var source: ?Discovery = null;
-        if (options.target) |path| {
-            const files = Discovery.open(io, path, options.files) catch |err| openFailed(path, err);
+        if (options.targets.len != 0) {
+            const path = options.targets[0];
+            const files = try options.openTargets(arena, io);
             if (files.dir == null and options.paths_only)
                 fail("--files needs a directory. Omit --files to search inside '{s}'.", .{path});
             options.matching.content = !options.paths_only and (options.command != .session or files.dir == null);
@@ -318,14 +380,14 @@ fn run(process: runtime.Process) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const args = try process.args.toSlice(arena.allocator());
-    var options: Options = .parse(@ptrCast(args));
+    var options: Options = .parse(arena.allocator(), @ptrCast(args));
     options.files.thread_limit = options.threads;
     var skipped: Skipped = .{};
     options.files.unreadable = &skipped.unreadable;
     try options.selectInput(io, args.len == 1);
-    if (options.target != null and !options.files.no_ignore)
+    if (options.targets.len != 0 and !options.files.no_ignore)
         options.files.global_ignore = try git_config.globalIgnorePath(arena.allocator(), io, process.environ);
-    const files = try options.openFiles(io);
+    const files = try options.openFiles(arena.allocator(), io);
     search(process, options, files, &skipped) catch |err| {
         const source = files orelse return err;
         if (source.dir != null) return err;
@@ -1047,58 +1109,64 @@ test "parallel ranked output retries whole rows that outgrow a batch" {
 }
 
 test "the positional argument is always a query in a search" {
-    const query: Options = .parse(&.{ "hay", "main" });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const query: Options = .parse(arena.allocator(), &.{ "hay", "main" });
     try std.testing.expectEqualStrings("main", query.query.?);
-    try std.testing.expect(query.target == null);
+    try std.testing.expect(query.targets.len == 0);
     try std.testing.expectEqual(.literal, query.matching.kind);
     try std.testing.expectEqual(.print, query.command);
     try std.testing.expectEqual(Terminal.Height.default, query.height);
     try std.testing.expect(!query.matching.history);
-    const dir: Options = .parse(&.{ "hay", "a b", "--in=src", "--hidden" });
+    const dir: Options = .parse(arena.allocator(), &.{ "hay", "a b", "--glob=src", "--hidden" });
     try std.testing.expectEqualStrings("a b", dir.query.?);
-    try std.testing.expectEqualStrings("src", dir.target.?);
+    try std.testing.expectEqualStrings("src", dir.targets[0]);
     try std.testing.expect(dir.files.hidden);
-    const file: Options = .parse(&.{ "hay", "--in", "src/main.zig" });
-    try std.testing.expectEqualStrings("src/main.zig", file.target.?);
+    const file: Options = .parse(arena.allocator(), &.{ "hay", "-g", "src/main.zig" });
+    try std.testing.expectEqualStrings("src/main.zig", file.targets[0]);
     try std.testing.expect(file.query == null);
-    try std.testing.expectEqualStrings("x=y", Options.parse(&.{ "hay", "-p=x=y" }).query.?);
-    try std.testing.expectEqualStrings("-test", Options.parse(&.{ "hay", "-p", "--", "-test" }).query.?);
-    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "--version" }).command);
-    try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "x", "--help" }).command);
-    const tall: Options = .parse(&.{ "hay", "--picker", "--height=100%" });
+    try std.testing.expectEqualStrings("x=y", Options.parse(arena.allocator(), &.{ "hay", "-p=x=y" }).query.?);
+    try std.testing.expectEqualStrings("-test", Options.parse(arena.allocator(), &.{ "hay", "-p", "--", "-test" }).query.?);
+    try std.testing.expectEqual(.version, Options.parse(arena.allocator(), &.{ "hay", "--version" }).command);
+    try std.testing.expectEqual(.help, Options.parse(arena.allocator(), &.{ "hay", "x", "--help" }).command);
+    const tall: Options = .parse(arena.allocator(), &.{ "hay", "--picker", "--height=100%" });
     try std.testing.expectEqual(Terminal.Height{ .percent = 100 }, tall.height);
 }
 
 test "file search, matching and picker flags combine in any order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     for ([_][]const u8{ "-fzp", "-fpz", "-zfp", "-zpf", "-pfz", "-pzf" }) |group| {
-        const options: Options = .parse(&.{ "hay", group, "test", "--in", "src" });
+        const options: Options = .parse(arena.allocator(), &.{ "hay", group, "test", "-g", "src" });
         try std.testing.expect(options.paths_only);
         try std.testing.expectEqual(.fuzzy, options.matching.kind);
         try std.testing.expectEqual(.picker, options.command);
         try std.testing.expectEqualStrings("test", options.query.?);
-        try std.testing.expectEqualStrings("src", options.target.?);
+        try std.testing.expectEqualStrings("src", options.targets[0]);
     }
-    const printed: Options = .parse(&.{ "hay", "--files", "--in=-project", "-HIiz=x=y" });
+    const printed: Options = .parse(arena.allocator(), &.{ "hay", "--files", "--glob=-project", "-HIiz=x=y" });
     try std.testing.expect(printed.files.hidden and printed.files.no_ignore);
     try std.testing.expect(printed.paths_only and printed.matching.kind == .fuzzy and printed.matching.ignore_case);
     try std.testing.expectEqual(.print, printed.command);
     try std.testing.expectEqualStrings("x=y", printed.query.?);
-    try std.testing.expectEqualStrings("-project", printed.target.?);
+    try std.testing.expectEqualStrings("-project", printed.targets[0]);
 }
 
 test "short flags combine in any order around one value" {
-    const session: Options = .parse(&.{ "hay", "-jsm", "512", "-S", "2048" });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const session: Options = .parse(arena.allocator(), &.{ "hay", "-jsm", "512", "-S", "2048" });
     try std.testing.expect(session.json);
     try std.testing.expectEqual(.session, session.command);
     try std.testing.expectEqual(512, session.grep_memory.?);
     try std.testing.expectEqual(2048, session.max_file_size.?);
 
-    const picker: Options = .parse(&.{ "hay", "-pRr", "60%", "--", "git" });
+    const picker: Options = .parse(arena.allocator(), &.{ "hay", "-pRr", "60%", "--", "git" });
     try std.testing.expect(picker.matching.history);
     try std.testing.expectEqual(Terminal.Height{ .percent = 60 }, picker.height);
     try std.testing.expectEqualStrings("git", picker.query.?);
-    try std.testing.expectEqual(.version, Options.parse(&.{ "hay", "-V" }).command);
-    try std.testing.expectEqual(.help, Options.parse(&.{ "hay", "-fh" }).command);
+    try std.testing.expectEqual(.version, Options.parse(arena.allocator(), &.{ "hay", "-V" }).command);
+    try std.testing.expectEqual(.help, Options.parse(arena.allocator(), &.{ "hay", "-fh" }).command);
 }
 
 test {

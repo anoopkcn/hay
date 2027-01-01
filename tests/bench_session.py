@@ -70,7 +70,7 @@ def main():
     parser.add_argument("queries", nargs="+")
     parser.add_argument("--runs", type=int, default=15)
     args = parser.parse_args()
-    command = [args.hay.resolve(), "-zs", "--in", args.directory.resolve()]
+    command = [args.hay.resolve(), "-zs", "-g", args.directory.resolve()]
     queries = [q.encode() for q in args.queries]
     if len(set(queries)) != len(queries) or any(b"\n" in q or b"\r" in q for q in queries):
         parser.error("use distinct, single-line queries")

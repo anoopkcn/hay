@@ -4,7 +4,7 @@
 
 ```sh
 hay main
-hay main --in src
+hay main -g src
 hay -e '^pub fn '
 hay -p main
 hay -f main
@@ -49,11 +49,11 @@ The log search returned 28,166 lines.
 
 | Task | [ripgrep (`rg`)](https://github.com/BurntSushi/ripgrep) | `hay` |
 |---|---|---|
-| List files under `src/` | `rg --files src` | `hay -f --in src` |
-| Search file contents under `src/` | `rg -n 'fn main' src` | `hay 'fn main' --in src` |
+| List files under `src/` | `rg --files src` | `hay -f -g src` |
+| Search file contents under `src/` | `rg -n 'fn main' src` | `hay 'fn main' -g src` |
 | Print lines containing `main` from stdin, in order | `rg -F main` | `hay main` |
 | Rank fuzzy matches from stdin | No fuzzy ranking | `hay -z srcmain` |
-| Search with a regular expression | `rg 'fn [a-z]+' src` | `hay -e 'fn [a-z]+' --in src` |
+| Search with a regular expression | `rg 'fn [a-z]+' src` | `hay -e 'fn [a-z]+' -g src` |
 
 ## Install
 
@@ -112,20 +112,37 @@ Use `-f` to search paths, `-z` to rank fuzzy matches and `-p` to pick results in
 | Match a regular expression | `hay -e '^main'` | `hay -ep '^main'` |
 | Ignore case | `hay -i main` | `hay -ip main` |
 
-Use `--in` to search one file or a directory and its subdirectories. With `-f`, the path must be a directory. Omit the query to list files with `hay -f` or start with an empty prompt in the picker.
+Use `-g` to choose where to search. It takes a file, a folder or a glob. Omit the query to list files with `hay -f` or start with an empty prompt in the picker.
 
 ```sh
-hay main --in src
-hay main --in src/cli/main.zig
-hay -f main --in src
-hay -fzp --in ~/develop
+hay main -g src
+hay main -g src/cli/main.zig
+hay main -g '*.zig'
+hay main -g 'src/*.c' -g 'src/*.h'
+hay -f main -g src
+hay -fzp -g ~/develop
 ```
 
-When you print literal or regex matches with `--in file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread.
+| Value | Hay searches |
+|---|---|
+| `src` | The `src` folder and everything inside it. |
+| `src/main.zig` | Only that file. |
+| `'*.zig'` | All Zig files, in any folder. |
+| `'src/*.zig'` | All Zig files inside `src`, in any subfolder. |
+| `'*test*'` | All files with `test` anywhere in their path. |
+| `'**/main.*'` | Files such as `main.c` and `main.zig`, in any folder. |
+
+A glob is a pattern that contains `*`, `?` or `[...]`. It has to match the whole path below the current folder, or below the folder named before the first wildcard. `*` matches any text, including slashes. `?` matches one character, and `[0-9]` matches one character from a set. Quote a glob so that the shell does not expand it. The shell also does not expand `~` inside quotes, so write `~/develop/'*.zig'`. If a file or folder has exactly the name you typed, Hay searches it instead of reading the name as a glob.
+
+Repeat `-g` to search more than one place. Hay searches a file if any of the values selects it, so `-g src -g '*.md'` searches all of `src` and every Markdown file. When you combine values, they must share a folder tree, so `-g src -g ../lib` is an error. They also cannot go through symbolic links.
+
+Hay does not open files that no value selects. A file or folder you name is searched even if it is hidden or ignored. Files that a glob finds still follow the ignore rules, and hidden files need `-H`.
+
+When you print literal or regex matches from one file with `-g file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread.
 
 When printing literal or regex matches from a directory, Hay sends the first batch of results to standard output as soon as it is ready. Batches that arrive within a millisecond of each other can share a write. Workers check for waiting results before they read each file, so a match does not have to wait for the next one or for the search to end.
 
-When printing fuzzy matches with `-z --in`, Hay only indexes files that can contain a match. The picker and sessions keep files available for later queries.
+When printing fuzzy matches from files with `-z`, Hay only indexes files that can contain a match. The picker and sessions keep files available for later queries.
 
 On macOS, Hay starts with up to six workers when printing directory matches for a fuzzy query, a literal or a regex with a required literal. This reduces contention when opening many small files. Hay can bring in more readers for runs of large files. Setting `--threads` overrides this starting limit.
 
@@ -133,7 +150,7 @@ On Linux, Hay normally uses up to eight workers to print literal and regex match
 
 When you search file contents in a directory, or use `-z` on a single file, Hay skips files larger than 1 MiB by default. When you print matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
 
-If Hay cannot read a file you select with `--in`, it reports the error and exits with status 2. When searching a directory, Hay skips files and folders it cannot read and continues searching the others. When you print results, it reports how many it could not read on standard error. If it found no match, it then exits with status 2 instead of 1, because a match could be in a file it did not read.
+If Hay cannot read a single file you select with `-g`, it reports the error and exits with status 2. When searching a directory, Hay skips files and folders it cannot read and continues searching the others. When you print results, it reports how many it could not read on standard error. If it found no match, it then exits with status 2 instead of 1, because a match could be in a file it did not read.
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.
 
@@ -147,7 +164,7 @@ Your global Git ignore file only applies inside Git repositories. Hay uses the f
 
 Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.
 
-Hay searches piped or redirected lines without adding file names or locations. With no query it prints every input line. Use `--in .` to search the current directory even with piped input. The `--files` and `--session` options also select the filesystem.
+Hay searches piped or redirected lines without adding file names or locations. With no query it prints every input line. Use `-g .` to search the current directory even with piped input. The `--files` and `--session` options also select the filesystem.
 
 ```sh
 git ls-files | hay main
@@ -190,7 +207,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | Option | Meaning |
 |---|---|
 | `-f`, `--files` | Search file paths under the selected directory.<br>Omit the query to list all paths. |
-| `--in <path>` | Search inside a file or directory. |
+| `-g`, `--glob <path>` | Search a file, a folder or the files that match a glob such as `'*.zig'`.<br>You can repeat this option. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
 | `-I`, `--no-ignore` | Do not apply `.gitignore`, `.git/info/exclude`, `.ignore` or global Git ignore rules. |
 | `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
@@ -207,7 +224,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-h`, `--help` | Print the help. |
 | `-V`, `--version` | Print the version. |
 
-Combine short options in any order after one dash. For example, `hay -ip test` opens the picker with a case-insensitive query. Both `hay -i test --in src` and `hay --in=src -i test` print matches under `src/`.
+Combine short options in any order after one dash. For example, `hay -ip test` opens the picker with a case-insensitive query. Both `hay -i test -g src` and `hay --glob=src -i test` print matches under `src/`.
 
 Only one option in a group can take a value. Put the value after a space or an equals sign. To start a JSON session with a 512 MiB cache and a 2 MiB file limit, use `hay -sjm 512 -S 2097152`.
 
@@ -227,10 +244,10 @@ Each grep result includes up to 4096 bytes of the line in `text`. The `matches` 
 
 ### File sessions with a fixed list
 
-Start `hay --in ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.
+Start `hay -g ~/develop --session` and keep the process open. Hay scans the directory once, then searches the paths in memory. The default is the current directory. Each line on stdin is a new query.
 
 ```sh
-printf 'main\nREADME\n' | hay --in ~/develop --session
+printf 'main\nREADME\n' | hay -g ~/develop --session
 ```
 
 Hay replies in order. Each reply contains up to 128 paths, one per line without color, followed by a blank line. Fuzzy matches appear in ranked order. Literal and regex matches appear in discovery order. No matches produce just the blank line. An empty query returns the first 128 paths in discovery order. The query limits are the same as in the picker. An oversized query, a query containing a NUL byte or an invalid pattern produces an empty reply and a diagnostic on stderr. The next query still works.
@@ -241,7 +258,7 @@ This Lua example sends two queries to one job. Neovim can split a line across ca
 
 ```lua
 local paths, tail = {}, ""
-local job = vim.fn.jobstart({ "hay", "--in", vim.fn.expand("~/develop"), "--session" }, {
+local job = vim.fn.jobstart({ "hay", "-g", vim.fn.expand("~/develop"), "--session" }, {
   on_stdout = function(_, data)
     data[1] = tail .. data[1]
     tail = table.remove(data)

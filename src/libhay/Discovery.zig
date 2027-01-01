@@ -13,12 +13,33 @@ max_threads: usize = if (@import("builtin").os.tag == .macos) 6 else 12,
 max_file_size: ?usize = null,
 spare_threads: usize = 0,
 
+pub const Target = struct {
+    path: []const u8,
+    pattern: ?[]const u8 = null,
+
+    fn selects(target: Target, path: []const u8, directory: bool) bool {
+        const rest = below(path, target.path) orelse return false;
+        const pattern = target.pattern orelse return true;
+        return directory or Ignore.componentMatch(pattern, rest) or
+            (std.mem.startsWith(u8, pattern, "**/") and Ignore.componentMatch(pattern[3..], rest));
+    }
+};
+
+pub fn below(path: []const u8, folder: []const u8) ?[]const u8 {
+    if (folder.len == 0) return path;
+    if (!std.mem.startsWith(u8, path, folder)) return null;
+    const rest = path[folder.len..];
+    if (rest.len == 0 or folder[folder.len - 1] == '/') return rest;
+    return if (rest[0] == '/') rest[1..] else null;
+}
+
 pub const Options = struct {
     thread_limit: ?usize = null,
     canceled: ?*const std.atomic.Value(bool) = null,
     hidden: bool = false,
     no_ignore: bool = false,
     global_ignore: ?[]const u8 = null,
+    targets: []const Target = &.{},
     unreadable: ?*std.atomic.Value(usize) = null,
 
     pub fn countUnreadable(options: Options) void {
@@ -48,6 +69,13 @@ fn openDirectory(io: Io, path: []const u8, options: Options) !Discovery {
         .prefix = if (std.mem.eql(u8, trimmed, ".")) "" else if (trimmed.len == 0) "/" else trimmed,
         .options = options,
     };
+}
+
+fn choose(targets: []const Target, path: []const u8, directory: bool) enum { skip, search, named } {
+    if (targets.len == 0) return .search;
+    for (targets) |target| if (below(target.path, path) != null) return .named;
+    for (targets) |target| if (target.selects(path, directory)) return .search;
+    return .skip;
 }
 
 const Job = struct {
@@ -159,7 +187,7 @@ const Worker = struct {
                     if (std.mem.eql(u8, name, ".git")) found.repository = true;
                     if (std.mem.eql(u8, name, ".gitignore")) found.gitignore = true;
                     if (std.mem.eql(u8, name, ".ignore")) found.ignore = true;
-                    if (!options.hidden) continue;
+                    if (!options.hidden and options.targets.len == 0) continue;
                 }
                 if (std.mem.findScalar(u8, name, '\n') != null) continue;
                 const kind = if (entry.kind == .unknown)
@@ -354,7 +382,9 @@ fn Workers(comptime Sink: type) type {
                     w.path.items.len = base;
                     try w.path.appendSlice(pool.gpa, name);
                     const path = w.path.items;
-                    if (rules.excludes(path, name, entry.directory)) continue;
+                    const choice = choose(options.targets, path[pool.root_len..], entry.directory);
+                    if (choice == .skip) continue;
+                    if (choice == .search and ((name[0] == '.' and !options.hidden) or rules.excludes(path, name, entry.directory))) continue;
                     if (entry.directory) {
                         try pool.push(local.id, .{ .path = path, .rules = rules });
                         pool.wake();

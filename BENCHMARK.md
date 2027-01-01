@@ -214,11 +214,11 @@ For a one-time fuzzy search, Hay now checks whether the file contains a match be
 
 These are medians of 61 warm runs per build. We alternated the order of the three builds and checked their output and exit status. We built 0.14.0 and 0.15.0 from their release tags with the same Zig version and build options as 0.15.1.
 
-We piped the first 1 MiB or 4 MiB of `log.txt` through `cat` and included its time. The 1 MiB test used the [log regex](#logs) and the 4 MiB test used `[a-z]+=[0-9]{7}`. The fuzzy searches used `hay -z --in log.txt -S 50347177 NEEDLE_A` and the same command with `NEEDLE_B`.
+We piped the first 1 MiB or 4 MiB of `log.txt` through `cat` and included its time. The 1 MiB test used the [log regex](#logs) and the 4 MiB test used `[a-z]+=[0-9]{7}`. The fuzzy searches used `hay -z -g log.txt -S 50347177 NEEDLE_A` and the same command with `NEEDLE_B`.
 
 ## Hay editor sessions
 
-A session keeps one process open across queries. These tests ran `hay -HI --in DIR -sj -m MIB` with literal grep requests. Times include pipe traffic and JSON decoding. The first request includes startup and discovery.
+A session keeps one process open across queries. These tests ran `hay -HI -g DIR -sj -m MIB` with literal grep requests. Times include pipe traffic and JSON decoding. The first request includes startup and discovery.
 
 ### Cache budget
 
@@ -408,13 +408,13 @@ pattern='svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}'
 hay -e "$pattern" < log.txt
 rg --no-config "$pattern" < log.txt
 
-hay --in logs -e "$pattern"
+hay -g logs -e "$pattern"
 rg --no-config --no-heading --column -Hn "$pattern" logs
 
-hay -HI --in kernel PM_RESUME
+hay -HI -g kernel PM_RESUME
 rg --no-config --no-unicode --encoding=none --color=never -uuu --no-heading --column -Hn -F PM_RESUME kernel
 
-hay -fHI --in kernel -e '\.h$'
+hay -fHI -g kernel -e '\.h$'
 fd -t f -HI -s --color=never '\.h$' kernel
 
 hay -z main < paths.txt

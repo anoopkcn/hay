@@ -47,7 +47,7 @@ def measure(child, command):
 
 def compare(child, options, tree, kind, pattern):
     commands = [
-        [options.hay, "-HI", "--in", tree, *([] if kind == "F" else ["-e"]), pattern],
+        [options.hay, "-HI", "-g", tree, *([] if kind == "F" else ["-e"]), pattern],
         [options.rg, "--no-config", "--no-unicode", "--encoding=none", "--color=never",
          "-uuu", "--no-heading", "--column", "-Hn", *(["-F"] if kind == "F" else []), pattern, tree],
         f"s{kind}{pattern}\n".encode(),

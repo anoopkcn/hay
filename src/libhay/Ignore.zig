@@ -182,7 +182,7 @@ fn pathMatch(pattern: []const u8, path: []const u8) bool {
     }
 }
 
-fn componentMatch(pattern: []const u8, name: []const u8) bool {
+pub fn componentMatch(pattern: []const u8, name: []const u8) bool {
     var p: usize = 0;
     var n: usize = 0;
     var star: ?usize = null;

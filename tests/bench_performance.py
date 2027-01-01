@@ -59,7 +59,7 @@ def measure(options, name, args, source=Path("/dev/null"), pipe=False):
 
 
 def session(binary, path, budget, queries, pause):
-    command = [binary, "-sj", "--in", path, "-S", str(path.stat().st_size), "-m", str(budget)]
+    command = [binary, "-sj", "-g", path, "-S", str(path.stat().st_size), "-m", str(budget)]
     times = []
     replies = []
     start = perf_counter_ns()
@@ -141,15 +141,15 @@ def main():
             repeated = Path(root, "repeated")
             repeated.write_bytes((b"a" * 99 + b"\n") * 140000 + b"aaaaaaaaZaaaaaaa")
             del data
-            measure(options, "repeated endpoints", ["--in", repeated, "aaaaaaaZaaaaaaa"])
+            measure(options, "repeated endpoints", ["-g", repeated, "aaaaaaaZaaaaaaa"])
             for label, path in (("ASCII", options.log), ("UTF-8", mixed), ("CRLF", crlf)):
-                args = ["--in", path, "NEEDLE_A"]
+                args = ["-g", path, "NEEDLE_A"]
                 measure(options, f"{label} literal", args)
                 measure(options, f"{label} literal one thread", ["--threads", "1", *args])
                 measure(options, f"{label} fuzzy", ["-z", "-S", str(path.stat().st_size), *args])
-            measure(options, "dense file fuzzy", ["-z", "--in", options.log, "-S", str(options.log.stat().st_size), "level"])
-            measure(options, "file fuzzy miss", ["-z", "--in", options.log, "-S", str(options.log.stat().st_size), "NEEDLE_B"])
-            measure(options, "file regex", ["-e", "--in", options.log, regex])
+            measure(options, "dense file fuzzy", ["-z", "-g", options.log, "-S", str(options.log.stat().st_size), "level"])
+            measure(options, "file fuzzy miss", ["-z", "-g", options.log, "-S", str(options.log.stat().st_size), "NEEDLE_B"])
+            measure(options, "file regex", ["-e", "-g", options.log, regex])
             measure(options, "redirected regex", ["-e", regex], options.log)
             measure(options, "redirected fuzzy", ["-z", "main"], options.paths)
     with tempfile.TemporaryDirectory() as root:
