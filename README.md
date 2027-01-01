@@ -139,7 +139,11 @@ When searching files, Hay treats LF and CRLF as line endings. A lone carriage re
 
 Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. Hay treats a file with a NUL byte as binary and skips it, which includes most UTF-16 text. JSON sessions only search files that are valid UTF-8.
 
-In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules. Use `-I` to skip those rules and `.gitignore` files.
+When searching a directory, Hay skips the files excluded by `.gitignore` files, the repository's `.git/info/exclude`, your global Git ignore file and `.ignore` files. Use `-I` to turn all of these rules off. In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules.
+
+An `.ignore` file uses the same syntax as `.gitignore`. It also works outside Git repositories, and its rules override all the Git rules. For example, the line `!build/` in an `.ignore` file makes Hay search a `build` folder that Git ignores.
+
+Your global Git ignore file only applies inside Git repositories. Hay uses the file that `core.excludesFile` names in `~/.gitconfig` or `~/.config/git/config`, and `~/.config/git/ignore` if neither sets it. If `XDG_CONFIG_HOME` is set, Hay looks in its `git` folder instead of `~/.config/git`. Hay does not look for `core.excludesFile` in a repository's own configuration, the system configuration or included files.
 
 Quote a query that contains spaces. Put `--` before a query that starts with a dash, as in `hay -- -v`.
 
@@ -188,7 +192,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `-f`, `--files` | Search file paths under the selected directory.<br>Omit the query to list all paths. |
 | `--in <path>` | Search inside a file or directory. |
 | `-H`, `--hidden` | Include hidden files and directories in file searches. |
-| `-I`, `--no-ignore` | Skip `.gitignore` and `.git/info/exclude` rules. |
+| `-I`, `--no-ignore` | Do not apply `.gitignore`, `.git/info/exclude`, `.ignore` or global Git ignore rules. |
 | `-i`, `--ignore-case` | Ignore ASCII case in any matching mode. |
 | `-z`, `--fuzzy` | Rank fuzzy matches by score. |
 | `-e`, `--regex` | Match a regular expression in input order.<br>You cannot combine this with `-z`. |

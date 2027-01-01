@@ -22,6 +22,7 @@ import unittest
 
 
 hay = Path(sys.argv.pop(1)).resolve()
+os.environ.update(HOME=os.devnull, XDG_CONFIG_HOME=os.devnull)
 
 
 def attach_terminal():
@@ -1358,6 +1359,79 @@ class Cli(unittest.TestCase):
             for arg in (".", "sub"):
                 out = subprocess.check_output([hay, "--in", arg, "--files"], cwd=root, timeout=5)
                 self.assertCountEqual(out.decode().splitlines(), expected)
+
+    def test_global_ignore_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp, "home")
+            root = Path(tmp, "work")
+            repo = root / "repo"
+            (home / ".config/git").mkdir(parents=True)
+            (home / "xdg/git").mkdir(parents=True)
+            (repo / ".git/info").mkdir(parents=True)
+            (repo / "sub").mkdir()
+            names = ["one", "two", "three", "sub/one", "sub/two", "sub/three"]
+            for name in names:
+                (repo / name).write_text("needle\n")
+            (root / "one").write_text("needle\n")
+
+            def check(expected, *args, cwd=repo, **env):
+                with self.subTest(args=args, env=env, expected=expected):
+                    env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": "", **env}
+                    out = subprocess.check_output([hay, "-f", *args], cwd=cwd, env=env, timeout=5, text=True)
+                    self.assertCountEqual(out.split(), expected)
+
+            check(names)
+            (home / "rules").write_text("/one\n")
+            (home / ".config/git/ignore").symlink_to(home / "rules")
+            check(names[1:])
+            check(["one", *("repo/" + name for name in names[1:])], cwd=root)
+            check(["sub/one", "sub/two", "sub/three"], "--in", "sub")
+            check(names, "-I")
+            check(names, HOME="")
+            (home / "xdg/git/ignore").write_text("two\n")
+            check(["one", "three", "sub/one", "sub/three"], XDG_CONFIG_HOME=str(home / "xdg"))
+            (repo / ".git/info/exclude").write_text("!/one\n")
+            check(names)
+            (repo / ".git/info/exclude").unlink()
+            (repo / ".gitignore").write_text("!one\n")
+            check(names)
+            (repo / ".gitignore").unlink()
+            (home / ".config/git/config").write_text("[core]\nexcludesFile = ~/other rules\n")
+            (home / "other rules").write_text("three\n")
+            check(["one", "two", "sub/one", "sub/two"])
+            env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": ""}
+            out = subprocess.check_output([hay, "--in", ".", "needle"], cwd=repo, env=env, timeout=5, text=True)
+            self.assertCountEqual([line.split(":")[0] for line in out.splitlines()], ["one", "two", "sub/one", "sub/two"])
+            (home / ".gitconfig").write_text("[core]\nexcludesFile =\n")
+            check(names)
+
+    def test_ignore_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub/deep").mkdir(parents=True)
+            names = [folder + name for folder in ("", "sub/", "sub/deep/") for name in ("one", "two", "three")]
+            for name in names:
+                (root / name).touch()
+            (root / "rules").write_text("one\n")
+            (root / ".ignore").symlink_to("rules")
+            (root / "sub/.ignore").write_text("!one\n/two\n")
+
+            def check(expected, *args):
+                with self.subTest(args=args, expected=expected):
+                    out = subprocess.check_output([hay, "-f", *args], cwd=root, timeout=5, text=True)
+                    self.assertCountEqual(out.split(), expected)
+
+            kept = [name for name in names if name not in ("one", "sub/two")]
+            check([*kept, "rules"])
+            check([name for name in kept if name.startswith("sub/deep/")], "--in", "sub/deep")
+            check([*names, "rules"], "-I")
+            (root / "sub/.git").mkdir()
+            (root / "sub/.gitignore").write_text("one\n")
+            (root / "sub/deep/.gitignore").write_text("three\n!two\n")
+            kept.remove("sub/deep/three")
+            check([*kept, "rules"])
+            check([name for name in kept if name.startswith("sub/")], "--in", "sub")
+            check([name for name in kept if name.startswith("sub/deep/")], "--in", "sub/deep")
 
     def test_linked_worktree_excludes(self):
         with tempfile.TemporaryDirectory() as tmp:

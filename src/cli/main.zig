@@ -18,6 +18,7 @@ const Interface = @import("Interface.zig");
 const Prompt = @import("Prompt.zig");
 const Terminal = @import("Terminal.zig");
 const runtime = @import("runtime.zig");
+const git_config = @import("git_config.zig");
 const threads = hay.threads;
 const version = @import("build_options").version;
 
@@ -334,6 +335,8 @@ fn run(process: runtime.Process) !void {
     var skipped: Skipped = .{};
     options.files.unreadable = &skipped.unreadable;
     try options.selectInput(io, args.len == 1);
+    if (options.target != null and !options.files.no_ignore)
+        options.files.global_ignore = try git_config.globalIgnorePath(arena.allocator(), io, process.environ);
     const files = try options.openFiles(io);
     search(process, options, files, &skipped) catch |err| {
         const source = files orelse return err;
@@ -1120,6 +1123,7 @@ test {
     _ = Interface;
     _ = Terminal;
     _ = threads;
+    _ = git_config;
     _ = @import("input.zig");
     _ = @import("Prompt.zig");
     _ = @import("width.zig");

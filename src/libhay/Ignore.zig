@@ -9,7 +9,36 @@ parent: ?*const Ignore,
 base: usize,
 rules: []const Rule,
 
-const Rule = struct {
+pub const Rules = struct {
+    ignore: ?*const Ignore = null,
+    git: ?*const Ignore = null,
+
+    pub const Files = struct { repository: bool, gitignore: bool, ignore: bool };
+
+    pub fn enter(rules: Rules, arena: Allocator, io: Io, dir: Io.Dir, base: usize, global: []const Rule, files: Files) !Rules {
+        var inner = rules;
+        if (files.repository) {
+            if (openRepository(io, dir)) |git| {
+                defer git.close(io);
+                inner.git = try scope(arena, global, base, inner.git);
+                inner.git = try excludeFile(arena, io, git, base, inner.git);
+            }
+        }
+        if (files.gitignore) inner.git = try scope(arena, try read(arena, io, dir, ".gitignore", false), base, inner.git);
+        if (files.ignore) inner.ignore = try scope(arena, try read(arena, io, dir, ".ignore", true), base, inner.ignore);
+        return inner;
+    }
+
+    pub fn excludes(rules: Rules, path: []const u8, name: []const u8, directory: bool) bool {
+        for ([_]?*const Ignore{ rules.ignore, rules.git }) |chain| {
+            const first = chain orelse continue;
+            if (first.verdict(path, name, directory)) |excluded| return excluded;
+        }
+        return false;
+    }
+};
+
+pub const Rule = struct {
     pattern: []const u8,
     negated: bool,
     directory: bool,
@@ -56,10 +85,6 @@ const Rule = struct {
     }
 };
 
-pub fn load(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
-    return readRules(arena, io, dir, ".gitignore", base, parent);
-}
-
 fn linkedDirectory(io: Io, dir: Io.Dir, name: []const u8, comptime prefix: []const u8) ?Io.Dir {
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
     var buf: [prefix.len + Io.Dir.max_path_bytes + "\r\n".len]u8 = undefined;
@@ -73,23 +98,25 @@ fn linkedDirectory(io: Io, dir: Io.Dir, name: []const u8, comptime prefix: []con
     return dir.openDir(io, path, .{ .follow_symlinks = false }) catch null;
 }
 
-pub fn excludeFile(arena: Allocator, io: Io, dir: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
-    const git = dir.openDir(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.NotDir => linkedDirectory(io, dir, ".git", "gitdir: ") orelse return parent,
-        else => return parent,
+fn openRepository(io: Io, dir: Io.Dir) ?Io.Dir {
+    return dir.openDir(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.NotDir => linkedDirectory(io, dir, ".git", "gitdir: "),
+        else => null,
     };
-    defer git.close(io);
+}
+
+fn excludeFile(arena: Allocator, io: Io, git: Io.Dir, base: usize, parent: ?*const Ignore) !?*const Ignore {
     const common = linkedDirectory(io, git, "commondir", "");
     defer if (common) |d| d.close(io);
     const info = (common orelse git).openDir(io, "info", .{ .follow_symlinks = false }) catch return parent;
     defer info.close(io);
-    return readRules(arena, io, info, "exclude", base, parent);
+    return scope(arena, try read(arena, io, info, "exclude", false), base, parent);
 }
 
-fn readRules(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, base: usize, parent: ?*const Ignore) !?*const Ignore {
-    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch return parent;
-    if (stat.kind != .file or stat.size == 0) return parent;
-    const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch return parent;
+pub fn read(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, follow_symlinks: bool) ![]const Rule {
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = follow_symlinks }) catch return &.{};
+    if (stat.kind != .file or stat.size == 0) return &.{};
+    const file = dir.openFile(io, name, .{ .follow_symlinks = follow_symlinks }) catch return &.{};
     defer file.close(io);
     var reader = file.reader(io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(16 << 20)) catch |err| switch (err) {
@@ -102,15 +129,19 @@ fn readRules(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, base: usiz
     while (lines.next()) |line| {
         if (Rule.parse(line)) |rule| try rules.append(arena, rule);
     }
-    if (rules.items.len == 0) return parent;
-    const scope = try arena.create(Ignore);
-    scope.* = .{ .parent = parent, .base = base, .rules = rules.items };
-    return scope;
+    return rules.items;
 }
 
-pub fn excludes(self: *const Ignore, path: []const u8, name: []const u8, directory: bool) bool {
-    var scope: ?*const Ignore = self;
-    while (scope) |current| : (scope = current.parent) {
+fn scope(arena: Allocator, rules: []const Rule, base: usize, parent: ?*const Ignore) !?*const Ignore {
+    if (rules.len == 0) return parent;
+    const inner = try arena.create(Ignore);
+    inner.* = .{ .parent = parent, .base = base, .rules = rules };
+    return inner;
+}
+
+fn verdict(self: *const Ignore, path: []const u8, name: []const u8, directory: bool) ?bool {
+    var next: ?*const Ignore = self;
+    while (next) |current| : (next = current.parent) {
         var i = current.rules.len;
         while (i != 0) {
             i -= 1;
@@ -119,7 +150,7 @@ pub fn excludes(self: *const Ignore, path: []const u8, name: []const u8, directo
             if (rule.matches(if (rule.anchored) path[current.base..] else name)) return !rule.negated;
         }
     }
-    return false;
+    return null;
 }
 
 fn pathMatch(pattern: []const u8, path: []const u8) bool {

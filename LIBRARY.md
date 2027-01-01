@@ -36,7 +36,7 @@ defer lines.deinit();
 
 The engine borrows a thread-safe allocator and `std.Io`. It owns no resources. Omit `threads` for automatic worker selection or pass a positive cap per search. A cap of one runs serially. Separate searches can run at the same time. The engine does not read terminal settings or install signal handlers.
 
-Both methods accept a directory or a single file. Paths are relative to the process working directory unless absolute. The default root is the current directory. `findFiles` matches the returned path. `grep` returns one hit per matching line, strips CR from CRLF and skips binary or invalid UTF-8 files. Both skip hidden and ignored entries by default. Set `hidden` or `no_ignore` to include them. Unreadable entries in a tree are skipped. Opening a missing root fails.
+Both methods accept a directory or a single file. Paths are relative to the process working directory unless absolute. The default root is the current directory. `findFiles` matches the returned path. `grep` returns one hit per matching line, strips CR from CRLF and skips binary or invalid UTF-8 files. Both skip hidden and ignored entries by default. Set `hidden` or `no_ignore` to include them. Ignore rules come from `.gitignore`, `.git/info/exclude` and `.ignore` files. The library does not read the user's global Git ignore file. Unreadable entries in a tree are skipped. Opening a missing root fails.
 
 Grep skips files larger than 1 MiB by default, except for literal and regex searches of a single file. Set `max_file_size` in bytes to override the size limit. Literal and regex searches deliver lines in file order. Discovery order across files can vary. Fuzzy searches rank by score. Ties across files can vary.
 

@@ -18,6 +18,7 @@ pub const Options = struct {
     canceled: ?*const std.atomic.Value(bool) = null,
     hidden: bool = false,
     no_ignore: bool = false,
+    global_ignore: ?[]const u8 = null,
     unreadable: ?*std.atomic.Value(usize) = null,
 
     pub fn countUnreadable(options: Options) void {
@@ -51,28 +52,34 @@ fn openDirectory(io: Io, path: []const u8, options: Options) !Discovery {
 
 const Job = struct {
     path: []const u8,
-    ignore: ?*const Ignore = null,
+    rules: Ignore.Rules = .{},
     files: bool = false,
 };
 
-fn ancestors(io: Io, arena: Allocator, path: []const u8) !?*const Ignore {
-    var current = path;
+fn ancestors(io: Io, arena: Allocator, path: []const u8, global: []const Ignore.Rule) !Ignore.Rules {
     var parents: std.ArrayList([]const u8) = .empty;
-    while (true) {
-        const git = try std.fs.path.join(arena, &.{ current, ".git" });
-        if (Io.Dir.cwd().access(io, git, .{})) |_| break else |_| {}
-        current = std.fs.path.dirname(current) orelse return null;
-        try parents.append(arena, current);
+    var repository: ?usize = null;
+    var next: ?[]const u8 = path;
+    while (next) |current| : (next = std.fs.path.dirname(current)) {
+        if (repository == null) {
+            const git = try std.fs.path.join(arena, &.{ current, ".git" });
+            if (Io.Dir.cwd().access(io, git, .{})) |_| repository = current.len else |_| {}
+        }
+        if (current.len != path.len) try parents.append(arena, current);
     }
-    var ignore: ?*const Ignore = null;
+    const top = repository orelse std.math.maxInt(usize);
+    var rules: Ignore.Rules = .{};
     while (parents.pop()) |parent| {
         const dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch continue;
         defer dir.close(io);
         const base = if (parent.len == 1) 1 else parent.len + 1;
-        if (parent.len == current.len) ignore = try Ignore.excludeFile(arena, io, dir, base, ignore);
-        ignore = try Ignore.load(arena, io, dir, base, ignore);
+        rules = try rules.enter(arena, io, dir, base, global, .{
+            .repository = parent.len == top,
+            .gitignore = parent.len >= top,
+            .ignore = true,
+        });
     }
-    return ignore;
+    return rules;
 }
 
 pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
@@ -83,7 +90,11 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const len = if (source.options.no_ignore) 0 else dir.realPath(io, &buf) catch 0;
     const root = std.mem.trimEnd(u8, buf[0..len], "/");
-    const ignore = if (root.len != 0) try ancestors(io, arena.allocator(), root) else null;
+    const global = if (source.options.global_ignore) |path|
+        try Ignore.read(arena.allocator(), io, Io.Dir.cwd(), path, true)
+    else
+        &.{};
+    const rules: Ignore.Rules = if (root.len != 0) try ancestors(io, arena.allocator(), root, global) else .{};
     const Pool = Workers(@TypeOf(sink));
     const capacity = threads.count(source.options.thread_limit, source.max_threads + source.spare_threads);
     const queues = try gpa.alloc(Queue, capacity);
@@ -100,12 +111,13 @@ pub fn walk(source: Discovery, gpa: Allocator, io: Io, sink: anytype) !void {
         .gpa = gpa,
         .arena = arena.allocator(),
         .source = source,
+        .global = global,
         .root_len = root.len + 1,
         .sink = sink,
         .queues = queues,
         .limit = .init(@min(capacity, source.max_threads)),
     };
-    try pool.push(0, .{ .path = root, .ignore = ignore });
+    try pool.push(0, .{ .path = root, .rules = rules });
     pool.run(0);
     try pool.group.await(io);
     if (pool.failure) |err| return err;
@@ -131,14 +143,11 @@ const Worker = struct {
         w.matches.deinit(gpa);
     }
 
-    const RuleFiles = struct { git: bool, ignore: bool };
-
-    fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, bulk: *DarwinEntries, options: Options) !RuleFiles {
+    fn readBatch(w: *Worker, gpa: Allocator, io: Io, reader: *Io.Dir.Reader, bulk: *DarwinEntries, options: Options) !Ignore.Rules.Files {
         var entries: [128]Io.Dir.Entry = undefined;
         w.names.clearRetainingCapacity();
         w.entries.clearRetainingCapacity();
-        var has_ignore = false;
-        var has_git = false;
+        var found: Ignore.Rules.Files = .{ .repository = false, .gitignore = false, .ignore = false };
         while (reader.state != .finished and w.entries.items.len < 512) {
             const n = if (@import("builtin").os.tag == .macos)
                 try bulk.read(io, reader, &entries)
@@ -147,8 +156,9 @@ const Worker = struct {
             for (entries[0..n]) |entry| {
                 const name = entry.name;
                 if (name[0] == '.') {
-                    if (std.mem.eql(u8, name, ".gitignore")) has_ignore = true;
-                    if (std.mem.eql(u8, name, ".git")) has_git = true;
+                    if (std.mem.eql(u8, name, ".git")) found.repository = true;
+                    if (std.mem.eql(u8, name, ".gitignore")) found.gitignore = true;
+                    if (std.mem.eql(u8, name, ".ignore")) found.ignore = true;
                     if (!options.hidden) continue;
                 }
                 if (std.mem.findScalar(u8, name, '\n') != null) continue;
@@ -161,8 +171,7 @@ const Worker = struct {
                 try w.entries.append(gpa, .{ .end = w.names.items.len, .directory = kind == .directory });
             }
         }
-        const more = reader.state != .finished;
-        return .{ .git = has_git or more, .ignore = has_ignore or more };
+        return if (reader.state == .finished) found else .{ .repository = true, .gitignore = true, .ignore = true };
     }
 };
 
@@ -189,6 +198,7 @@ fn Workers(comptime Sink: type) type {
         gpa: Allocator,
         arena: Allocator,
         source: Discovery,
+        global: []const Ignore.Rule,
         root_len: usize,
         sink: Sink,
         queues: []Queue,
@@ -298,7 +308,7 @@ fn Workers(comptime Sink: type) type {
             const queue = &pool.queues[id];
             queue.mutex.lockUncancelable(pool.io);
             defer queue.mutex.unlock(pool.io);
-            try queue.jobs.pushBack(pool.gpa, .{ .path = copy, .ignore = job.ignore, .files = job.files });
+            try queue.jobs.pushBack(pool.gpa, .{ .path = copy, .rules = job.rules, .files = job.files });
             _ = pool.pending.fetchAdd(1, .seq_cst);
         }
 
@@ -329,13 +339,12 @@ fn Workers(comptime Sink: type) type {
             var reader: Io.Dir.Reader = .init(dir, &buf);
             reader.state = .reading;
             var bulk: DarwinEntries = .{ .limit = pool.source.max_file_size };
-            var ignore = job.ignore;
+            var rules = job.rules;
             var first = true;
             while (reader.state != .finished) {
                 const found = try w.readBatch(pool.gpa, pool.io, &reader, &bulk, options);
                 if (first and !options.no_ignore) {
-                    if (found.git) ignore = try Ignore.excludeFile(pool.arena, pool.io, dir, base, ignore);
-                    if (found.ignore) ignore = try Ignore.load(pool.arena, pool.io, dir, base, ignore);
+                    rules = try rules.enter(pool.arena, pool.io, dir, base, pool.global, found);
                     first = false;
                 }
                 var start: usize = 0;
@@ -345,11 +354,9 @@ fn Workers(comptime Sink: type) type {
                     w.path.items.len = base;
                     try w.path.appendSlice(pool.gpa, name);
                     const path = w.path.items;
-                    if (ignore) |rules| {
-                        if (rules.excludes(path, name, entry.directory)) continue;
-                    }
+                    if (rules.excludes(path, name, entry.directory)) continue;
                     if (entry.directory) {
-                        try pool.push(local.id, .{ .path = path, .ignore = ignore });
+                        try pool.push(local.id, .{ .path = path, .rules = rules });
                         pool.wake();
                         continue;
                     }
