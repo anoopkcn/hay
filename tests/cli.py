@@ -1915,19 +1915,45 @@ class Cli(unittest.TestCase):
                         self.assertEqual(sum(map(len, groups.values())), len(result.stdout))
                         self.assertTrue(groups == {f"logs/{name}": rows for name, rows in zip(files, expected) if rows})
 
-    def test_directory_search_survives_a_growing_log(self):
+    def test_directory_search_keeps_matches_of_medium_files_together(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp, "log")
-            path.write_bytes(b"first needle\n" + b"other line\n" * (17 << 17))
-            self.assertGreater(path.stat().st_size, 16 << 20)
-            grow = "import sys\nwhile True: sys.stdout.write('more\\n'); sys.stdout.flush()"
-            with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
-                try:
-                    for args in ([], ["--threads", "1"]) * 5:
-                        result = subprocess.run([hay, *args, "needle", "-g", "."], cwd=tmp, capture_output=True, timeout=20)
-                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"log:1:7:first needle\n", b""))
-                finally:
-                    writer.kill()
+            root = Path(tmp)
+            filler = b"some other line\n" * 100000
+            files = {f"rare{i}": b"needle\n" + filler + b"caf\xc3\xa9 needle\r\n" for i in range(12)}
+            files |= {f"common{i}": b"".join(b"%06d needle %s\n" % (n, b"x" * 40) for n in range(110000)) for i in range(3)}
+            files |= {"latin1": b"\xe9 needle\n" + filler, "late": b"needle\n" + filler + b"\0", "early": b"needle\0" + filler}
+            files |= {f"small{i}": b"needle\n" for i in range(40)}
+            for name, data in files.items():
+                (root / name).write_bytes(data)
+            expected = {}
+            for name, data in files.items():
+                rows = [b"%s:%d:%d:%s\n" % (name.encode(), n, line.find(b"needle") + 1, line.removesuffix(b"\r"))
+                        for n, line in enumerate(data.split(b"\n"), 1) if b"needle" in line]
+                if b"\0" not in data:
+                    expected[name] = b"".join(rows)
+            for threads in ([], ["--threads", "1"], ["--threads", "4"], ["--threads", "12"]) * 3:
+                with self.subTest(threads=threads):
+                    result = subprocess.run([hay, *threads, "needle", "-g", "."], cwd=root, capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stderr), (0, b""))
+                    groups = [(name.decode(), b"".join(rows)) for name, rows in
+                              groupby(result.stdout.splitlines(keepends=True), lambda row: row.split(b":", 1)[0])]
+                    self.assertEqual(sorted(name for name, _ in groups), sorted(expected))
+                    self.assertTrue(dict(groups) == expected)
+
+    def test_directory_search_survives_a_growing_log(self):
+        grow = "import sys\nwhile True: sys.stdout.write('more\\n'); sys.stdout.flush()"
+        for size in (2 << 20, 17 << 20):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, "log")
+                path.write_bytes(b"first needle\n" + b"other line\n" * (size // 11 + 1))
+                self.assertGreater(path.stat().st_size, size)
+                with path.open("ab") as log, subprocess.Popen([sys.executable, "-c", grow], stdout=log) as writer:
+                    try:
+                        for args in ([], ["--threads", "1"]) * 5:
+                            result = subprocess.run([hay, *args, "needle", "-g", "."], cwd=tmp, capture_output=True, timeout=20)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"log:1:7:first needle\n", b""))
+                    finally:
+                        writer.kill()
 
     def test_sparse_file_search_mixes_saved_rows_and_dense_pieces(self):
         piece = 256 << 10

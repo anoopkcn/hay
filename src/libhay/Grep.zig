@@ -409,6 +409,7 @@ fn Readers(comptime Sink: type) type {
         const filtering = Consumer != Grep and !scoring;
         const State = if (scoring or filtering) Consumer.State else void;
         const split_size = 16 << 20;
+        const piecewise_size = if (filtering and Consumer.buffered) 1 << 20 else split_size;
 
         gpa: Allocator,
         io: Io,
@@ -503,6 +504,7 @@ fn Readers(comptime Sink: type) type {
             indexing: std.atomic.Value(usize) = .init(1),
             ready: Io.Event = .unset,
             unread: std.atomic.Value(bool) = .init(false),
+            failure: ?anyerror = null,
 
             fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan) !void {
                 const len = stamp.size;
@@ -536,10 +538,15 @@ fn Readers(comptime Sink: type) type {
                 }
                 p.work(worker);
                 try group.await(pool.io);
-                const err = pool.failure orelse return;
+                const err = p.failure orelse return;
                 if (pool.source.tree.dir == null or !p.unread.load(.monotonic)) return err;
-                pool.failure = null;
                 return if (err == error.FileChanged) pool.readWhole(worker, file, path, len) else pool.readFailed(err);
+            }
+
+            fn fail(p: *Pieces, err: anyerror) void {
+                p.pool.mutex.lockUncancelable(p.pool.io);
+                defer p.pool.mutex.unlock(p.pool.io);
+                p.failure = err;
             }
 
             fn readRange(p: *Pieces, worker: *Worker, start: usize, end: usize) ![]u8 {
@@ -556,7 +563,12 @@ fn Readers(comptime Sink: type) type {
                 p.finishIndex();
                 p.ready.waitUncancelable(p.pool.io);
                 if (p.stopped.load(.monotonic)) return worker.state.output.clearRetainingCapacity();
-                p.pool.sink.flush(&worker.state) catch |err| return p.pool.fail(err);
+                worker.state.keep_lock = p.hold;
+                defer {
+                    worker.state.keep_lock = false;
+                    p.pool.sink.unlock(&worker.state);
+                }
+                p.pool.sink.flush(&worker.state) catch |err| return p.fail(err);
                 p.process(worker, filter);
             }
 
@@ -570,7 +582,7 @@ fn Readers(comptime Sink: type) type {
                     if (i >= p.items.len) return;
                     visit(p, worker, i) catch |err| {
                         p.stopped.store(true, .monotonic);
-                        return p.pool.fail(err);
+                        return p.fail(err);
                     };
                 }
             }
@@ -582,7 +594,7 @@ fn Readers(comptime Sink: type) type {
                 p.checkStamp() catch |err| {
                     p.unread.store(true, .monotonic);
                     p.stopped.store(true, .monotonic);
-                    return p.pool.fail(err);
+                    return p.fail(err);
                 };
                 var lines: usize = 0;
                 var used: usize = 0;
@@ -1150,9 +1162,7 @@ fn Readers(comptime Sink: type) type {
             return .{ .handle = handle, .flags = .{ .nonblocking = true } };
         }
 
-        fn setAside(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8) !void {
-            const head = worker.readRange(pool, file, 0, probe_size) catch |err| return pool.readFailed(err);
-            if (isBinary(head)) return;
+        fn setAside(pool: *Pool, path: []const u8) !void {
             const copy = try pool.gpa.dupe(u8, path);
             errdefer pool.gpa.free(copy);
             pool.mutex.lockUncancelable(pool.io);
@@ -1216,12 +1226,17 @@ fn Readers(comptime Sink: type) type {
             if (!filtering and !score and !cacheable) return;
             if (os == .macos and (filtering or Sink == *Grep))
                 worker.files_for_expansion = if (stat.size >= 128 << 10) worker.files_for_expansion + 1 else 0;
+            if (os == .linux and filtering) worker.files_for_expansion +|= 1;
             if (filtering and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
                 if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
             }
-            if (filtering and stat.size >= split_size and pool.source == .tree and pool.source.tree.dir != null)
-                return pool.setAside(worker, file, path);
+            if (filtering and stat.size >= piecewise_size and pool.source == .tree and pool.source.tree.dir != null) {
+                const head = worker.readRange(pool, file, 0, probe_size) catch |err| return pool.readFailed(err);
+                if (isBinary(head)) return;
+                if (stat.size >= split_size) return pool.setAside(path);
+                return Pieces.search(pool, worker, file, path, .from(stat), .{ .workers = 1 });
+            }
             const single_large = !filtering and pool.source == .tree and pool.source.tree.dir == null and stat.size >= 4 << 20;
             const par_workers = if (single_large) threads.count(pool.source.tree.options.thread_limit, max_readers) else 1;
             if (scoring and score and !cacheable and par_workers > 1 and !pool.sink.query.isRanked()) {
@@ -1256,7 +1271,6 @@ fn Readers(comptime Sink: type) type {
                 if (isBinary(buffer.items[0..probed])) return pool.summarize(worker, path, stat, null);
             }
             readExact(io, file, buffer.items[probed..], probed) catch |err| return pool.readFailed(err);
-            if (os == .linux and filtering) worker.files_for_expansion +|= 1;
             if (filtering) return pool.sink.consume(state, path, buffer, .file, 0, pool.any_encoding);
             if (fuzzy) |query| if (!query.hasFuzzyMatch(buffer.items)) return;
             const info = text.inspect(buffer.items, false) orelse pool.inspectBytes(buffer.items, false) orelse
@@ -1292,6 +1306,7 @@ pub fn Filter(comptime Output: type) type {
             selector: match.Regex.Filter.Selector,
             locked: bool,
             holding: bool,
+            keep_lock: bool,
             previous: ?*Io.Event,
 
             fn init(state: *State, gpa: Allocator, query: *const match.Query) void {
@@ -1299,6 +1314,7 @@ pub fn Filter(comptime Output: type) type {
                 state.selector = .{};
                 state.locked = false;
                 state.holding = false;
+                state.keep_lock = false;
                 state.previous = null;
                 const re = query.regex orelse {
                     state.locator = null;
@@ -1370,7 +1386,7 @@ pub fn Filter(comptime Output: type) type {
         }
 
         fn unlock(s: *Self, state: *State) void {
-            if (!state.locked) return;
+            if (!state.locked or state.keep_lock) return;
             state.locked = false;
             s.mutex.unlock(s.io);
         }
