@@ -69,6 +69,7 @@ fold: bool = false,
 prefix: [max_len]u8 = undefined,
 prefix_len: u16 = 0,
 after_prefix: u16 = 0,
+ordered: Ordered = .{},
 anchored: bool = false,
 ascii_only: bool = true,
 looks_behind: bool = false,
@@ -95,23 +96,66 @@ pub fn compile(re: *Regex, pattern: []const u8, ignore_case: bool) Error!void {
     if (expr.found.texts) |*texts| re.alternatives = re.exactAlternatives(texts);
     if (re.alternatives == null and re.ascii_only) re.literals = .init(pattern, ignore_case, re.len <= States.max_nodes);
 
-    var node = re.nodes[re.start];
-    re.anchored = node.op == .beginning;
-    if (re.anchored) node = re.nodes[node.next];
-    re.after_prefix = if (re.anchored) re.nodes[re.start].next else re.start;
-    while (node.op == .char and node.arg < 128 and node.fold == re.fold and re.prefix_len < re.prefix.len) {
-        re.prefix[re.prefix_len] = @intCast(node.arg);
-        re.prefix_len += 1;
-        re.after_prefix = node.next;
-        node = re.nodes[node.next];
-    }
+    const start = re.nodes[re.start];
+    re.anchored = start.op == .beginning;
+    re.after_prefix = if (re.anchored) start.next else re.start;
+    re.prefix_len = re.appendLiteral(&re.after_prefix, 0);
+    const node = re.nodes[re.after_prefix];
     re.fixed = switch (node.op) {
         .accept => .substring,
         .end => if (re.nodes[node.next].op == .accept) .suffix else .no,
         else => .no,
     };
+    if (re.prefix_len != 0 and node.op == .split) re.ordered = Ordered.compile(re);
     if (re.len <= States.max_nodes) re.classify();
 }
+
+fn appendLiteral(re: *Regex, at: *u16, offset: u16) u16 {
+    var end = offset;
+    while (end < re.prefix.len) {
+        const node = re.nodes[at.*];
+        if (node.op != .char or node.arg >= 128 or node.fold != re.fold) break;
+        re.prefix[end] = @intCast(node.arg);
+        end += 1;
+        at.* = node.next;
+    }
+    return end;
+}
+
+const Ordered = struct {
+    ends: [4]u16 = undefined,
+    count: u8 = 0,
+
+    fn compile(re: *Regex) Ordered {
+        var ordered: Ordered = .{};
+        var at = re.after_prefix;
+        var end = re.prefix_len;
+        while (re.nodes[at].op == .split and ordered.count < ordered.ends.len) {
+            const split = re.nodes[at];
+            const gap = re.nodes[split.arg];
+            if (gap.op != .any or gap.next != at) return .{};
+            at = split.next;
+            const next = re.appendLiteral(&at, end);
+            if (next == end) return .{};
+            end = next;
+            ordered.ends[ordered.count] = end;
+            ordered.count += 1;
+        }
+        return if (re.nodes[at].op == .accept) ordered else .{};
+    }
+
+    fn matches(re: *const Regex, line: []const u8, pos: usize) bool {
+        var from = re.prefix_len;
+        var rest = line[pos + from ..];
+        for (re.ordered.ends[0..re.ordered.count]) |end| {
+            const text = re.prefix[from..end];
+            const hit = literal.first(rest, text, re.fold) orelse return false;
+            rest = rest[hit + text.len ..];
+            from = end;
+        }
+        return true;
+    }
+};
 
 fn exactAlternatives(re: *const Regex, texts: *const Filter.Texts) ?literal.Alternatives {
     if (re.fold or !re.ascii_only or texts.count < 2) return null;
@@ -461,6 +505,7 @@ pub const Matcher = struct {
 
     pub fn matchesFrom(m: *Matcher, line: []const u8, pos: usize) bool {
         const re = m.dfa.re;
+        if (re.ordered.count != 0) return Ordered.matches(re, line, pos);
         if (m.dfa.prepare()) {
             if (m.dfa.search(line, pos)) |found| return found;
         }
@@ -531,6 +576,10 @@ pub const Locator = struct {
         const re = l.matcher.dfa.re;
         if (re.fixed != .no) return re.prefixPosition(line);
         if (re.anchored) return if (l.matcher.matches(line)) 0 else null;
+        if (re.ordered.count != 0) {
+            const pos = re.prefixPosition(line) orelse return null;
+            return if (Ordered.matches(re, line, pos)) pos else null;
+        }
         if (l.prepare()) {
             if (l.backward_left == 0) switch (l.search(line, line.len)) {
                 .found => |pos| return pos,
@@ -1204,6 +1253,75 @@ test "expanded patterns stay within the compiler and matcher buffers" {
     try std.testing.expect(re.find(long[1..]) == null);
     try re.compile("^a{0,1400}b$", false);
     try std.testing.expect(re.find("ab") != null);
+}
+
+test "ordered literal searches preserve wildcard gaps and the first match span" {
+    var re: Regex = .{};
+    var matcher: Matcher = undefined;
+    var locator: Locator = undefined;
+    for ([_][]const u8{
+        "ERROR.*connection.*timeout",
+        "foo.*bar",
+        "foo.*?bar",
+        "foo.*bar.*?foo",
+        "f.*o.*o.*b.*ar",
+        "^foo.*bar",
+        "aba.*aba",
+        "foo.*foo.*foo",
+        "(?i)FOO.*Bar",
+    }) |pattern| {
+        for ([_]bool{ false, true }) |fold| {
+            try re.compile(pattern, fold);
+            try std.testing.expect(re.ordered.count != 0);
+            matcher.init(&re);
+            locator.init(&re);
+            for ([_][]const u8{
+                "",
+                "foobar",
+                "fooabbar",
+                "foofoofoo",
+                "barfoo",
+                "fooébar",
+                "foo\xffbar",
+                "FOOXXBAR",
+                "ababa",
+                "abaaba",
+                "foo\rbar",
+                "fooXbarYbar",
+                "fooxfoobarybarfoo",
+                "xxxfooXBARfoofoo",
+                "timeout ERROR connection",
+                "ERROR connection timeout timeout",
+                "connection ERROR timeout",
+                "error connection TIMEOUT",
+            }) |line| {
+                const expected = re.find(line);
+                try std.testing.expectEqual(expected != null, matcher.matches(line));
+                try std.testing.expectEqual(expected, locator.find(line));
+            }
+        }
+    }
+}
+
+test "ordered literal searches leave non-wildcard gaps and optional texts to the matcher" {
+    var re: Regex = .{};
+    for ([_][]const u8{
+        "x.*[z]",
+        "foo.+bar",
+        "foo.*bar$",
+        "foo.*bar?",
+        "(?:foo|bar).*baz",
+        "(?R)foo.*bar",
+        "(?i:foo).*bar",
+        "foo.*(?:bar)?",
+        "foo.*\\bbar",
+        "foo.*bar.*baz.*qux.*quux.*fizz",
+        "foo.*é",
+        "foo.*",
+    }) |pattern| {
+        try re.compile(pattern, false);
+        try std.testing.expectEqual(0, re.ordered.count);
+    }
 }
 
 test "the prefilter can change required strings as the input changes" {
