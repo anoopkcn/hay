@@ -228,7 +228,7 @@ Enter prints marked lines in input order, even when the current query has no mat
 | `--threads <n>` | Search with at most this many threads.<br>The default depends on the search and the number of CPU cores.<br>Hay adjusts the worker count to the file size and the estimated frequency of matches.<br>The picker and sessions use a few extra threads to read input while they search. |
 | `-s`, `--session` | Read queries from stdin.<br>By default file search separates replies with a blank line. |
 | `-j`, `--json` | Use one session for file paths and grep.<br>Send one JSON object per line.<br>Grep sessions always use JSON. |
-| `-m`, `--grep-memory <MiB>` | Set the text and index budget for grep sessions.<br>The default is 256. |
+| `-m`, `--grep-memory <MiB>` | Set a cache budget in MiB for source text, indexes and summaries.<br>By default Hay keeps only summaries. Set this to 0 to disable both caches. |
 | `-h`, `--help` | Print the help. |
 | `-V`, `--version` | Print the version. |
 
@@ -248,9 +248,9 @@ In a JSON session, `offset` tells Hay how many results to skip and `limit` sets 
 
 The final reply includes the match count in `total` for both file searches and grep. Replies with `"done": false` can show an early page while Hay is still searching. They omit the count and the order can change. If any files are uncached, fuzzy grep also returns `count` for compatibility with earlier clients.
 
-In a JSON grep session, Hay caches file contents and line indexes up to the `--grep-memory` budget. Set `-m 0` to search files directly. While filling the cache, Hay searches files that do not fit as it reads them.
+By default, JSON grep sessions keep up to 32 MiB of file summaries in memory. Hay reads the source text as needed. A summary can rule out a literal or regex match if the file's size, timestamps and inode are unchanged. Summaries do not speed up fuzzy queries or text shorter than three characters.
 
-To avoid opening every uncached file, Hay keeps a short summary of each one in memory. If a summary rules out a literal or regex match, Hay checks that the file's size, timestamps and inode are unchanged before skipping it. Summaries count toward the budget and use at most half of it. They do not help fuzzy queries or text shorter than three characters.
+Use `-m 0` to skip summaries too. Set a positive budget with `-m` or the request field `grep_memory` to cache source text and line indexes for faster repeated searches. Summaries for files that do not fit can use up to half of that budget. File names, metadata, search buffers and the current results use additional memory.
 
 Paging works at every budget. When files are uncached, Hay keeps the number of literal or regex matches per file for the current query. It reads the files needed for the requested page, with cached matches first. For fuzzy grep, Hay keeps up to 8192 ranked locations at a time and searches again to reach later matches.
 

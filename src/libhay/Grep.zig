@@ -20,13 +20,17 @@ pub const Options = struct {
     thread_limit: ?usize = null,
     max_file_size: usize = 1 << 20,
     memory: usize = 256 << 20,
+    summaries_only: bool = false,
     oversized: ?*std.atomic.Value(usize) = null,
     any_encoding: bool = false,
     destination: ?Io.File = null,
 
     pub fn setLimits(options: *Options, max_file_size: ?u32, memory_mib: ?u32) void {
         if (max_file_size) |size| options.max_file_size = size;
-        if (memory_mib) |mib| options.memory = @as(usize, mib) << 20;
+        if (memory_mib) |mib| {
+            options.memory = @as(usize, mib) << 20;
+            options.summaries_only = false;
+        }
     }
 };
 
@@ -145,6 +149,7 @@ pub fn loadedLocation(g: *const Grep, index: Store.LineIndex) Location {
 }
 
 fn room(g: *const Grep) usize {
+    if (g.options.summaries_only) return 0;
     return g.options.memory - g.reserved -| g.used.load(.monotonic);
 }
 
@@ -487,7 +492,7 @@ fn scanWithStamps(gpa: Allocator, io: Io, source: Source, options: Options, sink
         var files: usize = 0;
         for (source.snapshot) |chunk| files += chunk.count.load(.acquire);
         if (stamps.len != files) pool.stamps = &.{};
-        cache.reserved = @max(cache.reserved, @min(options.memory / 2, files * summary_reserve + Summary.max_size));
+        cache.reserved = if (options.summaries_only) options.memory else @max(cache.reserved, @min(options.memory / 2, files * summary_reserve + Summary.max_size));
     }
     pool.unstarted = .init(workers - 1);
     pool.run();

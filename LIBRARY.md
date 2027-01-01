@@ -79,6 +79,8 @@ File visitors return the number delivered. Index visitors return the total match
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
 
+The library still defaults to a 256 MiB grep cache. Set `Grep.Options.summaries_only` to reserve the cache budget for file summaries and read source text on demand. Passing a memory budget in MiB to `setLimits` turns off this option. A budget of zero disables both caches.
+
 To page through a directory with a partial cache, attach an empty `Page.Matches` to `Page.matches`, scan the uncached files with `Grep.scan` and call `Grep.scoreCached` on the same page. This counts every matching line even after the page fills. After both scans finish, pass the value from `Page.count()` to `Matches.finish` and detach the matches from the page. A scan without this collection still returns a null count for literal and regex searches.
 
 `Matches` borrows paths from the snapshot and cache. Keep both alive and unchanged while paging. Clear the page before reading another offset. For fuzzy searches, repeat both scans on a cleared page whenever `Matches.advance` requests another window. If `Matches.read` returns false, check for cancellation or restart the search because the files may have changed. Call `Matches.reset` before changing the query or refreshing the snapshot and `Matches.deinit` when done.

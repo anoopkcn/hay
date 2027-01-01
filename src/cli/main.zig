@@ -61,7 +61,7 @@ const usage =
     \\Sessions
     \\  -s, --session             Read repeated queries from stdin
     \\  -j, --json                Use JSON lines with --session
-    \\  -m, --grep-memory <MiB>   Set the search cache budget (256)
+    \\  -m, --grep-memory <MiB>   Cache text and indexes (default: summaries only, 0: off)
     \\
     \\General
     \\  -h, --help                Show this help
@@ -440,6 +440,10 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
     config.setLimits(options.max_file_size, options.grep_memory);
     if (options.command == .session) {
         if (options.json) {
+            if (options.grep_memory == null) {
+                config.summaries_only = true;
+                config.memory = 32 << 20;
+            }
             return EditorSession.serve(gpa, io, files.?, config, options.matching, out) catch |err| switch (err) {
                 error.WriteFailed => writeFailed(&stdout),
                 else => |e| return e,

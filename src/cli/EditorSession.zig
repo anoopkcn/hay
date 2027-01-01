@@ -267,7 +267,7 @@ fn finishScan(s: *EditorSession) void {
 fn loadInitial(s: *EditorSession, c: *Contents, source: Grep.Source, cmd: *const Command) !void {
     var program: match.Regex = undefined;
     const query = try cmd.matching.parse(cmd.text[0..cmd.len], &program);
-    if (query.isEmpty() or cmd.offset != 0) return c.grep.load(source);
+    if (query.isEmpty() or cmd.offset != 0 or c.grep.options.summaries_only) return c.grep.load(source);
     if (query.regex != null) program.canceled = &c.stop_scoring;
     var page: Page = .{
         .gpa = s.gpa,

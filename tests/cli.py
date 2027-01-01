@@ -1127,6 +1127,28 @@ class Cli(unittest.TestCase):
                         lines.extend(r["line"] for r in reply["results"])
                     self.assertEqual(lines, [i for i in range(1, 507) if i % 101])
 
+    def test_summary_session_checks_edits_and_refresh_between_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "log")
+            log.write_text("before\n" * 300)
+            with self.session("-sj", cwd=tmp) as child:
+                for seq, flags in enumerate((dict(literal=True), dict(regex=True), {}), 1):
+                    def send(query, **options):
+                        return self.session_pages(child, seq, query, mode="grep", **flags, **options)[-1]
+
+                    self.assertEqual(send("before")["total"], 300)
+                    log.write_text("before\n" * 150 + "after\n")
+                    self.assertEqual(len(send("before", offset=128)["results"]), 22)
+                    self.assertEqual(send("after")["total"], 1)
+                    log.write_text("before\n" * 300)
+                    self.assertEqual(send("before", offset=256, refresh=True)["total"], 300)
+
+                cached = self.session_pages(child, 4, "before", mode="grep", grep_memory=1)[-1]
+                self.assertEqual(cached["total"], 300)
+                self.assertNotIn("count", cached)
+                log.write_text("before\n")
+                self.assertEqual(self.session_pages(child, 5, "before", mode="grep")[-1]["total"], 1)
+
     def test_session_mode_errors_keep_the_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "target").write_text("value")
