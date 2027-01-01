@@ -365,7 +365,7 @@ pub fn scan(gpa: Allocator, io: Io, source: Source, options: Options, sink: anyt
         .source = source,
         .canceled = canceled,
     };
-    const reader_limit = if (os == .linux and Pool.filtering and source == .tree and options.thread_limit != null) 12 else max_readers;
+    const reader_limit = if (os == .linux and Pool.filtering and source == .tree) 12 else max_readers;
     const count = threads.count(options.thread_limit, reader_limit);
     if (source == .tree) {
         var tree = source.tree;

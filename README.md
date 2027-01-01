@@ -148,7 +148,7 @@ When printing fuzzy matches from files with `-z`, Hay only indexes files that ca
 
 On macOS, Hay starts with up to six workers when printing directory matches for a fuzzy query, a literal or a regex with a required literal. This reduces contention when opening many small files. Hay can bring in more readers for runs of large files. Setting `--threads` overrides this starting limit.
 
-On Linux, Hay normally uses up to eight workers to print literal and regex matches from a directory. On machines with more cores, `--threads 12` lets Hay add workers after at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), this cut elapsed time by 12% and used 25% more CPU time.
+On Linux, Hay starts with up to eight workers when printing literal and regex matches from a directory. On machines with more cores, it uses up to twelve once at least four workers have each read 1,024 files. In the [kernel search](BENCHMARK.md#time-to-the-first-kernel-match), twelve workers cut elapsed time by 12% and used 25% more CPU time than eight. Use `--threads 8` to keep the lower limit.
 
 Literal and regex searches that print their matches read files of any size. Fuzzy searches, the picker and sessions skip files larger than 1 MiB by default, because they load whole files into memory. When a fuzzy search prints its matches, Hay reports the number of skipped files on standard error after the results. The count leaves out files with a NUL byte in the first 16 KiB, which are usually binary, and ignored and hidden files that Hay does not search. Hay prints no report when you set the limit with `-S`, and the exit status stays the same.
 

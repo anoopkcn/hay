@@ -60,7 +60,7 @@ Since 0.15.1, Hay sends the first batch of directory matches to the caller while
 
 For this separate test, we ran the [kernel commands](#commands-and-checks) in random order for one warmup and nine timed rounds with warm filesystem caches. We timed from launch until the reader received a complete line through a pipe and again until the process exited. We checked all 39 lines after sorting each run. File order can vary between runs.
 
-On idli, raising the limit from the default of eight workers to twelve cut elapsed time by 12% and raised CPU time by 25%.
+When we ran this test, Hay used up to eight workers by default on Linux. Raising the limit to twelve on idli cut elapsed time by 12% and raised CPU time by 25%.
 
 ### Large files
 
