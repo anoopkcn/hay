@@ -19,6 +19,7 @@ pub const Grams = @import("Grams.zig");
 
 gpa: Allocator,
 thread_limit: ?usize = null,
+gram_size: Grams.Size = .full,
 /// A fixed table, so that readers never see it move.
 chunks: []*Chunk,
 chunk_count: std.atomic.Value(u32) = .init(0),
@@ -79,6 +80,7 @@ pub const Chunk = struct {
     retired: [max_lines / 64]u64 = @splat(0),
     index: ?*Index = null,
     gram_index: ?*Grams = null,
+    compact_grams: ?*Grams.Compact = null,
     grams_ready: bool = false,
     structures: Grams.Structures = .{},
     gram_scans: u8 = 0,
@@ -160,18 +162,49 @@ pub const Chunk = struct {
     }
 
     pub fn reserveGrams(c: *Chunk, gpa: Allocator, count: u32) void {
-        if (count != max_lines or c.gram_index != null or c.index != null) return;
-        if (c.byteCount(count) > 1 << 20) return;
-        c.gram_index = gpa.create(Grams) catch return;
+        c.reserveBlockIndex(gpa, count, .full);
+    }
+
+    pub fn reserveBlockIndex(c: *Chunk, gpa: Allocator, count: u32, size: Grams.Size) void {
+        if (count != max_lines or c.index != null or c.byteCount(count) > 1 << 20) return;
+        if (size == .full and c.gram_index != null) return;
+        if (size == .compact and c.compact_grams != null) return;
+        c.freeBlockIndex(gpa);
+        switch (size) {
+            .full => c.gram_index = gpa.create(Grams) catch null,
+            .compact => c.compact_grams = gpa.create(Grams.Compact) catch null,
+        }
+    }
+
+    fn freeBlockIndex(c: *Chunk, gpa: Allocator) void {
+        if (c.gram_index) |table| gpa.destroy(table);
+        if (c.compact_grams) |table| gpa.destroy(table);
+        c.gram_index = null;
+        c.compact_grams = null;
+        c.grams_ready = false;
+    }
+
+    pub fn ensureBlockIndex(c: *Chunk) bool {
+        if (c.grams_ready) return true;
+        inline for (.{ c.gram_index, c.compact_grams }) |index| {
+            if (index) |table| {
+                table.build(c, max_lines);
+                c.grams_ready = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn ensureGrams(c: *Chunk) ?*const Grams {
-        const table = c.gram_index orelse return null;
-        if (!c.grams_ready) {
-            table.build(c, max_lines);
-            c.grams_ready = true;
-        }
-        return table;
+        _ = c.ensureBlockIndex();
+        return c.gram_index;
+    }
+
+    pub fn selectBlocks(c: *Chunk, query: *const match.Query) ?u64 {
+        if (!c.ensureBlockIndex()) return null;
+        if (c.gram_index) |table| return table.select(query);
+        return c.compact_grams.?.select(query);
     }
 
     /// Computes the masks of the first `count` lines that lack one, and zeroes
@@ -195,7 +228,7 @@ pub fn init(gpa: Allocator) Allocator.Error!Store {
 pub fn deinit(s: *Store) void {
     for (s.chunks[0..s.chunk_count.raw]) |c| {
         if (c.index) |index| s.gpa.destroy(index);
-        if (c.gram_index) |grams| s.gpa.destroy(grams);
+        c.freeBlockIndex(s.gpa);
         if (c.masks) |masks| s.gpa.destroy(masks);
         s.gpa.destroy(c);
     }
@@ -749,6 +782,31 @@ test "lines are split and indexed" {
     try testing.expectEqual(match.lineMask("last"), s.chunks[0].masks.?[4]);
     try testing.expectEqual(0, s.chunks[0].masks.?[5]);
     try testing.expectEqual(0, s.chunks[0].masks.?[63]);
+}
+
+test "a chunk keeps at most one block index and drops it if resizing fails" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const gpa = failing.allocator();
+    var store: Store = try .init(gpa);
+    defer store.deinit();
+    const lines: [Chunk.max_lines]u8 = @splat('\n');
+    _ = try store.appendFile(&lines);
+    const chunk = store.chunks[0];
+    const query: match.Query = .{ .literal_text = "abc" };
+    const before = failing.allocated_bytes - failing.freed_bytes;
+    for ([_]Grams.Size{ .full, .compact, .full }) |size| {
+        chunk.reserveBlockIndex(gpa, Chunk.max_lines, size);
+        try testing.expect(!chunk.grams_ready);
+        const bytes: usize = if (size == .full) 32 << 10 else 16 << 10;
+        try testing.expectEqual(before + bytes, failing.allocated_bytes - failing.freed_bytes);
+        try testing.expectEqual(0, chunk.selectBlocks(&query).?);
+        chunk.reserveBlockIndex(gpa, Chunk.max_lines, size);
+        try testing.expect(chunk.grams_ready);
+    }
+    failing.fail_index = failing.alloc_index;
+    chunk.reserveBlockIndex(gpa, Chunk.max_lines, .compact);
+    try testing.expectEqual(null, chunk.selectBlocks(&query));
+    try testing.expectEqual(before, failing.allocated_bytes - failing.freed_bytes);
 }
 
 test "the grep index intersects character masks like a scan of all lines" {

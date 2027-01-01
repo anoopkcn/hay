@@ -148,6 +148,7 @@ const Contents = struct {
         if (c.stop_scoring.load(.acquire)) c.discardHits();
         if (c.borrowed_paths) |*paths| paths.deinit();
         c.borrowed_paths = null;
+        c.index.store.gram_size = if (c.grep.overflow.count() == 0) .full else .compact;
         c.initial = false;
         c.next_chunk = 0;
         c.grep.progress = null;
@@ -423,8 +424,8 @@ const Warm = struct {
             if (i >= w.chunks.len) break;
             const chunk = w.chunks[i];
             const n = chunk.count.load(.acquire);
-            chunk.reserveGrams(w.store.gpa, n);
-            if (chunk.ensureGrams() != null) continue;
+            chunk.reserveBlockIndex(w.store.gpa, n, w.store.gram_size);
+            if (chunk.ensureBlockIndex()) continue;
             chunk.allocateMasks(w.store.gpa) catch return;
             while (chunk.masked < n) {
                 if (w.stopped()) {

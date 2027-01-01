@@ -77,6 +77,10 @@ File visitors return the number delivered. Index visitors return the total match
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
 
+For direct access to a `Store.Chunk`, `reserveGrams` and `ensureGrams` use the original 32 KiB table. To choose a size, pass the store allocator, the published line count and either `.full` or `.compact` (16 KiB) to `reserveBlockIndex`. Changing sizes frees the previous table and invalidates borrowed pointers. Reserve or build a table only while you have exclusive access to the chunk. A full chunk of up to 1 MiB is eligible unless it already has a fuzzy index.
+
+`ensureBlockIndex` builds the reserved table and returns whether one is available. `selectBlocks` does this on demand and returns a mask of 64-line blocks that may match the query. Check the candidate lines with the matcher. If no table is available, including after allocation failure, `selectBlocks` returns `null` and the caller should scan the chunk.
+
 ## Scan byte buffers
 
 Use one `hay.literal.Plan` per active scan and initialize it with `.{}`. For a single lookup, `plan.find` returns the first matching byte offset or `null`. For line iteration, `plan.lines` borrows the plan, buffer and search string. Keep all three alive until iteration ends and include a final newline in the buffer.

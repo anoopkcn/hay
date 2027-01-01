@@ -1168,6 +1168,29 @@ class Cli(unittest.TestCase):
                 path.unlink()
                 self.assertEqual(search("swapped", literal=True), [])
 
+    def test_session_keeps_chunk_boundaries_searchable_as_the_tree_outgrows_the_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = ["ordinary"] * 4096
+            rows[63], rows[-1] = "abx", "abc"
+            (root / "cached").write_text("\n".join(rows))
+            extra = root / "extra"
+            with self.session("-sj", "-m", "1", cwd=tmp) as child:
+                def search(i, text, **opts):
+                    page = self.session_pages(child, i, text, mode="grep", **opts)[-1]
+                    return sorted((hit["path"], hit["line"]) for hit in page["results"])
+
+                cached = [("cached", 4096)]
+                self.assertEqual(search(1, "abc", literal=True), cached)
+                extra.write_text("row\n" * 50000 + "abc\n")
+                both = cached + [("extra", 50001)]
+                self.assertEqual(search(2, "abc", refresh=True, literal=True), both)
+                self.assertEqual(search(3, "ABC$", regex=True, ignore_case=True), both)
+                self.assertEqual(search(4, "abx", literal=False), [("cached", 64)])
+                extra.unlink()
+                self.assertEqual(search(5, "abc", refresh=True, literal=True), cached)
+                self.assertEqual(search(6, "abc|abx", regex=True), [("cached", 64), *cached])
+
     def test_grep_refresh_reuses_the_replaced_files_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "log")

@@ -323,13 +323,13 @@ pub fn search(
         const n = chunk.count.load(.acquire);
         total_lines += n;
         if (use_masks) try chunk.allocateMasks(s.store.gpa);
-        if (!query.content or n != Chunk.max_lines or chunk.index != null or chunk.gram_index != null) continue;
+        if (!query.content or n != Chunk.max_lines or chunk.index != null or chunk.gram_index != null or chunk.compact_grams != null) continue;
         if (use_masks) {
             chunk.index = try s.store.gpa.create(Chunk.Index);
             chunk.index.?.ready = 0;
         } else if (learn_grams) {
             chunk.gram_scans +|= 1;
-            if (chunk.gram_scans >= 3 + i % 8) chunk.reserveGrams(s.store.gpa, n);
+            if (chunk.gram_scans >= 3 + i % 8) chunk.reserveBlockIndex(s.store.gpa, n, s.store.gram_size);
         }
     }
     s.chunk_starts.items[chunks.len] = total_lines;
@@ -663,8 +663,8 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
         }
     }
     const narrow = job.query.content and known_count == count;
-    const grams = if (!ranked and known_count == 0) chunk.ensureGrams() else null;
-    var blocks = if (grams) |table| table.select(job.query) else Grams.all;
+    const gram_blocks = if (!ranked and known_count == 0) chunk.selectBlocks(job.query) else null;
+    var blocks = gram_blocks orelse Grams.all;
     if (!ranked and known_count == 0 and count == Chunk.max_lines) {
         if (job.query.regex) |re| blocks &= chunk.structures.select(&re.filter);
     }
@@ -676,7 +676,7 @@ fn searchChunk(job: *Job, w: *Worker, c: usize, comptime ranked: bool, scan: *Sc
     }
     const masked = job.use_masks or (job.query.literal_text != null and chunk.masked >= count and blocks == Grams.all);
     const indexed = if (job.query.content and !narrow and masked) chunk.index else null;
-    const gram = if (!ranked and grams == null and indexed == null and known_count == 0 and job.gram != null)
+    const gram = if (!ranked and gram_blocks == null and indexed == null and known_count == 0 and job.gram != null)
         job.gram.?.candidates(chunk, count, !masked)
     else
         null;

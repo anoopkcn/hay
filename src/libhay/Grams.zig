@@ -7,43 +7,68 @@ const Filter = @import("RegexFilter.zig");
 pub const block_lines = 64;
 pub const all: u64 = std.math.maxInt(u64);
 const bucket_bits = 10;
-const suffix_bits = 2;
-const ways = 1 << suffix_bits;
+pub const Size = enum { full, compact };
 
-bits: [1 << (bucket_bits + suffix_bits)]u64,
+bits: FullTable.Bits,
+
+const FullTable = Table(Grams, 2);
+pub const build = FullTable.build;
+pub const lookup = FullTable.lookup;
+pub const select = FullTable.select;
+
+pub const Compact = struct {
+    const CompactTable = Table(Compact, 1);
+    bits: CompactTable.Bits,
+
+    pub const build = CompactTable.build;
+    pub const lookup = CompactTable.lookup;
+    pub const select = CompactTable.select;
+};
 
 comptime {
     std.debug.assert(Chunk.max_lines == block_lines * @bitSizeOf(u64));
     std.debug.assert(@sizeOf(Grams) <= @sizeOf(Chunk.Index));
 }
 
-inline fn pair(raw: u32) usize {
-    return (((raw & 0xffff) *% 0x9e3779b1) >> (32 - bucket_bits)) * ways;
-}
+fn Table(comptime Self: type, comptime suffix_bits: comptime_int) type {
+    return struct {
+        const ways = 1 << suffix_bits;
+        const Bits = [1 << (bucket_bits + suffix_bits)]u64;
 
-inline fn triple(raw: u32) usize {
-    return pair(raw) + ((raw *% 0x9e3779b1) >> (32 - suffix_bits));
-}
-
-pub fn build(table: *Grams, chunk: *const Chunk, count: usize) void {
-    @memset(&table.bits, 0);
-    var line: usize = 0;
-    while (line < count) : (line += block_lines) {
-        const end = @min(count, line + block_lines);
-        const data = chunk.slab[chunk.offsets[line]..chunk.offsets[end]];
-        const bit = @as(u64, 1) << @intCast(line / block_lines);
-        var at: usize = 0;
-        while (at + 3 <= data.len) : (at += 1) {
-            const raw = std.mem.readInt(u24, data[at..][0..3], .little);
-            table.bits[triple(raw)] |= bit;
+        inline fn pair(raw: u32) usize {
+            return (((raw & 0xffff) *% 0x9e3779b1) >> (32 - bucket_bits)) * ways;
         }
-    }
-}
 
-pub fn lookup(table: *const Grams, raw: u32, comptime n: usize) u64 {
-    if (n == 3) return table.bits[triple(raw)];
-    const entries: @Vector(ways, u64) = table.bits[pair(raw)..][0..ways].*;
-    return @reduce(.Or, entries);
+        inline fn triple(raw: u32) usize {
+            return pair(raw) + ((raw *% 0x9e3779b1) >> (32 - suffix_bits));
+        }
+
+        pub fn build(table: *Self, chunk: *const Chunk, count: usize) void {
+            @memset(&table.bits, 0);
+            var line: usize = 0;
+            while (line < count) : (line += block_lines) {
+                const end = @min(count, line + block_lines);
+                const data = chunk.slab[chunk.offsets[line]..chunk.offsets[end]];
+                const bit = @as(u64, 1) << @intCast(line / block_lines);
+                var at: usize = 0;
+                while (at + 3 <= data.len) : (at += 1) {
+                    const raw = std.mem.readInt(u24, data[at..][0..3], .little);
+                    table.bits[triple(raw)] |= bit;
+                }
+            }
+        }
+
+        pub fn lookup(table: *const Self, raw: u32, comptime n: usize) u64 {
+            if (n == 3) return table.bits[triple(raw)];
+            const entries: @Vector(ways, u64) = table.bits[pair(raw)..][0..ways].*;
+            return @reduce(.Or, entries);
+        }
+
+        pub fn select(table: *const Self, query: *const Query) u64 {
+            const blocks = required(table, query);
+            return if (selective(blocks)) blocks else all;
+        }
+    };
 }
 
 fn mask(table: anytype, text: []const u8, comptime n: usize, fold: bool) u64 {
@@ -80,11 +105,6 @@ pub fn useful(query: *const Query) bool {
 
 fn selective(blocks: u64) bool {
     return @popCount(blocks) <= 48;
-}
-
-pub fn select(table: *const Grams, query: *const Query) u64 {
-    const blocks = required(table, query);
-    return if (selective(blocks)) blocks else all;
 }
 
 pub const Structures = struct {
@@ -167,14 +187,16 @@ test "the last pair of a block and all case variants survive the shared lookup" 
         else => ".\n",
     });
     const chunk = store.chunks[0];
-    chunk.reserveGrams(std.testing.allocator, Chunk.max_lines);
-    const table = chunk.ensureGrams().?;
-    try std.testing.expectEqual(1, candidates(table, "qZ", true));
-    try std.testing.expectEqual(2, candidates(table, "pQr", false));
     const last: u64 = 1 << 63;
-    try std.testing.expectEqual(last | 2, candidates(table, "pqr", true));
-    try std.testing.expectEqual(12, mask(table, "abc", 3, false));
-    try std.testing.expectEqual(8, candidates(table, "abc", false));
+    inline for (.{ Grams, Compact }) |T| {
+        var table: T = undefined;
+        table.build(chunk, Chunk.max_lines);
+        try std.testing.expectEqual(1, candidates(&table, "qZ", true));
+        try std.testing.expectEqual(2, candidates(&table, "pQr", false));
+        try std.testing.expectEqual(last | 2, candidates(&table, "pqr", true));
+        try std.testing.expectEqual(12, mask(&table, "abc", 3, false));
+        try std.testing.expectEqual(8, candidates(&table, "abc", false));
+    }
     var mask_bits = last | 3;
     try std.testing.expectEqual(.{ 0, 128 }, nextRun(&mask_bits, Chunk.max_lines).?);
     try std.testing.expectEqual(.{ 4032, 4096 }, nextRun(&mask_bits, Chunk.max_lines).?);
