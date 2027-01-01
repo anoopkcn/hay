@@ -870,7 +870,7 @@ const LineFilter = struct {
                     const span = lines.exactSpan() orelse locator.find(line) orelse continue;
                     try Output.writeLine(self.query, line, span, self.out, true);
                 } else {
-                    if (!lines.confirmed() and !matcher.matches(line)) continue;
+                    if (!lines.accepts(matcher, line)) continue;
                     if (lines.start != end) {
                         if (begin != end) try self.out.writeAll(data[begin..end]);
                         begin = lines.start;

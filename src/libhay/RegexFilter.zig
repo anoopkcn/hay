@@ -259,6 +259,7 @@ pub const Lines = struct {
     selector: ?*Selector = null,
     consecutive: u8 = 0,
     column: usize = 0,
+    at_prefix: bool = false,
     fixed: ?literal.Lines = null,
     alternatives: ?*const literal.Alternatives = null,
     literals: ?*const @import("LiteralSet.zig") = null,
@@ -299,9 +300,8 @@ pub const Lines = struct {
         else
             0;
         it.start = it.end + literal.afterLastNewline(rest[0..at]);
-        if (it.alternatives != null or it.literals != null) {
-            it.column = it.end + at - it.start;
-        } else if (it.probe != null) {
+        it.column = it.end + at - it.start;
+        if (it.alternatives == null and it.literals == null and it.probe != null) {
             it.consecutive = if (it.start == it.end) it.consecutive + 1 else 0;
             if (it.consecutive == 32) {
                 it.probe = null;
@@ -320,6 +320,12 @@ pub const Lines = struct {
             return .{ .start = it.column, .end = it.column + len };
         }
         return null;
+    }
+
+    pub fn accepts(it: *const Lines, matcher: *Regex.Matcher, line: []const u8) bool {
+        if (it.confirmed()) return true;
+        if (it.at_prefix and it.probe != null) return matcher.matchesFrom(line, it.column);
+        return matcher.matches(line);
     }
 
     pub fn confirmed(it: *const Lines) bool {

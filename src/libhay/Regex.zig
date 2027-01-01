@@ -456,6 +456,11 @@ pub const Matcher = struct {
         const re = m.dfa.re;
         const pos = re.prefixPosition(line) orelse return false;
         if (re.fixed != .no) return true;
+        return m.matchesFrom(line, pos);
+    }
+
+    pub fn matchesFrom(m: *Matcher, line: []const u8, pos: usize) bool {
+        const re = m.dfa.re;
         if (m.dfa.prepare()) {
             if (m.dfa.search(line, pos)) |found| return found;
         }
@@ -475,6 +480,8 @@ pub fn candidateLines(matcher: *Matcher, selector: *Filter.Selector, data: []con
     if (re.literals) |*set| return .{ .data = data, .literals = set };
     const probe = selector.choose(&re.filter, data, re.fold);
     var lines: Filter.Lines = .{ .data = data, .probe = probe, .selector = selector, .fold = re.fold };
+    if (probe) |p| lines.at_prefix = p.count == 1 and re.prefix_len != 0 and re.fixed == .no and !re.anchored and
+        std.mem.eql(u8, p.texts[0][0..p.len], re.prefix[0..re.prefix_len]);
     if (probe == null) {
         if (Lanes.begin(&matcher.progress, data.len)) lines.matcher = matcher;
     } else if (re.alternatives) |*alternatives| {
@@ -1755,6 +1762,41 @@ test "exact block offsets respect case, line boundaries and anchors" {
         while (lines.nextNumbered()) |line| {
             const span = lines.exactSpan() orelse locator.find(line);
             try std.testing.expectEqual(re.find(line), span);
+        }
+    }
+}
+
+test "matching from a known prefix agrees with a full match" {
+    var prng: std.Random.DefaultPrng = .init(0x9f1);
+    const rand = prng.random();
+    var data: [48 << 10]u8 = undefined;
+    for (&data) |*b| b.* = "abcfox 7.\n"[rand.uintLessThan(usize, 10)];
+    for ([_]usize{ 40, 400, 4000 }) |spacing| {
+        for (0..data.len / spacing) |_| {
+            const text = ([_][]const u8{ "struct a *b =", "struct  f", "structstruct a", "STRUCT x *c=" })[rand.uintLessThan(usize, 4)];
+            @memcpy(data[rand.uintLessThan(usize, data.len - text.len)..][0..text.len], text);
+        }
+        data[data.len - 1] = '\n';
+        for ([_][]const u8{ "struct\\s+\\w+\\s+\\*\\w+\\s*=", "struct\\s\\w+$", "^struct\\s", "struct.*struct \\w", "[a-c]+7\\.", "x?struct\\b" }) |pattern| {
+            for ([_]bool{ false, true }) |fold| {
+                var re: Regex = .{};
+                try re.compile(pattern, fold);
+                var selector: Filter.Selector = .{};
+                var matcher: Matcher = undefined;
+                matcher.init(&re);
+                var lines = candidateLines(&matcher, &selector, &data);
+                var expected = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+                while (lines.next()) |line| {
+                    if (!lines.accepts(&matcher, line)) continue;
+                    while (expected.next()) |candidate| {
+                        if (re.find(candidate) == null) continue;
+                        try std.testing.expectEqual(candidate.ptr, line.ptr);
+                        try std.testing.expectEqual(candidate.len, line.len);
+                        break;
+                    } else return error.TestUnexpectedResult;
+                }
+                while (expected.next()) |candidate| try std.testing.expectEqual(null, re.find(candidate));
+            }
         }
     }
 }
