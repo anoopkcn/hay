@@ -22,7 +22,7 @@ Zig and C applications can use [libhay](LIBRARY.md) to search paths, file conten
 
 We timed Hay 0.16.1 on an Apple M6 Mac and an Intel Core 5 210H machine running Linux. Each result is the median of nine runs with a new process and warm filesystem caches. The [full benchmark report](BENCHMARK.md) lists the inputs and commands. It also covers [large files in folders](BENCHMARK.md#large-files-in-folders) and a [comparison with earlier versions](BENCHMARK.md#short-pipes-and-fuzzy-file-searches).
 
-### Regex search in a 50 MB log redirected to stdin
+### Regex search in a 50 MB log
 
 | Platform | `rg` (ms) | `hay`, one thread (ms) | `hay`, default (ms) |
 |---|---:|---:|---:|
