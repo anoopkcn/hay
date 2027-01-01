@@ -382,6 +382,7 @@ fn run(process: runtime.Process) !void {
     const args = try process.args.toSlice(arena.allocator());
     var options: Options = .parse(arena.allocator(), @ptrCast(args));
     options.files.thread_limit = options.threads;
+    if (options.command == .print) if (options.threads) |count| process.limitThreads(count);
     var skipped: Skipped = .{};
     options.files.unreadable = &skipped.unreadable;
     try options.selectInput(io, args.len == 1);

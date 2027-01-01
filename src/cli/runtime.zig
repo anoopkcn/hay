@@ -95,4 +95,9 @@ pub const Process = struct {
             };
         }
     }
+
+    pub fn limitThreads(process: Process, count: usize) void {
+        const threaded: *Io.Threaded = @ptrCast(@alignCast(process.io.userdata));
+        threaded.concurrent_limit = .limited(count - 1);
+    }
 };
