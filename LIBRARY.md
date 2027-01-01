@@ -36,7 +36,9 @@ defer lines.deinit();
 
 The engine borrows a thread-safe allocator and `std.Io`. It owns no resources. Omit `threads` for automatic worker selection or pass a positive cap per search. A cap of one runs serially. Separate searches can run at the same time. The engine does not read terminal settings or install signal handlers.
 
-Both methods accept a directory or a single file. Paths are relative to the process working directory unless absolute. The default root is the current directory. `findFiles` matches the returned path. `grep` returns one hit per matching line, strips CR from CRLF and skips binary or invalid UTF-8 files. Both skip hidden and ignored entries by default. Set `hidden` or `no_ignore` to include them. Ignore rules come from `.gitignore`, `.git/info/exclude` and `.ignore` files. The library does not read the user's global Git ignore file. Unreadable entries in a tree are skipped. Opening a missing root fails.
+Both methods accept a directory or a single file. Paths are relative to the process working directory unless absolute. The default root is the current directory. `findFiles` matches the returned path. `grep` returns one hit per matching line and strips CR from CRLF. The library checks the whole file before returning any hits. A NUL byte or invalid UTF-8 anywhere in the file disqualifies it, even past the CLI's 16 KiB check.
+
+Both methods skip hidden and ignored entries by default. Set `hidden` or `no_ignore` to include them. Ignore rules come from `.gitignore`, `.git/info/exclude` and `.ignore` files. The library does not read the user's global Git ignore file. Unreadable entries in a tree are skipped. Opening a missing root fails.
 
 Fuzzy searches of file contents skip files larger than 1 MiB by default. Literal and regex searches have no default size limit. Set `max_file_size` in bytes to choose a limit for either. Literal and regex searches deliver lines in file order. Discovery order across files can vary. Fuzzy searches rank by score. Ties across files can vary.
 
@@ -76,6 +78,8 @@ Use `engine.visitFiles`, `engine.visitGrep`, `index.visit` or `session.visit` wi
 File visitors return the number delivered. Index visitors return the total matches before the limit or early stop. Fuzzy searches finish ranking before delivery. Pass a pointer to a `hay.CancelFlag` initialized with `.init(false)` in `.canceled` to cancel during search. Store true from another thread and keep the flag alive and set until the call returns. Cancellation is cooperative. It returns `error.Canceled` and preserves any callbacks already delivered.
 
 The CLI and editor use lower-level types including `Discovery`, `Grep`, `Store`, `Searcher` and `Session`. Those types expose borrowed storage and mutable search state. Prefer the engine and index interfaces for application code.
+
+If you already have the start of a file in memory, `hay.threads.planPathFromSample` uses the file size in bytes, query and optional thread limit to choose a search plan without reading the file again. It uses the first KiB to estimate match density and skips that estimate for shorter samples. Zero workers means to search the file as a whole. When `collect` is true, the library can save sparse matches during validation.
 
 For direct access to a `Store.Chunk`, `reserveGrams` and `ensureGrams` use the original 32 KiB table. To choose a size, pass the store allocator, the published line count and either `.full` or `.compact` (16 KiB) to `reserveBlockIndex`. Changing sizes frees the previous table and invalidates borrowed pointers. Reserve or build a table only while you have exclusive access to the chunk. A full chunk of up to 1 MiB is eligible unless it already has a fuzzy index.
 

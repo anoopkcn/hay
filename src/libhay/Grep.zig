@@ -471,8 +471,7 @@ fn Readers(comptime Sink: type) type {
 
         const Pieces = struct {
             const size = threads.piece_size;
-            const max_lookback = 4 * size;
-            const read_alignment = 512;
+            const stream_size = if (os == .macos) threads.large_piece_size else size;
             const Hit = struct {
                 number: usize,
                 span: match.Regex.Match,
@@ -482,12 +481,9 @@ fn Readers(comptime Sink: type) type {
                 end: usize = 0,
                 lines: usize = 0,
                 saved: ?[]Hit = null,
+                cr: bool = false,
+                prepared: Io.Event = .unset,
                 done: Io.Event = .unset,
-            };
-            const Progress = struct {
-                pieces: usize = 0,
-                end: usize = 0,
-                lines: usize = 0,
             };
 
             pool: *Pool,
@@ -496,8 +492,9 @@ fn Readers(comptime Sink: type) type {
             len: usize,
             stamp: Stamp,
             allowance: usize,
-            hold: bool,
-            searched: Progress = .{},
+            streaming: bool,
+            tail: std.ArrayList(u8) = .empty,
+            lines: usize = 0,
             items: []Piece,
             next: std.atomic.Value(usize) = .init(0),
             stopped: std.atomic.Value(bool) = .init(false),
@@ -506,11 +503,14 @@ fn Readers(comptime Sink: type) type {
             unread: std.atomic.Value(bool) = .init(false),
             failure: ?anyerror = null,
 
-            fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan) !void {
+            fn search(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stamp: Stamp, plan: threads.FilePlan, head: []const u8) !void {
                 const len = stamp.size;
-                const hold = Consumer.buffered and plan.workers == 1;
-                const items = try pool.gpa.alloc(Piece, (len + size - 1) / size);
-                defer pool.gpa.free(items);
+                const streaming = head.len != 0;
+                const bytes: usize = if (streaming) stream_size else size;
+                const count = (len - head.len + bytes - 1) / bytes;
+                var single: [1]Piece = undefined;
+                const items = if (count == 1) &single else try pool.gpa.alloc(Piece, count);
+                defer if (count != 1) pool.gpa.free(items);
                 @memset(items, .{});
                 var p: Pieces = .{
                     .pool = pool,
@@ -518,27 +518,49 @@ fn Readers(comptime Sink: type) type {
                     .path = path,
                     .len = len,
                     .stamp = stamp,
-                    .allowance = if (plan.collect and !hold) @min(8192, (8 << 20) / items.len) else 0,
-                    .hold = hold,
+                    .allowance = if (plan.collect) @min(8192, (8 << 20) / items.len) else 0,
+                    .streaming = streaming,
                     .items = items,
                 };
-                defer for (p.items) |piece| {
+                defer p.tail.deinit(pool.gpa);
+                defer if (p.allowance != 0) for (p.items) |piece| {
                     if (piece.saved) |hits| {
                         for (hits) |hit| pool.gpa.free(hit.line);
                         pool.gpa.free(hits);
                     }
                 };
+                worker.state.keep_lock = streaming and plan.workers == 1 and pool.source.tree.dir != null;
+                defer {
+                    worker.state.keep_lock = false;
+                    pool.sink.unlock(&worker.state);
+                }
+                if (streaming) {
+                    const end = literal.afterLastNewline(head);
+                    try p.tail.appendSlice(pool.gpa, head[end..]);
+                    if (end != 0) {
+                        worker.buffer.items.len = end;
+                        p.lines = std.mem.countScalar(u8, head, '\n');
+                        try pool.sink.consume(&worker.state, path, &worker.buffer, .{ .validated = null }, 0, true);
+                    }
+                }
                 var group: Io.Group = .init;
                 for (1..plan.workers) |_| {
-                    _ = p.indexing.fetchAdd(1, .monotonic);
+                    if (!streaming) _ = p.indexing.fetchAdd(1, .monotonic);
                     group.concurrent(pool.io, work, .{ &p, null }) catch {
-                        _ = p.indexing.fetchSub(1, .monotonic);
+                        if (!streaming) _ = p.indexing.fetchSub(1, .monotonic);
                         break;
                     };
                 }
                 p.work(worker);
                 try group.await(pool.io);
-                const err = p.failure orelse return;
+                if (worker.state.keep_lock) {
+                    worker.state.keep_lock = false;
+                    try pool.sink.flush(&worker.state);
+                }
+                const err = p.failure orelse {
+                    if (streaming and pool.source.tree.dir == null and !p.stopped.load(.monotonic)) try p.checkStamp();
+                    return;
+                };
                 if (pool.source.tree.dir == null or !p.unread.load(.monotonic)) return err;
                 return if (err == error.FileChanged) pool.readWhole(worker, file, path, len) else pool.readFailed(err);
             }
@@ -555,20 +577,16 @@ fn Readers(comptime Sink: type) type {
             }
 
             fn work(p: *Pieces, existing: ?*Worker) void {
-                const worker = existing orelse Worker.create(p.pool) catch return p.finishIndex();
+                const worker = existing orelse Worker.create(p.pool) catch {
+                    if (!p.streaming) p.finishIndex();
+                    return;
+                };
                 defer if (existing == null) worker.destroy(p.pool.gpa);
-                worker.state.holding = p.hold;
+                if (p.streaming) return p.process(worker, filter);
                 p.process(worker, index);
-                worker.state.holding = false;
                 p.finishIndex();
                 p.ready.waitUncancelable(p.pool.io);
-                if (p.stopped.load(.monotonic)) return worker.state.output.clearRetainingCapacity();
-                worker.state.keep_lock = p.hold;
-                defer {
-                    worker.state.keep_lock = false;
-                    p.pool.sink.unlock(&worker.state);
-                }
-                p.pool.sink.flush(&worker.state) catch |err| return p.fail(err);
+                if (p.stopped.load(.monotonic)) return;
                 p.process(worker, filter);
             }
 
@@ -598,33 +616,29 @@ fn Readers(comptime Sink: type) type {
                 };
                 var lines: usize = 0;
                 var used: usize = 0;
-                var next: usize = 0;
-                for (p.items, 0..) |piece, i| {
+                for (p.items) |piece| {
                     if (piece.end == 0) continue;
-                    if (i < p.searched.pieces) next = used + 1;
                     p.items[used] = .{ .end = piece.end, .lines = lines, .saved = piece.saved };
                     lines += piece.lines;
                     used += 1;
                 }
                 p.items.len = used;
-                p.next.store(next, .monotonic);
+                p.next.store(0, .monotonic);
             }
 
             fn checkStamp(p: *const Pieces) !void {
                 const stat = try p.file.stat(p.pool.io);
-                if (!std.meta.eql(p.stamp, Stamp.from(stat))) return error.FileChanged;
+                if (std.meta.eql(p.stamp, Stamp.from(stat))) return;
+                if (p.streaming) {
+                    if (p.pool.destination) |d| if (d.matches(p.pool.io, p.file, stat.inode)) return;
+                }
+                return error.FileChanged;
             }
 
             fn index(p: *Pieces, worker: *Worker, i: usize) !void {
                 const start = i * size;
                 const len = @min(size, p.len - start);
-                const searching = p.hold and p.searched.pieces == i and start - p.searched.end <= max_lookback;
-                const lookback = if (searching)
-                    start - std.mem.alignBackward(usize, p.searched.end, read_alignment)
-                else if (p.allowance > 0)
-                    @min(start, 512)
-                else
-                    0;
+                const lookback = if (p.allowance > 0) @min(start, 512) else 0;
                 const input = try p.readRange(worker, start - lookback, @min(start + len + 3, p.len));
                 const bytes = input[lookback..];
                 const info = p.pool.inspectPiece(bytes, len, i == 0) orelse {
@@ -632,14 +646,10 @@ fn Readers(comptime Sink: type) type {
                     return;
                 };
                 const end = if (start + len == p.len) len else literal.afterLastNewline(bytes[0..len]);
-                if (end == 0) {
-                    if (searching) p.searched.pieces += 1;
-                    return;
-                }
+                if (end == 0) return;
                 const piece = &p.items[i];
                 piece.end = start + end;
                 piece.lines = info.lines;
-                if (searching) return p.searchPiece(worker, input[0 .. lookback + end], lookback, info, piece.end);
                 if (p.allowance == 0) return;
                 const head = literal.afterLastNewline(input[0..lookback]);
                 if (start != 0 and head == 0) return;
@@ -649,19 +659,52 @@ fn Readers(comptime Sink: type) type {
                 piece.saved = try p.collect(&worker.state, &buffer, cr);
             }
 
-            fn searchPiece(p: *Pieces, worker: *Worker, input: []u8, lookback: usize, info: text.Info, end: usize) !void {
-                const output = &worker.state.output.writer;
-                const kept = output.end;
-                const skip = p.searched.end % read_alignment;
-                const cr = info.cr or std.mem.findScalar(u8, input[skip..lookback], '\r') != null;
-                var buffer = std.ArrayList(u8).initBuffer(input.ptr[skip..worker.buffer.capacity]);
-                buffer.items.len = input.len - skip;
-                p.pool.sink.consume(&worker.state, p.path, &buffer, .{ .validated = cr }, p.searched.lines, p.pool.any_encoding) catch |err| {
-                    if (err != error.HeldTooMuch) return err;
-                    output.end = kept;
-                    return;
+            fn prepare(p: *Pieces, worker: *Worker, i: usize) !?std.ArrayList(u8) {
+                const piece = &p.items[i];
+                defer piece.prepared.set(p.pool.io);
+                errdefer p.stopped.store(true, .monotonic);
+                const start = probe_size + i * stream_size;
+                const len = @min(stream_size, p.len - start);
+                const pad = 512;
+                const gpa = p.pool.gpa;
+                const buffer = &worker.buffer;
+                try buffer.ensureTotalCapacity(gpa, pad + len + 1);
+                buffer.items.len = pad + len;
+                const bytes = buffer.items[pad..];
+                readExact(p.pool.io, p.file, bytes, start) catch |err| {
+                    p.unread.store(true, .monotonic);
+                    return err;
                 };
-                p.searched = .{ .pieces = p.searched.pieces + 1, .end = end, .lines = p.searched.lines + info.lines };
+                const last = start + len == p.len;
+                const info = if (last) text.inspectBytes(bytes, false) else text.inspectBytes(bytes, true);
+                const valid = if (info == null) bytes[0..std.mem.findScalar(u8, bytes, 0).?] else bytes;
+                const end = if (info != null and last) len else literal.afterLastNewline(valid);
+                if (i != 0) p.items[i - 1].prepared.waitUncancelable(p.pool.io);
+                if (p.stopped.load(.monotonic)) return null;
+                if (info == null) p.stopped.store(true, .monotonic);
+                if (end == 0) {
+                    if (info != null) try p.tail.appendSlice(gpa, bytes);
+                    return null;
+                }
+                piece.lines = p.lines;
+                if (info) |part| p.lines += part.lines;
+                piece.cr = info == null or info.?.cr or std.mem.findScalar(u8, p.tail.items, '\r') != null;
+                const remaining = if (info != null) bytes[end..] else &.{};
+                const prefix = p.tail.items.len;
+                if (prefix > pad) {
+                    try p.tail.ensureUnusedCapacity(gpa, end + 1);
+                    p.tail.appendSliceAssumeCapacity(bytes[0..end]);
+                    std.mem.swap(std.ArrayList(u8), buffer, &p.tail);
+                    @memmove(p.tail.items[0..remaining.len], remaining);
+                    p.tail.items.len = remaining.len;
+                    return buffer.*;
+                }
+                var lines = std.ArrayList(u8).initBuffer(buffer.allocatedSlice()[pad - prefix ..]);
+                lines.appendSliceAssumeCapacity(p.tail.items);
+                lines.items.len += end;
+                p.tail.clearRetainingCapacity();
+                try p.tail.appendSlice(gpa, remaining);
+                return lines;
             }
 
             fn collect(p: *Pieces, state: *State, buffer: *std.ArrayList(u8), cr: bool) !?[]Hit {
@@ -709,10 +752,15 @@ fn Readers(comptime Sink: type) type {
             fn filter(p: *Pieces, worker: *Worker, i: usize) !void {
                 const piece = &p.items[i];
                 const prev = if (i == 0) null else &p.items[i - 1];
-                worker.state.previous = if (p.hold) null else if (prev) |before| &before.done else null;
+                worker.state.previous = if (prev) |before| &before.done else null;
                 defer {
                     worker.state.waitTurn(p.pool.io);
                     piece.done.set(p.pool.io);
+                }
+                if (p.streaming) {
+                    var lines = try p.prepare(worker, i) orelse return;
+                    try p.pool.sink.flushOverdue();
+                    return p.pool.sink.consume(&worker.state, p.path, &lines, .{ .validated = piece.cr }, piece.lines, true);
                 }
                 try p.pool.sink.flushOverdue();
                 if (piece.saved) |hits| {
@@ -1186,9 +1234,22 @@ fn Readers(comptime Sink: type) type {
             defer file.close(pool.io);
             const stat = file.stat(pool.io) catch |err| return pool.readFailed(err);
             if (!pool.eligible(stat)) return;
+            if (Consumer.buffered and pool.any_encoding and stat.size > probe_size)
+                return pool.streamFile(worker, file, path, stat);
             const plan = threads.planFile(pool.source.tree.options.thread_limit, pool.io, file, stat.size, pool.sink.query, .path);
             if (plan.workers == 0) return pool.readWhole(worker, file, path, stat.size);
-            return Pieces.search(pool, worker, file, path, .from(stat), plan);
+            return Pieces.search(pool, worker, file, path, .from(stat), plan, &.{});
+        }
+
+        fn streamFile(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, stat: Io.File.Stat) !void {
+            const head = worker.readRange(pool, file, 0, probe_size) catch |err| return pool.readFailed(err);
+            if (isBinary(head)) return;
+            const tree = pool.source.tree;
+            const workers = if (tree.dir == null or stat.size >= split_size)
+                threads.planPathFromSample(tree.options.thread_limit, stat.size, pool.sink.query, head).workers
+            else
+                1;
+            return Pieces.search(pool, worker, file, path, .from(stat), .{ .workers = @max(1, workers) }, head);
         }
 
         fn readWhole(pool: *Pool, worker: *Worker, file: Io.File, path: []const u8, size: usize) !void {
@@ -1221,21 +1282,27 @@ fn Readers(comptime Sink: type) type {
                 return pool.countOversized(worker, file, stat);
             }
             worker.rejected = 0;
-            if (pool.destination) |d| if (d.matches(io, file, stat.inode)) return;
+            if (pool.source == .tree and pool.source.tree.dir != null) {
+                if (pool.destination) |d| if (d.matches(io, file, stat.inode)) return;
+            }
             const cacheable = if (pool.cache) |cache| !try cache.deferRead(path, .from(stat)) else false;
             if (!filtering and !score and !cacheable) return;
             if (os == .macos and (filtering or Sink == *Grep))
                 worker.files_for_expansion = if (stat.size >= 128 << 10) worker.files_for_expansion + 1 else 0;
             if (os == .linux and filtering) worker.files_for_expansion +|= 1;
+            if (filtering and Consumer.buffered and pool.any_encoding and pool.source == .tree and stat.size > probe_size) {
+                if (pool.source.tree.dir != null and stat.size >= split_size) return pool.setAside(path);
+                return pool.streamFile(worker, file, path, stat);
+            }
             if (filtering and pool.source == .tree and pool.source.tree.dir == null) {
                 const plan = threads.planFile(pool.source.tree.options.thread_limit, io, file, stat.size, pool.sink.query, .path);
-                if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan);
+                if (plan.workers != 0) return Pieces.search(pool, worker, file, path, .from(stat), plan, &.{});
             }
             if (filtering and stat.size >= piecewise_size and pool.source == .tree and pool.source.tree.dir != null) {
                 const head = worker.readRange(pool, file, 0, probe_size) catch |err| return pool.readFailed(err);
                 if (isBinary(head)) return;
                 if (stat.size >= split_size) return pool.setAside(path);
-                return Pieces.search(pool, worker, file, path, .from(stat), .{ .workers = 1 });
+                return Pieces.search(pool, worker, file, path, .from(stat), .{ .workers = 1 }, &.{});
             }
             const single_large = !filtering and pool.source == .tree and pool.source.tree.dir == null and stat.size >= 4 << 20;
             const par_workers = if (single_large) threads.count(pool.source.tree.options.thread_limit, max_readers) else 1;
@@ -1305,7 +1372,6 @@ pub fn Filter(comptime Output: type) type {
             locator: ?match.Regex.Locator,
             selector: match.Regex.Filter.Selector,
             locked: bool,
-            holding: bool,
             keep_lock: bool,
             previous: ?*Io.Event,
 
@@ -1313,7 +1379,6 @@ pub fn Filter(comptime Output: type) type {
                 state.output = .init(gpa);
                 state.selector = .{};
                 state.locked = false;
-                state.holding = false;
                 state.keep_lock = false;
                 state.previous = null;
                 const re = query.regex orelse {
@@ -1399,7 +1464,6 @@ pub fn Filter(comptime Output: type) type {
             const out = &state.output.writer;
             s.output.format(out, s.query, path, number, line, span) catch return error.OutOfMemory;
             if (out.end < flush_size) return;
-            if (state.holding) return error.HeldTooMuch;
             try s.flush(state);
         }
 
@@ -1412,8 +1476,11 @@ pub fn Filter(comptime Output: type) type {
         }
 
         fn flush(s: *Self, state: *State) !void {
-            if (!buffered or state.holding or state.output.writer.end == 0) return;
-            s.lock(state);
+            if (!buffered or state.output.writer.end == 0) return;
+            if (state.keep_lock and !state.locked and state.output.writer.end < flush_size) {
+                if (s.overdue_at.load(.monotonic) != never or !s.mutex.tryLock()) return;
+                state.locked = true;
+            } else s.lock(state);
             if (s.failed) return error.WriteFailed;
             errdefer s.failed = true;
             try s.output.out.writeAll(state.output.written());

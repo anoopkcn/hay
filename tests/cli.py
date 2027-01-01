@@ -332,11 +332,11 @@ class Cli(unittest.TestCase):
                 rows = subprocess.check_output(command + ["needle"], cwd=root, text=True, timeout=10)
                 self.assertCountEqual(rows.splitlines(), [f"{path}:1:1:needle {i}" for i, path in enumerate(expected)])
 
-    def test_file_matches_validate_the_whole_file_and_only_strip_crlf(self):
+    def test_file_matches_skip_early_nuls_and_only_strip_crlf(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "text").write_bytes(b"skip\r\nneedle\r\nneedle\r\r\nother\nneedle\r")
-            (root / "binary").write_bytes(b"needle\r\n" + b"other\n" * 10000 + b"\0")
+            (root / "binary").write_bytes(b"needle\r\n\0")
             rows = [b"text:2:1:needle", b"text:3:1:needle\r", b"text:5:1:needle\r"]
             for args, expected in [
                 (["needle"], rows),
@@ -404,9 +404,11 @@ class Cli(unittest.TestCase):
                         out = subprocess.check_output([hay, "-g", "large", *args], cwd=root, timeout=15)
                         self.assertCountEqual(out.splitlines(), [row % column for row in expected])
                 path.write_bytes(data + b"\0")
-                for args in (["needle"], ["-z", "-S", "10000000", "needle"]):
-                    result = subprocess.run([hay, "-g", "large", *args], cwd=root, capture_output=True, timeout=15)
-                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+                out = subprocess.check_output([hay, "-g", "large", "needle"], cwd=root, timeout=15)
+                self.assertEqual(out.splitlines(), [row % 3 for row in expected])
+                result = subprocess.run([hay, "-g", "large", "-z", "-S", "10000000", "needle"],
+                                        cwd=root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
 
     def test_report_unreadable_files_and_folders(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,7 +455,32 @@ class Cli(unittest.TestCase):
                 with self.subTest(args=args):
                     result = subprocess.run([hay, "-g", ".", *args], cwd=root, capture_output=True, text=True, timeout=10)
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
-                    self.assertCountEqual(result.stdout.splitlines(), expected)
+                    rows = expected.copy()
+                    if args[0] != "-z":
+                        rows.extend(f"binary{size}-{size - 1}:2:1:needle" for size in sizes)
+                    self.assertCountEqual(result.stdout.splitlines(), rows)
+
+    def test_stream_until_the_first_line_with_a_late_nul(self):
+        probe = 16 << 10
+        piece = 256 << 10
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log")
+            path.write_bytes(b"z\n" * (9 << 20) + b"hit at end\n")
+            for offset in (probe - 1, probe, probe + 1, probe + piece - 1, probe + piece,
+                           probe + 2 * piece - 1, probe + 2 * piece, probe + 4 * piece + 7):
+                before = b"hit first\r\nhit unfinished"
+                expected = b"log:1:1:hit first\n" if offset >= probe else b""
+                if offset > probe + piece:
+                    before = b"hit first\r\n".ljust(probe - 1, b"x") + b"\r\nhit second\nhit unfinished"
+                    expected += b"log:3:1:hit second\n"
+                with path.open("r+b") as log:
+                    log.write(before.ljust(offset, b"x") + b"\0hit\nhit later\n")
+                for target in ("log", "."):
+                    for args in (["hit"], ["--threads", "1", "hit"], ["--threads", "3", "-e", "^hit"]):
+                        with self.subTest(offset=offset, target=target, args=args):
+                            result = subprocess.run([hay, "-g", target, *args], cwd=tmp, capture_output=True, timeout=10)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                             (0 if expected else 1, expected, b""))
 
     def test_grep(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1855,7 +1882,7 @@ class Cli(unittest.TestCase):
             data = bytearray(b"hit-0\n")
             expected = bytearray(b"large.log:1:1:hit-0\n")
             for i in range(1, 35):
-                data.extend(b"x" * (i * piece - i % 6 - len(data)))
+                data.extend(b"x" * ((16 << 10) + i * piece - i % 6 - len(data)))
                 data.extend("\U0001f34e\r\n".encode())
                 data.extend(b"\n\xc3\xa9 hit-%d\r\n" % i)
                 expected.extend(b"large.log:%d:4:\xc3\xa9 hit-%d\n" % (3 * i + 1, i))
@@ -1867,12 +1894,14 @@ class Cli(unittest.TestCase):
                 with self.subTest(args=args):
                     out = subprocess.check_output([hay, "-g", path.name, *args], cwd=root, timeout=15)
                     self.assertEqual(out, expected)
-            for extra, suffix in [(["-S", str(len(data) - 1)], b""), ([], b"\0")]:
-                path.write_bytes(data + suffix)
-                result = subprocess.run([hay, "-g", path.name, "hit-", *extra], cwd=root, capture_output=True, timeout=10)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+            result = subprocess.run([hay, "-g", path.name, "hit-", "-S", str(len(data) - 1)],
+                                    cwd=root, capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+            path.write_bytes(data + b"\0")
+            out = subprocess.check_output([hay, "-g", path.name, "hit-"], cwd=root, timeout=10)
+            self.assertEqual(out, expected.removesuffix(b"large.log:105:1:hit-35\n"))
 
-    def test_one_thread_holds_matches_until_the_file_is_checked(self):
+    def test_one_thread_streams_matches_across_long_lines(self):
         rows = [b"%06d caf\xc3\xa9 %s%s" % (i, b"rare" if i % 30000 == 9 else b"common", b"\r" if i % 3 else b"") for i in range(260000)]
         long = rows[:100000] + [b"x" * (3 << 20) + b" common"] + rows[100000:]
         with tempfile.TemporaryDirectory() as root:
@@ -1888,9 +1917,10 @@ class Cli(unittest.TestCase):
                         command = [hay, "--threads", "1", "-g", path.name, "-e", pattern]
                         path.write_bytes(data)
                         self.assertTrue(subprocess.check_output(command, cwd=root, timeout=10) == output)
-                        path.write_bytes(data + b"\0")
+                        path.write_bytes(data + b"\n\0")
                         result = subprocess.run(command, cwd=root, capture_output=True, timeout=10)
-                        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""))
+                        self.assertEqual((result.returncode, result.stderr), (0, b""))
+                        self.assertTrue(result.stdout == output)
 
     def test_split_large_files_found_in_a_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1899,7 +1929,7 @@ class Cli(unittest.TestCase):
             line = b"%07d caf\xc3\xa9 level=info %s\n"
             data = b"".join(line % (i, b"needle" if i % 50000 == 7 else b"other!") for i in range(620000))
             files = {"first": data, "crlf": data.replace(b"\n", b"\r\n"), "latin1": data.replace(b"\xc3\xa9", b"\xe9e"), "small": data[:30000]}
-            for name, content in {**files, "binary": data + b"\0"}.items():
+            for name, content in {**files, "binary": data[:500] + b"\0" + data}.items():
                 (root / "logs" / name).write_bytes(content)
             self.assertGreater(len(data), 16 << 20)
             for args in (["needle"], ["-e", r"level=\w+ needle$"], ["-e", r"^\d+5\d{4}7 \S+ \S+ n"], ["info other!"]):
@@ -1929,7 +1959,7 @@ class Cli(unittest.TestCase):
             for name, data in files.items():
                 rows = [b"%s:%d:%d:%s\n" % (name.encode(), n, line.find(b"needle") + 1, line.removesuffix(b"\r"))
                         for n, line in enumerate(data.split(b"\n"), 1) if b"needle" in line]
-                if b"\0" not in data:
+                if b"\0" not in data[:16 << 10]:
                     expected[name] = b"".join(rows)
             for threads in ([], ["--threads", "1"], ["--threads", "4"], ["--threads", "12"]) * 3:
                 with self.subTest(threads=threads):
@@ -1955,13 +1985,13 @@ class Cli(unittest.TestCase):
                     finally:
                         writer.kill()
 
-    def test_sparse_file_search_mixes_saved_rows_and_dense_pieces(self):
+    def test_file_search_streams_sparse_and_dense_pieces(self):
         piece = 256 << 10
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "sparse")
             data = bytearray(b"skip\n" * 1000)
             for i in range(1, 25):
-                data.extend(b"x" * (i * piece - len(data) - 5))
+                data.extend(b"x" * ((16 << 10) + i * piece - len(data) - 5))
                 data.extend(b"\r\n" + "é".encode() + b"Needle!\r\n")
                 if i % 4 == 1:
                     data.extend(b"Needle!\n" * 90)
@@ -1983,7 +2013,8 @@ class Cli(unittest.TestCase):
                     with path.open("ab") as f:
                         f.write(b"\x00")
                     proc = subprocess.run([hay, "-g", path.name, *args], cwd=root, capture_output=True, timeout=10)
-                    self.assertEqual((proc.returncode, proc.stdout), (1, b""))
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertTrue(proc.stdout == expected.removesuffix(b"sparse:%d:1:Needle!\r\n" % len(rows)))
 
     def test_thread_limit(self):
         with tempfile.TemporaryDirectory() as root:

@@ -469,7 +469,7 @@ fn search(process: runtime.Process, options: Options, files: ?Discovery, skipped
     if (options.command == .print and !query.isRanked()) {
         if (!options.matching.content) return streamFilter(gpa, io, options.threads, files, &query, &stdout, color_stdout, skipped);
         if (options.max_file_size == null) config.max_file_size = std.math.maxInt(usize);
-        if (files.?.dir != null) config.destination = .stdout();
+        config.destination = .stdout();
         var sink: Grep.Filter(Output) = .{ .io = io, .output = .{ .out = out, .color = color_stdout }, .query = &query, .full_span = color_stdout };
         Grep.scan(gpa, io, .{ .tree = files.? }, config, &sink, null) catch |err| switch (err) {
             error.WriteFailed => writeFailed(&stdout),

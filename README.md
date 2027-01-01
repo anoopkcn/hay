@@ -138,9 +138,11 @@ Repeat `-g` to search more than one place. Hay searches a file if any of the val
 
 Hay does not open files that no value selects. A file or folder you name is searched even if it is hidden or ignored. Files that a glob finds still follow the ignore rules, and hidden files need `-H`.
 
-When you print literal or regex matches from one file with `-g file`, Hay applies a size limit only if you set `-S`. Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Hay samples the first KiB to decide whether to save sparse matches while it validates the file. It keeps up to 8 MiB of these matches and rereads sections that exceed their share of that space. If the file changes during validation, Hay reports an error. Use `--threads 1` to search on one thread. Hay then validates and searches the file in one read and holds up to 4 MiB of output until validation finishes. If there is more output, Hay rereads the part it has not searched.
+When printing literal or regex matches, Hay checks the first 16 KiB of each file for a NUL byte. If it finds one, it skips the file. Otherwise, Hay searches as it reads. If a NUL byte appears later, Hay stops at the start of the line containing it. Matches on earlier lines still appear and count toward the exit status.
 
-A directory search splits large files in the same way. Hay searches everything else first. It then splits files of at least 16 MiB across threads, one file at a time, so their matches are printed last. Hay reads these files in sections to save memory. A file from 1 MiB up to that size is searched by one worker, which also reads it in sections. If a file changes while Hay reads it this way, for example because a program is still writing to a log, Hay reads it whole, up to its size when Hay opened it.
+For a single file selected with `-g file`, Hay prints matches in file order with line and column numbers. For files of at least 3 MiB, it can use up to 12 threads. Use `--threads 1` to search on one thread. If the file changes during a search, Hay can report an error after printing some matches.
+
+In a directory search, one worker searches each file smaller than 16 MiB. Hay searches larger files last, splitting one file at a time across threads. If a log grows while Hay reads it, the search stops at the size recorded when Hay opened it.
 
 When printing literal or regex matches from a directory, Hay sends the first batch of results to standard output as soon as it is ready. Batches that arrive within a millisecond of each other can share a write. Workers check for waiting results before they read each file, so a match does not have to wait for the next one or for the search to end.
 
@@ -158,7 +160,7 @@ If Hay cannot read a single file you select with `-g`, it reports the error and 
 
 When searching files, Hay treats LF and CRLF as line endings. A lone carriage return stays part of the text, even at the end of a file.
 
-Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. Hay treats a file with a NUL byte as binary and skips it, which includes most UTF-16 text. File names do not have to be valid UTF-8 either when you search file contents. JSON sessions only search files whose names and contents are valid UTF-8.
+Files do not have to be valid UTF-8. Hay also searches text in encodings such as Latin-1 and prints matching lines unchanged. In a regex, each byte that is not valid UTF-8 counts as one character. The NUL check skips most UTF-16 text. Fuzzy searches, the picker and JSON sessions skip the entire file if it contains a NUL byte anywhere. File names do not have to be valid UTF-8 either when you search file contents. JSON sessions only search files whose names and contents are valid UTF-8.
 
 When searching a directory, Hay skips the files excluded by `.gitignore` files, the repository's `.git/info/exclude`, your global Git ignore file and `.ignore` files. Use `-I` to turn all of these rules off. In linked Git worktrees, Hay applies the repository's shared `info/exclude` rules.
 

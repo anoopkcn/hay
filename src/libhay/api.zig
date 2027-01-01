@@ -480,6 +480,26 @@ test "only fuzzy file searches have a default size limit" {
     }
 }
 
+test "library grep suppresses all hits when a large file ends with a NUL" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try testing.allocator.alloc(u8, 6 << 20);
+    defer testing.allocator.free(data);
+    @memset(data, 'x');
+    @memcpy(data[0..4], "hit\n");
+    data[data.len - 1] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "log", .data = data });
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const file = buffer[0..try tmp.dir.realPathFile(io, "log", &buffer)];
+    for ([_]usize{ 1, 3 }) |threads| {
+        const engine = Engine.init(testing.allocator, io, .{ .threads = threads });
+        var hits = try engine.grep(.{ .root = file, .query = "hit" });
+        defer hits.deinit();
+        try testing.expectEqual(0, hits.items.len);
+    }
+}
+
 test "file results keep paths, normalized lines, and byte offsets" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

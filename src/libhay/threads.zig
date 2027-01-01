@@ -5,6 +5,7 @@ const literal = @import("literal.zig");
 pub const piece_size = 256 << 10;
 pub const large_piece_size = 2 * piece_size;
 const max_workers = 12;
+const min_path_size = 3 << 20;
 pub const buffer_per_worker = 4 * piece_size;
 pub const max_slots = max_workers * (buffer_per_worker / piece_size);
 
@@ -15,29 +16,34 @@ pub const FilePlan = struct {
 };
 
 pub fn planFile(limit: ?usize, io: std.Io, file: std.Io.File, size: usize, query: *const match.Query, comptime input: enum { stdin, path }) FilePlan {
-    if (size < (if (input == .path) 3 << 20 else 8 << 20)) return .{};
-    const reserve: usize = @intFromBool(input == .stdin and limit != null);
+    if (size < (if (input == .path) min_path_size else 8 << 20)) return .{};
+    if (input == .path) {
+        var sample: [1024]u8 = undefined;
+        const n = if (query.hasLiteralFilter()) file.readPositionalAll(io, &sample, 0) catch 0 else 0;
+        return planPathFromSample(limit, size, query, sample[0..n]);
+    }
+    const reserve: usize = @intFromBool(limit != null);
     const total = count(limit, max_workers + reserve);
-    if (input == .stdin and total < 2) return .{};
+    if (total < 2) return .{};
     var plan: FilePlan = .{ .workers = @min(total - reserve, size / large_piece_size) };
     const batches = size / buffer_per_worker;
-    const filterable = query.hasLiteralFilter();
-    const can_reduce = batches < plan.workers and filterable;
-    if (input == .path and !filterable) return plan;
-
-    var sample: [if (input == .stdin) 32 << 10 else 1024]u8 = undefined;
+    var sample: [32 << 10]u8 = undefined;
     const n = file.readPositionalAll(io, &sample, 0) catch return plan;
     if (n != sample.len) return plan;
-    const sparse = if (input == .path)
-        skipsSample(query, sample[0..512]) or skipsSample(query, sample[512..1024])
-    else
-        can_reduce and skipsSample(query, sample[0..1024]);
-    if (sparse) {
-        if (input == .path and size < 5 << 20) return .{};
-        plan.collect = input == .path;
-        if (can_reduce) plan.workers = batches;
+    if (batches < plan.workers and query.hasLiteralFilter() and skipsSample(query, sample[0..1024])) plan.workers = batches;
+    if (std.mem.countScalar(u8, &sample, '\n') < 2) plan.piece_bytes = large_piece_size;
+    return plan;
+}
+
+pub fn planPathFromSample(limit: ?usize, size: usize, query: *const match.Query, sample: []const u8) FilePlan {
+    if (size < min_path_size) return .{};
+    var plan: FilePlan = .{ .workers = @min(count(limit, max_workers), size / large_piece_size) };
+    if (sample.len < 1024 or !query.hasLiteralFilter()) return plan;
+    if (skipsSample(query, sample[0..512]) or skipsSample(query, sample[512..1024])) {
+        if (size < 5 << 20) return .{};
+        plan.collect = true;
+        plan.workers = @min(plan.workers, size / buffer_per_worker);
     }
-    if (input == .stdin and std.mem.countScalar(u8, &sample, '\n') < 2) plan.piece_bytes = large_piece_size;
     return plan;
 }
 
