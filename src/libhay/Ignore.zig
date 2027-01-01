@@ -8,6 +8,7 @@ const mem = std.mem;
 parent: ?*const Ignore,
 base: usize,
 rules: []const Rule,
+index: ?*const Index,
 
 pub const Rules = struct {
     ignore: ?*const Ignore = null,
@@ -132,20 +133,59 @@ pub fn read(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, follow_syml
     return rules.items;
 }
 
+const Index = struct {
+    pairs: [256]u64 = @splat(0),
+    always: u64 = 0,
+
+    fn bucket(a: u8, b: u8) u8 {
+        return a *% 31 +% b;
+    }
+
+    fn add(index: *Index, rule: Rule, bit: u64) void {
+        const pattern = rule.pattern;
+        const name = if (mem.findScalarLast(u8, pattern, '/')) |slash| pattern[slash + 1 ..] else pattern;
+        const end = mem.findAny(u8, name, "[\\") orelse name.len;
+        var parts = mem.tokenizeAny(u8, name[0..end], "*?");
+        while (parts.next()) |part| {
+            if (part.len < 2) continue;
+            index.pairs[bucket(part[part.len - 2], part[part.len - 1])] |= bit;
+            return;
+        }
+        index.always |= bit;
+    }
+
+    fn candidates(index: *const Index, name: []const u8) u64 {
+        var mask = index.always;
+        var i: usize = 1;
+        while (i < name.len) : (i += 1) mask |= index.pairs[bucket(name[i - 1], name[i])];
+        return mask;
+    }
+};
+
 fn scope(arena: Allocator, rules: []const Rule, base: usize, parent: ?*const Ignore) !?*const Ignore {
-    if (rules.len == 0) return parent;
-    const inner = try arena.create(Ignore);
-    inner.* = .{ .parent = parent, .base = base, .rules = rules };
-    return inner;
+    var next = parent;
+    var start: usize = 0;
+    while (start < rules.len) : (start += 64) {
+        const group = rules[start..@min(start + 64, rules.len)];
+        const inner = try arena.create(Ignore);
+        inner.* = .{ .parent = next, .base = base, .rules = group, .index = null };
+        if (group.len >= 16) {
+            const index = try arena.create(Index);
+            index.* = .{};
+            for (0..group.len) |i| index.add(group[group.len - 1 - i], @as(u64, 1) << @intCast(i));
+            inner.index = index;
+        }
+        next = inner;
+    }
+    return next;
 }
 
 fn verdict(self: *const Ignore, path: []const u8, name: []const u8, directory: bool) ?bool {
     var next: ?*const Ignore = self;
     while (next) |current| : (next = current.parent) {
-        var i = current.rules.len;
-        while (i != 0) {
-            i -= 1;
-            const rule = current.rules[i];
+        var mask = if (current.index) |index| index.candidates(name) else (@as(u64, 1) << @intCast(current.rules.len)) - 1;
+        while (mask != 0) : (mask &= mask - 1) {
+            const rule = current.rules[current.rules.len - 1 - @ctz(mask)];
             if (rule.directory and !directory) continue;
             if (rule.matches(if (rule.anchored) path[current.base..] else name)) return !rule.negated;
         }
@@ -248,6 +288,35 @@ fn matchClass(pattern: []const u8, offset: *usize, byte: u8) bool {
         } else if (low == byte) hit = true;
     }
     return false;
+}
+
+test "indexed rules keep the last matching rule across group boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rules: [130]Rule = @splat(Rule.parse("unused").?);
+    rules[0] = Rule.parse("*.tmp").?;
+    rules[1] = Rule.parse("src/**/cache/").?;
+    rules[2] = Rule.parse("a?cd*").?;
+    rules[3] = Rule.parse("\\[keep\\]").?;
+    rules[4] = Rule.parse("[ab]*.log").?;
+    rules[5] = Rule.parse("foo/**").?;
+    rules[63] = Rule.parse("!src/**/keep.tmp").?;
+    rules[64] = Rule.parse("src/keep.tmp").?;
+    rules[127] = Rule.parse("!src/keep.tmp").?;
+    rules[128] = Rule.parse("!abcde").?;
+    rules[129] = Rule.parse("a").?;
+    const chain = (try scope(arena.allocator(), &rules, 0, null)).?;
+    for ([_][]const u8{ "src/keep.tmp", "src/sub/keep.tmp", "other.tmp", "src/cache", "abcde", "abcd", "[keep]", "a.log", "foo/x", "a", "missing" }) |path| {
+        const name = std.fs.path.basename(path);
+        for ([_]bool{ false, true }) |directory| {
+            var expected: ?bool = null;
+            for (rules) |rule| {
+                if (rule.directory and !directory) continue;
+                if (rule.matches(if (rule.anchored) path else name)) expected = !rule.negated;
+            }
+            try std.testing.expectEqual(expected, chain.verdict(path, name, directory));
+        }
+    }
 }
 
 test "patterns match directory components and whole paths" {
